@@ -136,7 +136,7 @@ impl ClaudeHookEvent {
         );
 
         Ok(AgentSessionEvent {
-            session_id: background_session_id(session_id, &background),
+            session_id: background_session_id(source, session_id, &background),
             source,
             workspace,
             parent_session_id: background.parent_session_id,
@@ -377,17 +377,28 @@ fn background_fields(
     fields
 }
 
-fn background_session_id(parent_session_id: &str, fields: &BackgroundFields) -> String {
+fn background_session_id(
+    source: AgentSource,
+    parent_session_id: &str,
+    fields: &BackgroundFields,
+) -> String {
     if !fields.background {
         return parent_session_id.to_string();
     }
+    let prefix = match source {
+        AgentSource::ClaudeCode => "claude",
+        AgentSource::Codex => "codex",
+        AgentSource::ZCode => "zcode",
+        AgentSource::Pi => "pi",
+        AgentSource::OpenCode => "opencode",
+    };
     if let Some(agent_id) = fields.agent_id.as_deref() {
-        return format!("claude:{parent_session_id}:agent:{agent_id}");
+        return format!("{prefix}:{parent_session_id}:agent:{agent_id}");
     }
     if let Some(task_id) = fields.task_id.as_deref() {
-        return format!("claude:{parent_session_id}:task:{task_id}");
+        return format!("{prefix}:{parent_session_id}:task:{task_id}");
     }
-    format!("claude:{parent_session_id}:background")
+    format!("{prefix}:{parent_session_id}:background")
 }
 
 fn normalize_hook_name(name: &str) -> String {
@@ -823,6 +834,24 @@ mod tests {
             event.output_file.as_deref(),
             Some("D:\\repo\\.claude\\agents\\agent-42.md")
         );
+    }
+
+    #[test]
+    fn zcode_subagent_uses_source_specific_session_id() {
+        let raw = r#"{
+            "session_id": "parent",
+            "hook_event_name": "SubagentStart",
+            "cwd": "D:\\repo",
+            "agent_id": "agent-42",
+            "agent_type": "explorer"
+        }"#;
+        let event = ClaudeHookEvent::from_json(raw)
+            .unwrap()
+            .into_session_event_from(AgentSource::ZCode, 100, None)
+            .unwrap();
+
+        assert_eq!(event.session_id, "zcode:parent:agent:agent-42");
+        assert_eq!(event.source, AgentSource::ZCode);
     }
 
     #[test]

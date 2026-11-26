@@ -33,9 +33,11 @@ const SESSION_SNAPSHOT_LOG_INTERVAL_MS: u64 = 60_000;
 const NUDGE_SKIP_LOG_INTERVAL_MS: u64 = 60_000;
 /// 恢复的会话超过该时长没有事件就丢弃：陈旧会话不如让下一个事件重建。
 const RESTORE_MAX_AGE_MS: u64 = 30 * 60 * 1000;
-/// 活跃会话（Working/ToolRunning/Compacting）沉默超过该时长视为僵尸。
+/// 活跃主会话（Working/ToolRunning/Compacting）沉默超过该时长视为僵尸。
 /// hook 是单向一次性连接，完成事件丢失后没有对账机制，必须有兜底上限。
-const ACTIVE_SILENCE_LIMIT_MS: u64 = 24 * 60 * 60 * 1000;
+const ACTIVE_SILENCE_LIMIT_MS: u64 = 6 * 60 * 60 * 1000;
+/// 后台子代理生命周期短、事件密集，沉默 1 小时即视为僵尸。
+const BACKGROUND_ACTIVE_SILENCE_LIMIT_MS: u64 = 60 * 60 * 1000;
 /// Waiting 会话沉默上限放宽到 7 天：权限提示可能挂一个周末。
 const WAITING_SILENCE_LIMIT_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 /// 定时清扫间隔。
@@ -329,13 +331,16 @@ impl SharedAgentMonitor {
 ///
 /// - 非活跃会话：安静超过 `RESTORE_MAX_AGE_MS`（30 分钟）即过期。
 /// - Waiting：安静超过 `WAITING_SILENCE_LIMIT_MS`（7 天）才过期。
-/// - 其余活跃状态（Working / ToolRunning / Compacting）：安静超过
-///   `ACTIVE_SILENCE_LIMIT_MS`（24 小时）视为僵尸。
+/// - Waiting：安静超过 `WAITING_SILENCE_LIMIT_MS`（7 天）才过期。
+/// - 后台活跃子代理：安静超过 `BACKGROUND_ACTIVE_SILENCE_LIMIT_MS`（1 小时）。
+/// - 其余活跃主会话：安静超过 `ACTIVE_SILENCE_LIMIT_MS`（6 小时）。
 fn session_is_expired(session: &AgentSession, now_ms: u64) -> bool {
     let silence = now_ms.saturating_sub(session.updated_at_ms);
     if session.is_active() {
         let limit = if session.status == bitcat_core::agent_session::AgentStatus::Waiting {
             WAITING_SILENCE_LIMIT_MS
+        } else if session.background {
+            BACKGROUND_ACTIVE_SILENCE_LIMIT_MS
         } else {
             ACTIVE_SILENCE_LIMIT_MS
         };
@@ -2348,16 +2353,30 @@ mod tests {
                 "fresh-done".into(),
                 make("fresh-done", AgentStatus::Done, now - 29 * 60 * 1000),
             );
+            // 后台子代理沉默 2 小时：淘汰；30 分钟：保留。
+            let mut stale_background = make(
+                "stale-background",
+                AgentStatus::Working,
+                now - 2 * 3_600_000,
+            );
+            stale_background.background = true;
+            sessions.insert("stale-background".into(), stale_background);
+            let mut fresh_background =
+                make("fresh-background", AgentStatus::Working, now - 30 * 60_000);
+            fresh_background.background = true;
+            sessions.insert("fresh-background".into(), fresh_background);
         }
         let evicted = monitor.evict_stale_sessions(now);
-        assert_eq!(evicted, 3);
+        assert_eq!(evicted, 4);
         let sessions = monitor.sessions.lock().unwrap();
         assert!(sessions.contains_key("fresh-working"));
         assert!(sessions.contains_key("fresh-waiting"));
         assert!(sessions.contains_key("fresh-done"));
+        assert!(sessions.contains_key("fresh-background"));
         assert!(!sessions.contains_key("zombie-working"));
         assert!(!sessions.contains_key("zombie-waiting"));
         assert!(!sessions.contains_key("stale-done"));
+        assert!(!sessions.contains_key("stale-background"));
     }
 
     #[test]
@@ -2390,23 +2409,23 @@ mod tests {
             status_changed_at_ms: now - age_ms,
             needs_user: false,
         };
-        // Working: 23h 保留, 25h 过期
+        // Working: 5h 保留, 7h 过期
         assert!(!session_is_expired(
-            &make(AgentStatus::Working, 23 * 3_600_000),
+            &make(AgentStatus::Working, 5 * 3_600_000),
             now
         ));
         assert!(session_is_expired(
-            &make(AgentStatus::Working, 25 * 3_600_000),
+            &make(AgentStatus::Working, 7 * 3_600_000),
             now
         ));
         // ToolRunning: 同 Working
         assert!(session_is_expired(
-            &make(AgentStatus::ToolRunning, 25 * 3_600_000),
+            &make(AgentStatus::ToolRunning, 7 * 3_600_000),
             now
         ));
         // Compacting: 同 Working
         assert!(session_is_expired(
-            &make(AgentStatus::Compacting, 25 * 3_600_000),
+            &make(AgentStatus::Compacting, 7 * 3_600_000),
             now
         ));
         // Waiting: 6 天保留, 8 天过期
