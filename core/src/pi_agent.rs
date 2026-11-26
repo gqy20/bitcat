@@ -5,7 +5,9 @@
 //! 原始事件对象放在 `data` 字段里，本模块负责映射到归一 `AgentSessionEvent`。
 //! 事件 payload 样例见 docs/research/pi-opencode-agent-watch-protocol.md。
 
-use crate::agent_session::{AgentSessionEvent, AgentSource, AgentStatus, AgentUsage, preview_text};
+use crate::agent_session::{
+    AgentSessionEvent, AgentSessionOrigin, AgentSource, AgentStatus, AgentUsage, preview_text,
+};
 use crate::claude_code::preview_tool_input;
 use serde_json::Value;
 
@@ -77,6 +79,7 @@ pub fn parse_pi_payload(
     Ok(Some(AgentSessionEvent {
         session_id,
         source,
+        origin: AgentSessionOrigin::Interactive,
         workspace,
         parent_session_id: None,
         status,

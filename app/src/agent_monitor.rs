@@ -1,16 +1,16 @@
-//! Claude Code 会话看管线程。
+//! 外部编码 Agent 的会话看管线程。
 //!
-//! 本模块在本机 TCP 端口接收 Claude Code hook 发来的 JSON，转换成 core
-//! 的 `AgentSession` 快照，并通过宠物事件总线发出低频提醒。它不直接处理
-//! hook 安装，也不向 Claude Code 回写权限决策，第一版保持只读观察。
+//! 本模块在本地 TCP 端口接收 Claude Code、Codex、ZCode、pi 和 opencode 事件，
+//! 按 core 的来源与可见性策略生成 `AgentSession` 快照，并向宠物事件总线发低频提醒。
+//! 提供方内部请求默认不进入快照、通知或忙碌状态；模块不处理 hook 安装，也不回写权限决策。
 
 use bitcat_core::agent_nudge::{AgentNudge, AgentNudgeDecision, AgentNudgeKind, AgentNudgePolicy};
 use bitcat_core::agent_session::{
-    apply_session_event, sort_sessions, AgentSession, AgentSessionEvent, AgentSessionView,
-    AgentSource,
+    apply_session_event, sort_sessions, AgentSession, AgentSessionEvent, AgentSessionOrigin,
+    AgentSessionView, AgentSource,
 };
 use bitcat_core::app_settings::{AgentWatchSettings, AppSettings};
-use bitcat_core::claude_code::ClaudeHookEvent;
+use bitcat_core::claude_code::{is_codex_internal_prompt, ClaudeHookEvent};
 use bitcat_core::pet_event::PetEvent;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -44,6 +44,9 @@ const WAITING_SILENCE_LIMIT_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 const SWEEP_INTERVAL: Duration = Duration::from_secs(60);
 /// 状态文件名（位于 ~/.bitcat/logs/）。
 const AGENT_WATCH_STATE_FILE: &str = "agent_watch_state.json";
+const AGENT_WATCH_STATE_VERSION: u32 = 2;
+/// 未提升的内部请求只保留短时间用于诊断，不长期占据会话表。
+const INTERNAL_SILENCE_LIMIT_MS: u64 = 30 * 60 * 1000;
 
 /// Claude Code 看管共享状态。
 pub struct SharedAgentMonitor {
@@ -195,10 +198,17 @@ impl SharedAgentMonitor {
         let Ok(raw) = std::fs::read_to_string(&path) else {
             return;
         };
-        let Ok(state) = serde_json::from_str::<AgentWatchPersistedState>(&raw) else {
+        let Ok(mut state) = serde_json::from_str::<AgentWatchPersistedState>(&raw) else {
             warn!(path = %path.display(), "agent watch state 文件解析失败，跳过恢复");
             return;
         };
+        let migrated = migrate_agent_watch_state(&mut state);
+        if migrated {
+            let backup = path.with_extension(format!("json.bak-{now_ms}"));
+            if let Err(error) = std::fs::write(&backup, &raw) {
+                warn!(path = %backup.display(), %error, "backup agent watch state before migration failed");
+            }
+        }
         let mut expired = 0usize;
         let restored: Vec<AgentSession> = state
             .sessions
@@ -218,8 +228,11 @@ impl SharedAgentMonitor {
                 sessions.insert(session.session_id.clone(), session);
             }
         }
-        if count > 0 || expired > 0 {
-            info!(count, expired, "agent watch sessions restored");
+        if count > 0 || expired > 0 || migrated {
+            info!(count, expired, migrated, "agent watch sessions restored");
+        }
+        if migrated {
+            self.persist_sessions(now_ms);
         }
     }
 
@@ -276,6 +289,7 @@ impl SharedAgentMonitor {
         };
         let path = dir.join(AGENT_WATCH_STATE_FILE);
         let state = AgentWatchPersistedState {
+            schema_version: AGENT_WATCH_STATE_VERSION,
             saved_at_ms: now_ms,
             sessions,
         };
@@ -330,12 +344,15 @@ impl SharedAgentMonitor {
 /// 统一的会话过期判定：恢复和淘汰共用同一条规则。
 ///
 /// - 非活跃会话：安静超过 `RESTORE_MAX_AGE_MS`（30 分钟）即过期。
-/// - Waiting：安静超过 `WAITING_SILENCE_LIMIT_MS`（7 天）才过期。
+/// - 未提升的内部请求：安静超过 `INTERNAL_SILENCE_LIMIT_MS`（30 分钟）即过期。
 /// - Waiting：安静超过 `WAITING_SILENCE_LIMIT_MS`（7 天）才过期。
 /// - 后台活跃子代理：安静超过 `BACKGROUND_ACTIVE_SILENCE_LIMIT_MS`（1 小时）。
 /// - 其余活跃主会话：安静超过 `ACTIVE_SILENCE_LIMIT_MS`（6 小时）。
 fn session_is_expired(session: &AgentSession, now_ms: u64) -> bool {
     let silence = now_ms.saturating_sub(session.updated_at_ms);
+    if session.origin == AgentSessionOrigin::ProviderInternal && !session.is_user_visible() {
+        return silence > INTERNAL_SILENCE_LIMIT_MS;
+    }
     if session.is_active() {
         let limit = if session.status == bitcat_core::agent_session::AgentStatus::Waiting {
             WAITING_SILENCE_LIMIT_MS
@@ -361,6 +378,7 @@ struct AgentSessionsCompactLogRecord {
     updated_session_id: Option<String>,
     updated_status: Option<String>,
     updated_source: Option<String>,
+    updated_origin: Option<String>,
     updated_workspace: Option<String>,
     full_snapshot: bool,
 }
@@ -382,6 +400,7 @@ impl AgentSessionsCompactLogRecord {
             updated_session_id: updated_session.map(|s| s.session_id.clone()),
             updated_status: updated_session.map(|s| s.status.as_str().to_string()),
             updated_source: updated_session.map(|s| s.source.as_str().to_string()),
+            updated_origin: updated_session.map(|s| s.origin.as_str().to_string()),
             updated_workspace: updated_session.map(|s| s.workspace.clone()),
             full_snapshot,
         }
@@ -391,8 +410,30 @@ impl AgentSessionsCompactLogRecord {
 /// 会话状态文件结构（持久化）。
 #[derive(Debug, Serialize, Deserialize)]
 struct AgentWatchPersistedState {
+    #[serde(default = "legacy_state_version")]
+    schema_version: u32,
     saved_at_ms: u64,
     sessions: Vec<AgentSession>,
+}
+
+fn legacy_state_version() -> u32 {
+    1
+}
+
+fn migrate_agent_watch_state(state: &mut AgentWatchPersistedState) -> bool {
+    if state.schema_version >= AGENT_WATCH_STATE_VERSION {
+        return false;
+    }
+    for session in &mut state.sessions {
+        if session.origin == AgentSessionOrigin::Interactive
+            && session.source == AgentSource::Codex
+            && is_codex_internal_prompt(session.user_prompt_preview.as_deref())
+        {
+            session.origin = AgentSessionOrigin::ProviderInternal;
+        }
+    }
+    state.schema_version = AGENT_WATCH_STATE_VERSION;
+    true
 }
 
 /// 启动 Claude Code hook TCP 接收线程。
@@ -1363,12 +1404,13 @@ fn any_session_busy(monitor: &SharedAgentMonitor) -> bool {
         .lock()
         .map(|sessions| {
             sessions.values().any(|session| {
-                matches!(
-                    session.status,
-                    bitcat_core::agent_session::AgentStatus::Working
-                        | bitcat_core::agent_session::AgentStatus::ToolRunning
-                        | bitcat_core::agent_session::AgentStatus::Compacting
-                )
+                session.is_user_visible()
+                    && matches!(
+                        session.status,
+                        bitcat_core::agent_session::AgentStatus::Working
+                            | bitcat_core::agent_session::AgentStatus::ToolRunning
+                            | bitcat_core::agent_session::AgentStatus::Compacting
+                    )
             })
         })
         .unwrap_or(false)
@@ -1449,6 +1491,14 @@ fn evaluate_nudge(
     session: &AgentSession,
     now_ms: u64,
 ) -> Result<(), String> {
+    if !session.is_user_visible() {
+        debug!(
+            session_id = %session.session_id,
+            origin = session.origin.as_str(),
+            "internal agent session suppressed from nudges"
+        );
+        return Ok(());
+    }
     let settings = AppSettings::load().agent_watch;
     // 静默时段：抑制全部 agent 提醒（通知/TTS/气泡），浮窗照常显示。
     // 决策写入 nudge 日志，保证"刚才为什么没提醒"可复盘。
@@ -1763,13 +1813,21 @@ fn snapshot_from_sessions(
     event_count: u64,
     last_event_at_ms: Option<u64>,
 ) -> AgentSessionsSnapshot {
-    let mut views: Vec<AgentSessionView> = sessions
+    let visible_sessions: Vec<AgentSession> = sessions
+        .into_iter()
+        .filter(|session| session.is_user_visible())
+        .collect();
+    let mut views: Vec<AgentSessionView> = visible_sessions
         .iter()
         .map(|session| AgentSessionView::from_session(session, now_ms))
         .collect();
     bitcat_core::agent_session::attach_subtask_summaries(&mut views);
+    let primary = views
+        .iter()
+        .find(|view| !view.background || view.parent_session_id.is_none())
+        .cloned();
     AgentSessionsSnapshot {
-        primary: views.first().cloned(),
+        primary,
         sessions: views,
         generated_at_ms: now_ms,
         monitor_port: DEFAULT_AGENT_MONITOR_PORT,
@@ -1941,10 +1999,11 @@ mod tests {
 
     #[test]
     fn snapshot_sorts_and_marks_primary() {
-        let sessions = vec![
+        let mut sessions = vec![
             AgentSession {
                 session_id: "work".into(),
                 source: AgentSource::ClaudeCode,
+                origin: AgentSessionOrigin::Interactive,
                 workspace: "D:\\repo\\work".into(),
                 parent_session_id: None,
                 status: AgentStatus::Working,
@@ -1972,6 +2031,7 @@ mod tests {
             AgentSession {
                 session_id: "wait".into(),
                 source: AgentSource::ClaudeCode,
+                origin: AgentSessionOrigin::Interactive,
                 workspace: "D:\\repo\\wait".into(),
                 parent_session_id: None,
                 status: AgentStatus::Waiting,
@@ -1997,11 +2057,56 @@ mod tests {
                 needs_user: true,
             },
         ];
-        let snapshot = snapshot_from_sessions(sort_sessions(sessions), 1000, 2, Some(10));
+        let internal = ClaudeHookEvent::from_json(
+            r#"{
+                "session_id": "suggest-1",
+                "hook_event_name": "UserPromptSubmit",
+                "cwd": "D:\\repo\\work",
+                "prompt": "This is an app-generated request for a suggested next user message. The user did not write this message."
+            }"#,
+        )
+        .unwrap()
+        .into_session_event_from(AgentSource::Codex, 10, None)
+        .unwrap()
+        .into_session();
+        sessions.push(internal);
+
+        let snapshot = snapshot_from_sessions(sort_sessions(sessions), 1000, 3, Some(10));
         assert_eq!(snapshot.primary.unwrap().session_id, "wait");
         assert_eq!(snapshot.sessions[0].status, "waiting");
+        assert_eq!(snapshot.sessions.len(), 2);
+        assert!(snapshot
+            .sessions
+            .iter()
+            .all(|session| session.session_id != "suggest-1"));
         assert_eq!(snapshot.monitor_port, DEFAULT_AGENT_MONITOR_PORT);
-        assert_eq!(snapshot.event_count, 2);
+        assert_eq!(snapshot.event_count, 3);
+    }
+
+    #[test]
+    fn snapshot_keeps_real_concurrent_sessions_in_the_same_workspace() {
+        let make = |id: &str| {
+            ClaudeHookEvent::from_json(&format!(
+                r#"{{
+                    "session_id": "{id}",
+                    "hook_event_name": "UserPromptSubmit",
+                    "cwd": "D:\\repo\\shared",
+                    "prompt": "Fix the failing test."
+                }}"#
+            ))
+            .unwrap()
+            .into_session_event_from(AgentSource::Codex, 10, None)
+            .unwrap()
+            .into_session()
+        };
+        let snapshot = snapshot_from_sessions(
+            sort_sessions(vec![make("task-a"), make("task-b")]),
+            1000,
+            2,
+            Some(10),
+        );
+        assert_eq!(snapshot.sessions.len(), 2);
+        assert!(snapshot.primary.is_some());
     }
 
     #[test]
@@ -2271,6 +2376,88 @@ mod tests {
     }
 
     #[test]
+    fn legacy_state_migrates_codex_suggestions_without_hiding_real_tasks() {
+        let suggestion = ClaudeHookEvent::from_json(
+            r#"{
+                "session_id": "suggest-1",
+                "hook_event_name": "UserPromptSubmit",
+                "cwd": "D:\\repo",
+                "prompt": "This is an app-generated request for a suggested next user message. The user did not write this message."
+            }"#,
+        )
+        .unwrap()
+        .into_session_event_from(AgentSource::Codex, 10, None)
+        .unwrap()
+        .into_session();
+        let mut suggestion = suggestion;
+        suggestion.origin = AgentSessionOrigin::Interactive;
+        let user = ClaudeHookEvent::from_json(
+            r#"{
+                "session_id": "user-1",
+                "hook_event_name": "UserPromptSubmit",
+                "cwd": "D:\\repo",
+                "prompt": "Fix the failing test."
+            }"#,
+        )
+        .unwrap()
+        .into_session_event_from(AgentSource::Codex, 10, None)
+        .unwrap()
+        .into_session();
+        let mut state = AgentWatchPersistedState {
+            schema_version: 1,
+            saved_at_ms: 10,
+            sessions: vec![suggestion, user],
+        };
+
+        assert!(migrate_agent_watch_state(&mut state));
+        assert_eq!(state.schema_version, AGENT_WATCH_STATE_VERSION);
+        assert_eq!(
+            state.sessions[0].origin,
+            AgentSessionOrigin::ProviderInternal
+        );
+        assert_eq!(state.sessions[1].origin, AgentSessionOrigin::Interactive);
+        assert!(!migrate_agent_watch_state(&mut state));
+    }
+
+    #[test]
+    fn internal_sessions_do_not_mark_pet_busy_until_promoted() {
+        let monitor = SharedAgentMonitor::default();
+        let internal = ClaudeHookEvent::from_json(
+            r#"{
+                "session_id": "suggest-1",
+                "hook_event_name": "UserPromptSubmit",
+                "cwd": "D:\\repo",
+                "prompt": "This is an app-generated request for a suggested next user message. The user did not write this message."
+            }"#,
+        )
+        .unwrap()
+        .into_session_event_from(AgentSource::Codex, 10, None)
+        .unwrap()
+        .into_session();
+        monitor
+            .sessions
+            .lock()
+            .unwrap()
+            .insert("suggest-1".into(), internal);
+        assert!(!any_session_busy(&monitor));
+
+        let mut promoted = monitor
+            .sessions
+            .lock()
+            .unwrap()
+            .get("suggest-1")
+            .unwrap()
+            .clone();
+        promoted.has_run_tools = true;
+        monitor
+            .sessions
+            .lock()
+            .unwrap()
+            .insert("suggest-1".into(), promoted);
+        assert!(any_session_busy(&monitor));
+    }
+
+    #[test]
     fn recent_agent_events_deduplicates_short_window() {
         let mut recent = RecentAgentEvents::default();
         assert!(recent.should_accept("same".into(), 1_000));
@@ -2285,6 +2472,7 @@ mod tests {
         let make = |id: &str, status: AgentStatus, updated: u64| AgentSession {
             session_id: id.into(),
             source: AgentSource::ClaudeCode,
+            origin: AgentSessionOrigin::Interactive,
             workspace: format!("D:\\repo\\{id}"),
             parent_session_id: None,
             status,
@@ -2365,14 +2553,26 @@ mod tests {
                 make("fresh-background", AgentStatus::Working, now - 30 * 60_000);
             fresh_background.background = true;
             sessions.insert("fresh-background".into(), fresh_background);
+            let mut stale_internal =
+                make("stale-internal", AgentStatus::Working, now - 31 * 60_000);
+            stale_internal.origin = AgentSessionOrigin::ProviderInternal;
+            stale_internal.has_run_tools = false;
+            sessions.insert("stale-internal".into(), stale_internal);
+            let mut promoted_internal =
+                make("promoted-internal", AgentStatus::Working, now - 31 * 60_000);
+            promoted_internal.origin = AgentSessionOrigin::ProviderInternal;
+            promoted_internal.has_run_tools = true;
+            sessions.insert("promoted-internal".into(), promoted_internal);
         }
         let evicted = monitor.evict_stale_sessions(now);
-        assert_eq!(evicted, 4);
+        assert_eq!(evicted, 5);
         let sessions = monitor.sessions.lock().unwrap();
         assert!(sessions.contains_key("fresh-working"));
         assert!(sessions.contains_key("fresh-waiting"));
         assert!(sessions.contains_key("fresh-done"));
         assert!(sessions.contains_key("fresh-background"));
+        assert!(sessions.contains_key("promoted-internal"));
+        assert!(!sessions.contains_key("stale-internal"));
         assert!(!sessions.contains_key("zombie-working"));
         assert!(!sessions.contains_key("zombie-waiting"));
         assert!(!sessions.contains_key("stale-done"));
@@ -2385,6 +2585,7 @@ mod tests {
         let make = |status: AgentStatus, age_ms: u64| AgentSession {
             session_id: "x".into(),
             source: AgentSource::ClaudeCode,
+            origin: AgentSessionOrigin::Interactive,
             workspace: "D:\\x".into(),
             parent_session_id: None,
             status,
@@ -2453,6 +2654,7 @@ mod tests {
         let session = AgentSession {
             session_id: "wait".into(),
             source: AgentSource::ClaudeCode,
+            origin: AgentSessionOrigin::Interactive,
             workspace: "/mnt/chestnut/chestnut/01_downstrm/01_population/data".into(),
             parent_session_id: None,
             status: AgentStatus::Waiting,
@@ -2503,6 +2705,7 @@ mod tests {
         let session = AgentSession {
             session_id: "wait".into(),
             source: AgentSource::Codex,
+            origin: AgentSessionOrigin::Interactive,
             workspace: "D:\\C\\Desktop\\ai\\bitcat".into(),
             parent_session_id: None,
             status: AgentStatus::Waiting,
@@ -2566,6 +2769,7 @@ mod tests {
         let session = AgentSession {
             session_id: "done".into(),
             source: AgentSource::Codex,
+            origin: AgentSessionOrigin::Interactive,
             workspace: "D:\\C\\Desktop\\ai\\pg_gpu".into(),
             parent_session_id: None,
             status: AgentStatus::Done,
@@ -2610,6 +2814,7 @@ mod tests {
         let mut session = AgentSession {
             session_id: "tool-error".into(),
             source: AgentSource::ClaudeCode,
+            origin: AgentSessionOrigin::Interactive,
             workspace: "D:\\C\\Desktop\\ai\\pg_gpu".into(),
             parent_session_id: None,
             status: AgentStatus::Error,

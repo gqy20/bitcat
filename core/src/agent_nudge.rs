@@ -345,12 +345,13 @@ fn truncate_chars(value: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::agent_session::{AgentSession, AgentSource};
+    use crate::agent_session::{AgentSession, AgentSessionOrigin, AgentSource};
 
     fn session(status: AgentStatus, entered_at: u64) -> AgentSession {
         AgentSession {
             session_id: "s1".into(),
             source: AgentSource::ClaudeCode,
+            origin: AgentSessionOrigin::Interactive,
             workspace: "D:\\repo".into(),
             parent_session_id: None,
             status,

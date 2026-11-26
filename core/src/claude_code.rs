@@ -1,16 +1,34 @@
-//! Claude Code hook 事件解析。
+//! Claude Code、Codex 与 ZCode 的同构 hook 事件解析。
 //!
-//! Claude Code hook payload 可能随版本演进，因此这里接受宽松 JSON 字段，
-//! 再转换为项目内部稳定的 `AgentSessionEvent`。本模块只提取 session、cwd、
-//! hook 名称和短 preview，不保存完整工具输入或完整对话内容。
+//! 这些 hook payload 可能随版本演进，因此这里接受宽松 JSON 字段，再转换为
+//! 项目内部稳定的 `AgentSessionEvent`，并在 Codex 适配层标记建议/记忆整理等内部请求。
+//! 本模块只提取 session、cwd、hook 名称和短 preview，不保存完整工具输入或对话内容。
 
 use crate::agent_session::{
-    AgentSessionEvent, AgentSource, AgentStatus, WaitingReason, preview_text,
+    AgentSessionEvent, AgentSessionOrigin, AgentSource, AgentStatus, WaitingReason, preview_text,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 const PREVIEW_CHARS: usize = 160;
+/// Codex Desktop 为“下一条消息建议”创建的临时 fork 会话提示。
+const CODEX_SUGGESTION_PROMPT_PREFIX: &str = "This is an app-generated request for a suggested next user message. The user did not write this message.";
+/// Codex 的 rollout 记忆整理也是提供方内部请求，不应占 Agent Watch 卡片。
+const CODEX_MEMORY_PROMPT_PREFIX: &str =
+    "Consolidate the supplied rollout summaries into `memory_summary.md`";
+
+/// 判断 Codex 提示是否来自提供方内部工作流。
+///
+/// Codex 当前 hook payload 没有 origin/parent 字段，建议请求只表现为临时 fork
+/// 会话；因此这里使用开头锚定的稳定协议指纹，并放在 Codex 适配器内，避免
+/// 通用状态层依赖提示词文本。未知内容默认按真实用户任务处理。
+pub fn is_codex_internal_prompt(prompt: Option<&str>) -> bool {
+    prompt.is_some_and(|value| {
+        let value = value.trim_start();
+        value.starts_with(CODEX_SUGGESTION_PROMPT_PREFIX)
+            || value.starts_with(CODEX_MEMORY_PROMPT_PREFIX)
+    })
+}
 
 /// 宽松的 Claude Code hook payload。
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -122,6 +140,20 @@ impl ClaudeHookEvent {
             status = AgentStatus::Working;
         }
 
+        let extra_prompt = string_field(&self.extra, "user_prompt");
+        let raw_prompt = self.prompt.as_deref().or(extra_prompt.as_deref());
+        let origin = if background.background {
+            AgentSessionOrigin::Subagent
+        } else if source == AgentSource::Codex
+            && (is_codex_internal_prompt(raw_prompt)
+                || (normalize_hook_name(hook_name).as_str() == "sessionstart"
+                    && string_field(&self.extra, "source").as_deref() == Some("fork")))
+        {
+            AgentSessionOrigin::ProviderInternal
+        } else {
+            AgentSessionOrigin::Interactive
+        };
+
         let workspace = first_non_empty([
             self.cwd.as_deref(),
             string_field(&self.extra, "workspace").as_deref(),
@@ -138,6 +170,7 @@ impl ClaudeHookEvent {
         Ok(AgentSessionEvent {
             session_id: background_session_id(source, session_id, &background),
             source,
+            origin,
             workspace,
             parent_session_id: background.parent_session_id,
             status,
@@ -834,6 +867,60 @@ mod tests {
             event.output_file.as_deref(),
             Some("D:\\repo\\.claude\\agents\\agent-42.md")
         );
+    }
+
+    #[test]
+    fn codex_suggestion_and_memory_prompts_are_internal() {
+        let suggestion = r#"{
+            "session_id": "suggest-1",
+            "hook_event_name": "UserPromptSubmit",
+            "cwd": "D:\\repo",
+            "prompt": "This is an app-generated request for a suggested next user message. The user did not write this message.\n\nSuggest the next step."
+        }"#;
+        let event = ClaudeHookEvent::from_json(suggestion)
+            .unwrap()
+            .into_session_event_from(AgentSource::Codex, 100, None)
+            .unwrap();
+        assert_eq!(event.origin, AgentSessionOrigin::ProviderInternal);
+
+        let memory = r#"{
+            "session_id": "memory-1",
+            "hook_event_name": "UserPromptSubmit",
+            "cwd": "D:\\repo",
+            "prompt": "Consolidate the supplied rollout summaries into `memory_summary.md`."
+        }"#;
+        let event = ClaudeHookEvent::from_json(memory)
+            .unwrap()
+            .into_session_event_from(AgentSource::Codex, 100, None)
+            .unwrap();
+        assert_eq!(event.origin, AgentSessionOrigin::ProviderInternal);
+    }
+
+    #[test]
+    fn codex_fork_start_is_internal_but_similar_user_text_is_not() {
+        let fork = r#"{
+            "session_id": "fork-1",
+            "hook_event_name": "SessionStart",
+            "source": "fork",
+            "cwd": "D:\\repo"
+        }"#;
+        let event = ClaudeHookEvent::from_json(fork)
+            .unwrap()
+            .into_session_event_from(AgentSource::Codex, 100, None)
+            .unwrap();
+        assert_eq!(event.origin, AgentSessionOrigin::ProviderInternal);
+
+        let user = r#"{
+            "session_id": "user-1",
+            "hook_event_name": "UserPromptSubmit",
+            "cwd": "D:\\repo",
+            "prompt": "Please explain This is an app-generated request for a suggested next user message."
+        }"#;
+        let event = ClaudeHookEvent::from_json(user)
+            .unwrap()
+            .into_session_event_from(AgentSource::Codex, 100, None)
+            .unwrap();
+        assert_eq!(event.origin, AgentSessionOrigin::Interactive);
     }
 
     #[test]
