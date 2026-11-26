@@ -1,6 +1,6 @@
 # Remote Agent Watch
 
-Remote Agent Watch lets a Windows BitCat instance watch Claude Code and Codex sessions running on reachable macOS/Linux machines. Reachability can be LAN, Tailscale/tailnet, VPN, or another manually reachable address.
+Remote Agent Watch lets a Windows BitCat instance watch Claude Code, Codex, pi, and opencode sessions running on reachable macOS/Linux machines. Reachability can be LAN, Tailscale/tailnet, VPN, or another manually reachable address.
 
 ## Ports
 
@@ -45,9 +45,13 @@ The installer:
 - writes `~/.bitcat/hooks/sender.sh`;
 - installs marker-scoped Claude Code hooks when `~/.claude` exists;
 - installs marker-scoped Codex hooks when `~/.codex` exists;
-- repairs previous BitCat hook installs by removing known stale markers before writing the current hook set;
+- writes the pi watcher `~/.pi/agent/extensions/bitcat-watch.ts` when `~/.pi` exists (or `PI_CODING_AGENT_DIR` is set);
+- writes the opencode watcher `~/.config/opencode/plugins/bitcat-watch.js` when the opencode config dir exists (`XDG_CONFIG_HOME` respected);
+- repairs previous BitCat hook installs by removing known stale markers and legacy markerless hooks that point at BitCat's own sender, before writing the current hook set;
 - wraps hook payloads as `{ "source", "machine", "payload" }`;
 - sends the envelope to the Windows monitor.
+
+The pi and opencode watchers are auto-discovered by their hosts, so no config merge or trust step is needed; start a new session after installing. They try the configured Windows hosts in order and back off for 45 seconds when all targets are down, mirroring `sender.sh`.
 
 The sender is intentionally best-effort: it uses a short network timeout and exits successfully even when the Windows monitor is unreachable, so it does not block Claude Code or Codex. When the monitor is down, the sender records that state locally and skips network work until the next probe window. Defaults are `BITCAT_PROBE_INTERVAL_SEC=45` and `BITCAT_CONNECT_TIMEOUT_SEC=1`.
 
@@ -79,11 +83,13 @@ After all hooks are trusted, return to Codex and submit another prompt or trigge
 
 ## Source Selection
 
-Install only one agent source when needed:
+Install only one agent source when needed (`--source all` covers all four):
 
 ```bash
 curl -fsSL http://<windows-ip>:5344/remote-install.sh | bash -s -- --host <windows-ip> --source claude_code
 curl -fsSL http://<windows-ip>:5344/remote-install.sh | bash -s -- --host <windows-ip> --source codex
+curl -fsSL http://<windows-ip>:5344/remote-install.sh | bash -s -- --host <windows-ip> --source pi
+curl -fsSL http://<windows-ip>:5344/remote-install.sh | bash -s -- --host <windows-ip> --source opencode
 ```
 
 Remove BitCat remote hooks:
