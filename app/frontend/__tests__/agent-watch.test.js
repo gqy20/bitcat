@@ -60,6 +60,52 @@ describe('agent watch metadata', () => {
     });
   });
 
+  it('shows waiting and running counts together in the header badge', () => {
+    dom.window.__agentWatchTest.render({
+      sessions: [
+        { session_id: 'w1', source: 'claude_code', status: 'waiting', workspace_name: 'A', display: { headline: '需要你处理', tone: 'needs_user', project: 'A' }, age_sec: 5 },
+        { session_id: 'r1', source: 'codex', status: 'working', workspace_name: 'B', display: { headline: '执行', tone: 'active', project: 'B' }, age_sec: 5 },
+        { session_id: 'r2', source: 'codex', status: 'tool_running', workspace_name: 'C', display: { headline: '修改', tone: 'active', project: 'C' }, age_sec: 5 },
+      ],
+    });
+    const badge = dom.window.document.getElementById('watch-count');
+    expect(badge.textContent).toBe('! 1  ▶ 2');
+    expect(badge.dataset.state).toBe('waiting');
+    expect(badge.title).toContain('1 个任务待处理');
+    expect(badge.title).toContain('2 个任务运行中');
+  });
+
+  it('does not repeat a filename already present in the headline', () => {
+    dom.window.__agentWatchTest.render({
+      sessions: [{
+        session_id: 'e1', source: 'zcode', status: 'tool_running', workspace_name: 'zotero_cli',
+        tool_input_preview: '{"file_path":"/x/local-writes.md"}',
+        display: { action_label: 'Edit', headline: '修改 local-writes.md', detail: 'local-writes.md', project: 'zotero_cli', tone: 'active' },
+        age_sec: 1,
+      }],
+    });
+    const card = dom.window.document.querySelector('.task-card');
+    expect(card.querySelector('.task-status-text').textContent).toBe('修改 local-writes.md');
+    const preview = card.querySelector('.task-action-preview');
+    expect(preview.hidden).toBe(true);
+    expect(preview.textContent).toBe('');
+  });
+
+  it('keeps complementary headline and detail lines for shell commands', () => {
+    dom.window.__agentWatchTest.render({
+      sessions: [{
+        session_id: 'b1', source: 'zcode', status: 'tool_running', workspace_name: 'zotero_cli',
+        display: { action_label: 'Shell', headline: '执行', detail: 'cargo test', project: 'zotero_cli', tone: 'active' },
+        age_sec: 1,
+      }],
+    });
+    const card = dom.window.document.querySelector('.task-card');
+    expect(card.querySelector('.task-status-text').textContent).toBe('执行');
+    const preview = card.querySelector('.task-action-preview');
+    expect(preview.hidden).toBe(false);
+    expect(preview.textContent).toBe('cargo test');
+  });
+
   it('labels all supported agent sources', () => {
     const label = dom.window.__agentWatchTest.agentSourceLabel;
     expect(label('claude_code')).toBe('Claude Code');

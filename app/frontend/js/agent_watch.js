@@ -204,9 +204,19 @@
     const text = String(value || "").trim();
     if (!text) return;
     const compare = String(compareTo || "").trim();
-    if (compare && text === compare) return;
-    if (lines.includes(text)) return;
+    // detail 常常已被 headline 包含（如 headline「修改 a.md」+ detail「a.md」），
+    // 只按整行相等去重会重复显示文件名；这里把「被参照行包含」也视为冗余。
+    if (compare && (text === compare || compare.includes(text))) return;
+    if (lines.some((line) => line === text || line.includes(text))) return;
     lines.push(text);
+  }
+
+  function distinctPreview(headline, preview) {
+    const head = String(headline || "").trim();
+    const text = String(preview || "").trim();
+    if (!text) return "";
+    if (head && (text === head || head.includes(text))) return "";
+    return preview;
   }
 
   function summaryState(sessions) {
@@ -216,11 +226,23 @@
     const waiting = count(["waiting"]);
     const active = count(["working", "tool_running", "compacting"]);
     const done = count(["done"]);
-    if (errors) return { symbol: "×", count: errors, state: "error", label: `${errors} 个任务失败` };
-    if (waiting) return { symbol: "!", count: waiting, state: "waiting", label: `${waiting} 个任务待处理` };
-    if (active) return { symbol: "▶", count: active, state: "active", label: `${active} 个任务运行中` };
-    if (done) return { symbol: "✓", count: done, state: "success", label: `${done} 个任务完成` };
-    return { symbol: "–", count: 0, state: "muted", label: "暂无任务" };
+    // 标题徽章同时呈现「待处理」与「运行中」，避免有等待时运行数被完全隐藏；
+    // 颜色仍按最高优先级（失败 > 等待 > 运行 > 完成）取单一状态。
+    const segments = [];
+    const labels = [];
+    if (errors) { segments.push(`× ${errors}`); labels.push(`${errors} 个任务失败`); }
+    if (waiting) { segments.push(`! ${waiting}`); labels.push(`${waiting} 个任务待处理`); }
+    if (active) { segments.push(`▶ ${active}`); labels.push(`${active} 个任务运行中`); }
+    if (!errors && !waiting && !active && done) { segments.push(`✓ ${done}`); labels.push(`${done} 个任务完成`); }
+    const state = errors ? "error" : waiting ? "waiting" : active ? "active" : done ? "success" : "muted";
+    const symbol = errors ? "×" : waiting ? "!" : active ? "▶" : done ? "✓" : "–";
+    return {
+      symbol,
+      count: errors || waiting || active || done || 0,
+      state,
+      text: segments.join("  ") || "– 0",
+      label: labels.join(" · ") || "暂无任务",
+    };
   }
 
   function subtaskRows(session, allSessions) {
@@ -338,8 +360,11 @@
     if (oldStatus !== status) AgentIcons?.pulse(statusText);
 
     const actionPreview = card.querySelector(".task-action-preview");
-    AgentIcons?.setText(actionPreview, view.actionPreview);
-    actionPreview.hidden = !view.actionPreview;
+    // 折叠态把 headline 与 actionPreview 并排显示；detail 常已被 headline 包含
+    // （如「修改 a.md」+「a.md」），此时隐藏预览避免文件名重复两遍。
+    const previewText = distinctPreview(view.statusText, view.actionPreview);
+    AgentIcons?.setText(actionPreview, previewText);
+    actionPreview.hidden = !previewText;
     actionPreview.dataset.tooltip = view.actionPreview;
     actionPreview.title = view.actionPreview;
 
@@ -379,7 +404,7 @@
     if (watchTitle) watchTitle.textContent = "Agent Watch";
     if (watchCount) {
       const summary = summaryState(sessions);
-      watchCount.textContent = `${summary.symbol} ${summary.count}`;
+      watchCount.textContent = summary.text;
       watchCount.dataset.state = summary.state;
       watchCount.title = summary.label;
       watchCount.setAttribute("aria-label", summary.label);
