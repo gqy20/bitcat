@@ -108,6 +108,20 @@ impl ClaudeHookEvent {
         .unwrap_or("unknown");
 
         let mut status = map_hook_status(hook_name);
+        // Notification 有两种语义：需要权限（真告警）与空闲等待输入（回合已结束，
+        // 只是轮到用户输入）。后者不应把已完成的卡片重新标成「需要你处理」。
+        // 这里解析协议 message 字段区分，未知文案保守按待处理保留，避免漏报。
+        let mut notification_reason: Option<WaitingReason> = None;
+        if normalize_hook_name(hook_name).as_str() == "notification" {
+            let message = string_field(&self.extra, "message")
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            if message.contains("waiting for your input") {
+                status = AgentStatus::Done;
+            } else if message.contains("permission") {
+                notification_reason = Some(WaitingReason::Permission);
+            }
+        }
         let tool_name = self
             .tool_name
             .or_else(|| string_field(&self.extra, "toolName"))
@@ -217,6 +231,7 @@ impl ClaudeHookEvent {
             waiting_reason: if status == AgentStatus::Waiting {
                 match normalize_hook_name(hook_name).as_str() {
                     "permissionrequest" | "permissiondenied" => Some(WaitingReason::Permission),
+                    "notification" => notification_reason.or(Some(WaitingReason::Input)),
                     _ => Some(WaitingReason::Input),
                 }
             } else {
@@ -279,7 +294,10 @@ pub fn map_hook_status(name: &str) -> AgentStatus {
         "sessionend" => AgentStatus::Idle,
         "notification" => AgentStatus::Waiting,
         "permissiondenied" => AgentStatus::Waiting,
-        "posttoolusefailure" => AgentStatus::Error,
+        // 工具失败（命令非零退出、Edit 未匹配等）由 Claude 自行消化并继续工作，
+        // 不是会话级错误；真正的回合失败由 StopFailure 表达。映射 Working，
+        // 避免把普通工具失败误报成「遇到异常了」并置顶提醒。
+        "posttoolusefailure" => AgentStatus::Working,
         "error" => AgentStatus::Error,
         "interrupted" => AgentStatus::Interrupted,
         _ => AgentStatus::Working,
@@ -654,6 +672,7 @@ fn mask_inline_after(text: &str, marker: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rstest::rstest;
 
     #[test]
     fn maps_known_hook_names() {
@@ -668,7 +687,7 @@ mod tests {
         assert_eq!(map_hook_status("SubagentStop"), AgentStatus::Working);
         assert_eq!(map_hook_status("SubagentStopFailure"), AgentStatus::Working);
         assert_eq!(map_hook_status("PermissionDenied"), AgentStatus::Waiting);
-        assert_eq!(map_hook_status("PostToolUseFailure"), AgentStatus::Error);
+        assert_eq!(map_hook_status("PostToolUseFailure"), AgentStatus::Working);
         assert_eq!(map_hook_status("Notification"), AgentStatus::Waiting);
         assert_eq!(map_hook_status("SessionEnd"), AgentStatus::Idle);
     }
@@ -1038,6 +1057,48 @@ mod tests {
             .unwrap();
 
         assert!(event.last_response_preview.is_none());
+    }
+
+    #[rstest]
+    #[case("Claude is waiting for your input", AgentStatus::Done, None)]
+    #[case(
+        "Claude needs your permission to use Bash",
+        AgentStatus::Waiting,
+        Some(WaitingReason::Permission)
+    )]
+    #[case(
+        "Something unexpected",
+        AgentStatus::Waiting,
+        Some(WaitingReason::Input)
+    )]
+    fn notification_message_discriminates_idle_from_permission(
+        #[case] message: &str,
+        #[case] expected: AgentStatus,
+        #[case] reason: Option<WaitingReason>,
+    ) {
+        let raw = format!(
+            r#"{{"session_id":"s1","hook_event_name":"Notification","cwd":"/p","message":{}}}"#,
+            serde_json::to_string(message).unwrap()
+        );
+        let event = ClaudeHookEvent::from_json(&raw)
+            .unwrap()
+            .into_session_event(100)
+            .unwrap();
+        assert_eq!(event.status, expected);
+        assert_eq!(event.needs_user, expected.needs_user());
+        assert_eq!(event.waiting_reason, reason);
+    }
+
+    #[test]
+    fn notification_without_message_stays_conservative() {
+        let raw = r#"{"session_id":"s1","hook_event_name":"Notification","cwd":"/p"}"#;
+        let event = ClaudeHookEvent::from_json(raw)
+            .unwrap()
+            .into_session_event(100)
+            .unwrap();
+        assert_eq!(event.status, AgentStatus::Waiting);
+        assert!(event.needs_user);
+        assert_eq!(event.waiting_reason, Some(WaitingReason::Input));
     }
 
     #[test]

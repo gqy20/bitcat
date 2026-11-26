@@ -769,30 +769,31 @@ source = os.environ.get("BITCAT_SOURCE", "codex")
 machine = os.environ.get("MACHINE", "remote")
 cwd = os.environ.get("CWD", "")
 sid = "bitcat-remote-self-test-" + machine
+# 自测用「收尾」事件，让卡片落到 Done，而不是永久停在 working 占位。
 if source == "pi":
     payload = {
         "schema": "bitcat-pi-watch/1",
-        "event": "session_start",
+        "event": "agent_settled",
         "session_id": sid,
         "cwd": cwd,
-        "data": {"type": "session_start", "reason": "startup"},
+        "data": {"type": "agent_settled"},
     }
 elif source == "opencode":
     payload = {
         "schema": "bitcat-opencode-watch/1",
         "event": {
             "id": "bitcat-self-test",
-            "type": "session.created",
-            "properties": {"sessionID": sid, "info": {"id": sid, "directory": cwd}},
+            "type": "session.idle",
+            "properties": {"sessionID": sid},
         },
         "directory": cwd,
     }
 else:
     payload = {
         "session_id": sid,
-        "hook_event_name": "UserPromptSubmit",
+        "hook_event_name": "Stop",
         "cwd": cwd,
-        "prompt": "BitCat remote hook self-test",
+        "last_assistant_message": "BitCat remote hook self-test",
     }
 print(json.dumps({
   "schema": "bitcat.agent-hook.v1",
@@ -809,7 +810,7 @@ PY
         return 0
         ;;
     esac
-    envelope="$(printf '{"schema":"bitcat.agent-hook.v1","source":"%s","machine":"%s","payload":{"session_id":"bitcat-remote-self-test-%s","hook_event_name":"UserPromptSubmit","cwd":"%s","prompt":"BitCat remote hook self-test"}}' "$test_source" "$MACHINE" "$MACHINE" "$cwd")"
+    envelope="$(printf '{"schema":"bitcat.agent-hook.v1","source":"%s","machine":"%s","payload":{"session_id":"bitcat-remote-self-test-%s","hook_event_name":"Stop","cwd":"%s","last_assistant_message":"BitCat remote hook self-test"}}' "$test_source" "$MACHINE" "$MACHINE" "$cwd")"
   fi
   [ -n "$envelope" ] || {
     echo "remote self-test: skipped, could not build payload" >&2
