@@ -435,8 +435,14 @@ impl AgentSessionView {
             status_label: session.status.label().to_string(),
             tool_name: session.tool_name.clone(),
             tool_input_preview: session.tool_input_preview.clone(),
-            user_prompt_preview: session.user_prompt_preview.clone(),
-            last_response_preview: session.last_response_preview.clone(),
+            user_prompt_preview: session
+                .user_prompt_preview
+                .as_deref()
+                .and_then(|value| compact_preview(value, 160)),
+            last_response_preview: session
+                .last_response_preview
+                .as_deref()
+                .and_then(|value| compact_preview(value, 160)),
             background: session.background,
             agent_id: session.agent_id.clone(),
             agent_type: session.agent_type.clone(),
@@ -498,11 +504,17 @@ impl AgentSessionDisplay {
         let detail = match session.status {
             AgentStatus::Waiting => action
                 .detail
-                .or_else(|| session.user_prompt_preview.clone())
+                .or_else(|| {
+                    session
+                        .user_prompt_preview
+                        .as_deref()
+                        .and_then(|value| compact_preview(value, 72))
+                })
                 .unwrap_or_else(|| format!("{project} 等待确认")),
             AgentStatus::Error => session
                 .last_response_preview
-                .clone()
+                .as_deref()
+                .and_then(|value| compact_preview(value, 72))
                 .or(action.detail)
                 .unwrap_or_else(|| format!("{project} 返回了错误")),
             AgentStatus::Done => session
@@ -513,7 +525,12 @@ impl AgentSessionDisplay {
                 .unwrap_or_else(|| format!("{project} 的任务已结束")),
             _ => action
                 .detail
-                .or_else(|| session.user_prompt_preview.clone())
+                .or_else(|| {
+                    session
+                        .user_prompt_preview
+                        .as_deref()
+                        .and_then(|value| compact_preview(value, 72))
+                })
                 .unwrap_or_else(|| project.clone()),
         };
 
@@ -609,8 +626,14 @@ fn action_summary(session: &AgentSession) -> ActionSummary {
         if session.agent_id.is_some() {
             let detail = session
                 .user_prompt_preview
-                .clone()
-                .or_else(|| session.last_response_preview.clone())
+                .as_deref()
+                .and_then(|value| compact_preview(value, 72))
+                .or_else(|| {
+                    session
+                        .last_response_preview
+                        .as_deref()
+                        .and_then(|value| compact_preview(value, 72))
+                })
                 .or_else(|| session.agent_type.clone());
             return ActionSummary {
                 label: "Agent".to_string(),
@@ -621,8 +644,14 @@ fn action_summary(session: &AgentSession) -> ActionSummary {
         if session.task_id.is_some() {
             let detail = session
                 .user_prompt_preview
-                .clone()
-                .or_else(|| session.last_response_preview.clone());
+                .as_deref()
+                .and_then(|value| compact_preview(value, 72))
+                .or_else(|| {
+                    session
+                        .last_response_preview
+                        .as_deref()
+                        .and_then(|value| compact_preview(value, 72))
+                });
             return ActionSummary {
                 label: "Task".to_string(),
                 headline: None,
@@ -830,11 +859,38 @@ fn generic_detail(value: &str) -> Option<String> {
 }
 
 fn compact_preview(value: &str, max_chars: usize) -> Option<String> {
-    let text = value.split_whitespace().collect::<Vec<_>>().join(" ");
+    let text = strip_markdown_noise(value);
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if text.is_empty() {
         return None;
     }
     Some(compact_middle(&text, max_chars))
+}
+
+/// Remove lightweight Markdown punctuation from compact plain-text previews.
+///
+/// Agent Watch cards are not Markdown surfaces: rendering bold/code/links would
+/// add layout and sanitisation cost for very little value. Keep the words, drop
+/// the markers so snippets never show raw `**` or backticks.
+fn strip_markdown_noise(value: &str) -> String {
+    let text = value.replace("**", "").replace('`', "");
+    let mut lines = Vec::new();
+    for line in text.lines() {
+        let mut line = line.trim_start();
+        while line.starts_with('#') {
+            line = line.trim_start_matches('#').trim_start();
+        }
+        for prefix in ["- ", "* ", "+ ", "> "] {
+            if let Some(rest) = line.strip_prefix(prefix) {
+                line = rest;
+                break;
+            }
+        }
+        if !line.is_empty() {
+            lines.push(line);
+        }
+    }
+    lines.join(" ")
 }
 
 fn compact_middle(value: &str, max_chars: usize) -> String {
@@ -1022,6 +1078,22 @@ mod tests {
     #[test]
     fn preview_truncates_on_char_boundary() {
         assert_eq!(preview_text("你好世界abc", 3).as_deref(), Some("你好世…"));
+    }
+
+    #[test]
+    fn preview_strips_markdown_noise() {
+        assert_eq!(
+            compact_preview("**可以迁到** `DeepSeek` Ha...", 160).as_deref(),
+            Some("可以迁到 DeepSeek Ha...")
+        );
+        assert_eq!(
+            compact_preview("## 标题\n- 第一项\n> 说明", 160).as_deref(),
+            Some("标题 第一项 说明")
+        );
+        assert_eq!(
+            preview_text("保留 __init__ 标识符", 160).as_deref(),
+            Some("保留 __init__ 标识符")
+        );
     }
 
     #[test]

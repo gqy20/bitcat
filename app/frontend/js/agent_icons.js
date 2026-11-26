@@ -9,7 +9,7 @@
     read: '<path d="M6 2h8l4 4v16H6z"/><path d="M14 2v5h5M9 12h6M9 16h6"/>',
     search: '<circle cx="11" cy="11" r="7"/><path d="m20 20-4-4"/>',
     test: '<path d="M9 3h6M10 3v6l-5 9a2 2 0 0 0 2 3h10a2 2 0 0 0 2-3l-5-9V3M8 15h8"/>',
-    agent: '<rect x="3" y="3" width="7" height="7" rx="2"/><rect x="14" y="14" width="7" height="7" rx="2"/><path d="M10 6h4a3 3 0 0 1 3 3v5M6 10v4a3 3 0 0 0 3 3h5"/>',
+    agent: '<path d="M12 2.5l2.1 7.4 7.4 2.1-7.4 2.1-2.1 7.4-2.1-7.4L2.5 12l7.4-2.1z" fill="currentColor" stroke="none"/>',
     permission: '<path d="M12 3 20 6v6c0 5-4 8-8 9-4-1-8-4-8-9V6z"/><path d="m9 12 2 2 4-4"/>',
     reminder: '<path d="M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9M10 21h4"/>',
     connector: '<path d="M8 3v5M16 3v5M6 8h12v3a6 6 0 0 1-12 0zM12 17v4"/>',
@@ -32,7 +32,7 @@
     if (name === 'error') return 'danger';
     if (name === 'interrupted') return 'muted';
     if (name === 'permission' || name === 'reminder') return 'waiting';
-    if (name === 'activity' || name === 'compacting') return 'active';
+    if (name === 'agent' || name === 'activity' || name === 'compacting') return 'active';
     return 'muted';
   }
 
