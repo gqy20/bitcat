@@ -47,16 +47,16 @@ fn default_terminal() -> String {
     "powershell".into()
 }
 fn default_width() -> u32 {
-    480
-}
-fn default_height() -> u32 {
     420
 }
+fn default_height() -> u32 {
+    290
+}
 fn default_columns() -> u32 {
-    3
+    2
 }
 fn default_rows() -> u32 {
-    3
+    4
 }
 
 /// One panel shortcut entry.
@@ -153,7 +153,10 @@ impl PanelActionConfig {
         serde_yaml::from_str(DEFAULT_YML).expect("内置 config/panel_action.yml 损坏")
     }
 
-    /// Convert to a sorted frontend view model limited by `columns * rows`.
+    /// Convert to a sorted frontend view model.
+    ///
+    /// The main view is capped at two entries (one primary game plus the library
+    /// aggregate); `columns * rows` remains the upper bound for custom layouts.
     pub fn to_view_model(&self) -> PanelViewModel {
         let columns = self.defaults.columns.clamp(1, 8);
         let rows = self.defaults.rows.clamp(1, 8);
@@ -186,7 +189,7 @@ impl PanelActionConfig {
                 main.push(to_item(entry));
             }
         }
-        main.truncate(limit);
+        main.truncate(limit.min(2));
 
         PanelViewModel {
             width: self.defaults.width.clamp(240, 1200),
@@ -217,8 +220,8 @@ mod tests {
     fn test_panel_only_contains_minigames() {
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../config/panel_action.yml");
         let config = PanelActionConfig::load(path).unwrap();
-        // F2：8 个游戏 + gamelib 入口 + music。
-        assert_eq!(config.actions.len(), 10);
+        // F2：8 个游戏 + 1 个游戏库聚合入口；音乐入口已收敛到托盘与设置。
+        assert_eq!(config.actions.len(), 9);
         for (id, action) in &config.actions {
             assert_eq!(action.action_type, "builtin", "{id} should be builtin");
             assert!(
@@ -234,12 +237,24 @@ mod tests {
                             | "beads"
                             | "invasion"
                             | "gamelib"
-                            | "music"
                     )
                 ),
                 "{id} should launch a minigame"
             );
         }
+    }
+
+    #[test]
+    fn test_view_model_caps_main_entries_at_two() {
+        let mut config = PanelActionConfig::default_builtin();
+        let mut extra = config.actions.get("game").unwrap().clone();
+        extra.group = None;
+        extra.order = 15;
+        config.actions.insert("extra".into(), extra);
+
+        let vm = config.to_view_model();
+        let ids: Vec<&str> = vm.actions.iter().map(|action| action.id.as_str()).collect();
+        assert_eq!(ids, vec!["invasion", "extra"]);
     }
 
     #[test]
@@ -256,10 +271,10 @@ mod tests {
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../config/panel_action.yml");
         let config = PanelActionConfig::load(path).unwrap();
         let vm = config.to_view_model();
-        assert_eq!((vm.width, vm.height, vm.columns, vm.rows), (480, 420, 3, 3));
+        assert_eq!((vm.width, vm.height, vm.columns, vm.rows), (420, 290, 2, 4));
         // F2 收敛：主视图只留主推 Invasion + 游戏库入口，其余游戏收进 library。
         let ids: Vec<&str> = vm.actions.iter().map(|action| action.id.as_str()).collect();
-        assert_eq!(ids, vec!["invasion", "gamelib", "music"]);
+        assert_eq!(ids, vec!["invasion", "gamelib"]);
         let library_ids: Vec<&str> = vm.library.iter().map(|action| action.id.as_str()).collect();
         assert_eq!(
             library_ids,

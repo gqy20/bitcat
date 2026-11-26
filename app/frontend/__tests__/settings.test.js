@@ -35,6 +35,7 @@ function loadSettings(body = '', invoke = null) {
   // settings.js 依赖 agent_sources.js 提供的 window.AgentSources（与页面加载顺序一致）。
   dom.window.eval(fs.readFileSync(resolve(process.cwd(), 'js/agent_sources.js'), 'utf8'));
   dom.window.eval(fs.readFileSync(resolve(process.cwd(), 'js/agent_icons.js'), 'utf8'));
+  dom.window.eval(fs.readFileSync(resolve(process.cwd(), 'js/ui_state.js'), 'utf8'));
   const script = fs.readFileSync(resolve(process.cwd(), 'js/settings.js'), 'utf8');
   dom.window.eval(script);
   return { dom, helpers: dom.window.__settingsTest };
@@ -70,6 +71,68 @@ describe('settings reminder formatting', () => {
     await expect(result).resolves.toBe(true);
     expect(browserConfirmCalled).toBe(false);
     expect(dom.window.document.getElementById('confirm-layer').classList.contains('hidden')).toBe(true);
+  });
+
+  it('focuses cancel for dangerous actions and restores the triggering control', async () => {
+    const { dom, helpers } = loadSettings(`
+      <button id="trigger" type="button">删除</button>
+      <div id="confirm-layer" class="confirm-layer hidden" aria-hidden="true">
+        <div class="confirm-island" role="dialog">
+          <strong id="confirm-title"></strong>
+          <span id="confirm-message"></span>
+          <button id="confirm-cancel" type="button"></button>
+          <button id="confirm-ok" type="button"></button>
+        </div>
+      </div>
+    `);
+    const trigger = dom.window.document.getElementById('trigger');
+    trigger.focus();
+    const result = helpers.confirmDialog({ title: '删除提醒', okText: '删除' });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    const cancel = dom.window.document.getElementById('confirm-cancel');
+    expect(dom.window.document.activeElement).toBe(cancel);
+    dom.window.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'Enter', cancelable: true }));
+
+    await expect(result).resolves.toBe(false);
+    expect(dom.window.document.activeElement).toBe(trigger);
+  });
+
+  it('traps tab focus and only confirms the focused button', async () => {
+    const { dom, helpers } = loadSettings(`
+      <div id="confirm-layer" class="confirm-layer hidden" aria-hidden="true">
+        <div class="confirm-island" role="dialog">
+          <strong id="confirm-title"></strong>
+          <span id="confirm-message"></span>
+          <button id="confirm-cancel" type="button"></button>
+          <button id="confirm-ok" type="button"></button>
+        </div>
+      </div>
+    `);
+    const result = helpers.confirmDialog({ title: '删除提醒', okText: '删除' });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const cancel = dom.window.document.getElementById('confirm-cancel');
+    const ok = dom.window.document.getElementById('confirm-ok');
+
+    cancel.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'Tab', shiftKey: true, bubbles: true, cancelable: true }));
+    expect(dom.window.document.activeElement).toBe(ok);
+    dom.window.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true }));
+    expect(dom.window.document.activeElement).toBe(cancel);
+    ok.focus();
+    dom.window.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'Enter', cancelable: true }));
+
+    await expect(result).resolves.toBe(true);
+  });
+
+  it('refuses dangerous confirmation when the in-app dialog is unavailable', async () => {
+    const { dom, helpers } = loadSettings();
+    let browserConfirmCalled = false;
+    dom.window.confirm = () => {
+      browserConfirmCalled = true;
+      return true;
+    };
+    await expect(helpers.confirmDialog({ title: '删除提醒', okText: '删除' })).resolves.toBe(false);
+    expect(browserConfirmCalled).toBe(false);
   });
 
   it('keeps one-shot schedule compact and avoids repeating the fire time', () => {

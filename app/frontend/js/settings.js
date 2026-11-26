@@ -403,27 +403,40 @@ function confirmDialog(options = {}) {
   const ok = $("confirm-ok");
   const cancel = $("confirm-cancel");
   if (!layer || !title || !message || !ok || !cancel) {
+    // 对话框缺失时拒绝危险操作，不能退回浏览器默认确认。
+    if (options.tone !== "primary") return Promise.resolve(false);
     return Promise.resolve(window.confirm(options.message || options.title || "确认操作？"));
   }
 
+  const dangerous = options.tone !== "primary";
+  const previousFocus = document.activeElement;
   title.textContent = options.title || "确认操作";
   message.textContent = options.message || "";
   ok.textContent = options.okText || "确认";
   cancel.textContent = options.cancelText || "取消";
-  ok.classList.toggle("danger", options.tone !== "primary");
+  ok.classList.toggle("danger", dangerous);
 
   layer.classList.remove("hidden");
   layer.setAttribute("aria-hidden", "false");
-  window.setTimeout(() => ok.focus(), 0);
+  const focusTimer = window.setTimeout(() => {
+    (dangerous ? cancel : ok).focus({ preventScroll: true });
+  }, 0);
 
   return new Promise((resolve) => {
+    let settled = false;
     const finish = (value) => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(focusTimer);
       layer.classList.add("hidden");
       layer.setAttribute("aria-hidden", "true");
       ok.removeEventListener("click", onOk);
       cancel.removeEventListener("click", onCancel);
       layer.removeEventListener("click", onLayer);
       window.removeEventListener("keydown", onKey);
+      if (previousFocus?.isConnected && typeof previousFocus.focus === "function") {
+        previousFocus.focus({ preventScroll: true });
+      }
       resolve(value);
     };
     const onOk = () => finish(true);
@@ -432,8 +445,30 @@ function confirmDialog(options = {}) {
       if (event.target === layer) finish(false);
     };
     const onKey = (event) => {
-      if (event.key === "Escape") finish(false);
-      if (event.key === "Enter") finish(true);
+      if (event.key === "Escape") {
+        event.preventDefault();
+        finish(false);
+        return;
+      }
+      if (event.key === "Tab") {
+        const first = cancel;
+        const last = ok;
+        if (event.shiftKey && document.activeElement === first) {
+          event.preventDefault();
+          last.focus();
+        } else if (!event.shiftKey && document.activeElement === last) {
+          event.preventDefault();
+          first.focus();
+        } else if (!layer.contains(document.activeElement)) {
+          event.preventDefault();
+          (dangerous ? cancel : ok).focus();
+        }
+        return;
+      }
+      if (event.key === "Enter" && (document.activeElement === ok || document.activeElement === cancel)) {
+        event.preventDefault();
+        document.activeElement.click();
+      }
     };
     ok.addEventListener("click", onOk);
     cancel.addEventListener("click", onCancel);
@@ -770,24 +805,12 @@ function renderOverviewNotices(ai) {
 }
 
 function musicModeNotice(status) {
-  if (!status) return null;
-  if (status.phase === "error") {
-    return ["音乐模式异常", status.last_error || "系统音频监听失败"];
-  }
-  if (status.phase === "reacting") {
-    const energy = Math.round((Number(status.last_energy) || 0) * 100);
-    return ["正在跟随音乐", `能量 ${energy}%`];
-  }
-  if (status.phase === "silent") {
-    return ["音乐模式待机", "没听到系统声音"];
-  }
-  if (status.phase === "listening") {
-    return ["音乐模式监听中", "等待系统声音"];
-  }
-  if (status.enabled === false) {
-    return ["音乐模式已关闭", "设置中禁用"];
-  }
-  return null;
+  const display = window.UiState?.musicMode(status) || {
+    title: "音乐舞动",
+    detail: "读取状态中…",
+    notice: false,
+  };
+  return display.notice ? [display.title, display.detail] : null;
 }
 
 async function loadMusicModeStatus() {

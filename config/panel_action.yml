@@ -4,10 +4,10 @@
 
 defaults:
   terminal: powershell
-  width: 480
-  height: 420
-  columns: 3
-  rows: 3
+  width: 420
+  height: 290
+  columns: 2
+  rows: 4
 
 actions:
   invasion:
@@ -23,13 +23,6 @@ actions:
     order: 20
     type: builtin
     command: gamelib
-
-  music:
-    label: 跟随音乐
-    icon: "♪"
-    order: 30
-    type: builtin
-    command: music
 
   game:
     label: 毛线球大作战

@@ -109,20 +109,8 @@
     localStorage.setItem("agentWatchExpanded", JSON.stringify([...expanded]));
   }
 
-  function attentionRank(session) {
-    const status = String(session.status || "").toLowerCase();
-    if (status === "waiting" || status === "error") return 0;
-    if (status === "working" || status === "tool_running" || status === "compacting") return 1;
-    if (status === "done") return 2;
-    return 3;
-  }
-
   function sortedSessions(sessions) {
-    return [...sessions].sort((left, right) => {
-      const byAttention = attentionRank(left) - attentionRank(right);
-      if (byAttention) return byAttention;
-      return Number(left.age_sec ?? 0) - Number(right.age_sec ?? 0);
-    });
+    return window.UiState.sortAgentSessions(sessions);
   }
 
   function compactMachine(machine) {
@@ -163,11 +151,7 @@
   }
 
   function statusLabel(status) {
-    if (status === "waiting") return "等你处理";
-    if (status === "error") return "执行失败";
-    if (status === "compacting") return "整理上下文";
-    if (status === "done") return "完成";
-    return "";
+    return window.UiState.agentStatusLabel(status);
   }
 
   function isDoneStatus(status) {

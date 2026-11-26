@@ -8,6 +8,7 @@ const script = readFileSync(scriptPath, 'utf8');
 // agent_watch.js 依赖 agent_sources.js 提供的 window.AgentSources（与页面加载顺序一致）。
 const sourcesScript = readFileSync(resolve(process.cwd(), 'js/agent_sources.js'), 'utf8');
 const iconsScript = readFileSync(resolve(process.cwd(), 'js/agent_icons.js'), 'utf8');
+const uiStateScript = readFileSync(resolve(process.cwd(), 'js/ui_state.js'), 'utf8');
 
 function createDom(invoke) {
   const dom = new JSDOM(`<!doctype html>
@@ -27,6 +28,7 @@ function createDom(invoke) {
   dom.window.setInterval = () => 0;
   dom.window.eval(sourcesScript);
   dom.window.eval(iconsScript);
+  dom.window.eval(uiStateScript);
   dom.window.eval(script);
   return dom;
 }

@@ -8,13 +8,22 @@
   <link rel="stylesheet" href="/css/panel.css" />
 </head>
 <body>
-  <div class="panel">
-    <div class="panel-header">
-      <span class="title" id="panel-title-main">BitCat</span>
-      <span class="title hidden" id="panel-title">游戏库 · B 返回</span>
-    </div>
-    <div class="grid" id="grid"></div>
-  </div>
+  <main class="panel" aria-label="游戏快捷面板">
+    <header class="panel-header">
+      <div class="heading-group">
+        <button class="back-button hidden" id="panel-back" type="button" aria-label="返回主视图">
+          <span aria-hidden="true">‹</span> 返回
+        </button>
+        <h1 class="title" id="panel-title">玩一会儿</h1>
+      </div>
+      <div class="header-actions">
+        <span class="hint" id="panel-hint">方向键选择 · A 确认</span>
+        <button class="close-button" id="panel-close" type="button" aria-label="关闭面板">×</button>
+      </div>
+    </header>
+    <div class="grid" id="grid" role="listbox" aria-label="游戏"></div>
+    <div class="feedback hidden" id="panel-feedback" role="status" aria-live="polite"></div>
+  </main>
   <script src="/js/panel.js"></script>
 </body>
 </html>
