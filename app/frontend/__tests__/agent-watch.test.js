@@ -261,8 +261,9 @@ describe('agent watch metadata', () => {
     expect(expandedCard.classList.contains('expanded')).toBe(true);
     expect(expandedCard.getAttribute('aria-expanded')).toBe('true');
     expect(expandedCard.querySelector('.task-detail')?.textContent).toContain('将执行 cargo test');
-    expect(expandedCard.querySelector('.task-context')?.textContent).toContain('Claude');
-    expect(expandedCard.querySelector('.task-context')?.textContent).toContain('qy113');
+    // 来源/设备只在徽章行出现一次；展开态 context 不再重复它们。
+    expect(expandedCard.querySelector('.task-source-badge')).not.toBeNull();
+    expect(expandedCard.querySelector('.task-context')?.textContent || '').not.toContain('Claude');
     expect(expandedCard.querySelector('.task-meta')).toBeNull();
     expect(expandedCard.querySelector('[data-action="open"]')).toBeNull();
     expect(expandedCard.querySelector('.task-expanded-actions')).toBeNull();
@@ -529,7 +530,12 @@ describe('agent watch subtask grouping', () => {
     const doc = dom.window.document;
     // 只渲染主卡片；子会话聚合进去。
     expect(doc.querySelectorAll('.task-card')).toHaveLength(1);
-    expect(doc.querySelector('.task-card .task-subtask-count')?.textContent).toBe('2 运行中');
+    const chip = doc.querySelector('.task-card .task-subtask-count');
+    // chip 只显计数，状态靠颜色；悬浮 tooltip 给子任务明细。
+    expect(chip?.textContent).toBe('2');
+    expect(chip?.dataset.state).toBe('needs');
+    expect(chip?.title).toContain('Search');
+    expect(chip?.title).toContain('Read');
 
     // 展开后显示子任务明细行。
     doc.querySelector('.task-card').click();

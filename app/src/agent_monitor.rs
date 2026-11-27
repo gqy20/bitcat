@@ -7,7 +7,7 @@
 use bitcat_core::agent_nudge::{AgentNudge, AgentNudgeDecision, AgentNudgeKind, AgentNudgePolicy};
 use bitcat_core::agent_session::{
     apply_session_event, sort_sessions, AgentSession, AgentSessionEvent, AgentSessionOrigin,
-    AgentSessionView, AgentSource,
+    AgentSessionView, AgentSource, AgentStatus,
 };
 use bitcat_core::app_settings::{AgentWatchSettings, AppSettings};
 use bitcat_core::claude_code::{is_codex_internal_prompt, ClaudeHookEvent};
@@ -58,6 +58,9 @@ pub struct SharedAgentMonitor {
     last_persist_at: Mutex<Option<std::time::Instant>>,
     last_session_snapshot_log_at_ms: Mutex<Option<u64>>,
     nudge_skip_log_at_ms: Mutex<HashMap<String, u64>>,
+    /// 用户「已查看」标记时间戳。抑制同一注意力 episode 的重复提醒与卡片占位，
+    /// 直到出现更新的待处理/失败 episode 才解除（见 clear_ack_if_new_episode）。
+    ack_at_ms: Mutex<HashMap<String, u64>>,
 }
 
 impl Default for SharedAgentMonitor {
@@ -71,6 +74,7 @@ impl Default for SharedAgentMonitor {
             last_persist_at: Mutex::new(None),
             last_session_snapshot_log_at_ms: Mutex::new(None),
             nudge_skip_log_at_ms: Mutex::new(HashMap::new()),
+            ack_at_ms: Mutex::new(HashMap::new()),
         }
     }
 }
@@ -159,12 +163,14 @@ impl SharedAgentMonitor {
             .last_event_at_ms
             .lock()
             .map_err(|e| format!("agent last event lock poisoned: {e}"))?;
-        Ok(snapshot_from_sessions(
+        let mut snapshot = snapshot_from_sessions(
             sort_sessions(sessions.values().cloned().collect()),
             now_ms,
             event_count,
             last_event_at_ms,
-        ))
+        );
+        self.apply_ack_quiet(&mut snapshot);
+        Ok(snapshot)
     }
 
     fn next_event_seq(&self, now_ms: u64) -> Result<u64, String> {
@@ -180,12 +186,45 @@ impl SharedAgentMonitor {
         Ok(*count)
     }
 
-    fn remove_session(&self, session_id: &str) -> Result<(), String> {
-        self.sessions
+    /// 标记会话「已查看」：隐藏卡片并抑制重复提醒，直到新的待处理/失败 episode。
+    fn acknowledge(&self, session_id: &str, now_ms: u64) {
+        if let Ok(mut ack) = self.ack_at_ms.lock() {
+            ack.insert(session_id.to_string(), now_ms);
+        }
+    }
+
+    fn is_acknowledged(&self, session_id: &str) -> bool {
+        self.ack_at_ms
             .lock()
-            .map_err(|e| format!("agent sessions lock poisoned: {e}"))?
-            .remove(session_id);
-        Ok(())
+            .map(|ack| ack.contains_key(session_id))
+            .unwrap_or(false)
+    }
+
+    /// 出现比标记更新的待处理/失败 episode 时解除「已查看」，让卡片重新浮现并提醒。
+    fn clear_ack_if_new_episode(&self, session_id: &str, status_changed_at_ms: u64) {
+        if let Ok(mut ack) = self.ack_at_ms.lock() {
+            if ack
+                .get(session_id)
+                .is_some_and(|at| status_changed_at_ms > *at)
+            {
+                ack.remove(session_id);
+            }
+        }
+    }
+
+    /// 已查看的会话在快照里置 quiet：浮窗/徽章不再占位，但保留在 monitor 以抑制提醒。
+    fn apply_ack_quiet(&self, snapshot: &mut AgentSessionsSnapshot) {
+        let Ok(ack) = self.ack_at_ms.lock() else {
+            return;
+        };
+        if ack.is_empty() {
+            return;
+        }
+        for view in &mut snapshot.sessions {
+            if ack.contains_key(&view.session_id) {
+                view.display.quiet = true;
+            }
+        }
     }
 
     /// 启动时从状态文件恢复最近的会话，避免 bitcat 重启后运行中的任务"失联"。
@@ -228,6 +267,9 @@ impl SharedAgentMonitor {
                 sessions.insert(session.session_id.clone(), session);
             }
         }
+        if let Ok(mut ack) = self.ack_at_ms.lock() {
+            ack.extend(state.ack_at_ms);
+        }
         if count > 0 || expired > 0 || migrated {
             info!(count, expired, migrated, "agent watch sessions restored");
         }
@@ -260,6 +302,11 @@ impl SharedAgentMonitor {
                     policy.remove_session(id);
                 }
             }
+            if let Ok(mut ack) = self.ack_at_ms.lock() {
+                for id in &evicted {
+                    ack.remove(id);
+                }
+            }
             info!(count = evicted.len(), "agent watch stale sessions evicted");
         }
         evicted.len()
@@ -288,10 +335,21 @@ impl SharedAgentMonitor {
             return;
         };
         let path = dir.join(AGENT_WATCH_STATE_FILE);
+        let ack_at_ms: HashMap<String, u64> = self
+            .ack_at_ms
+            .lock()
+            .map(|ack| {
+                ack.iter()
+                    .filter(|(id, _)| sessions.iter().any(|s| &s.session_id == *id))
+                    .map(|(id, at)| (id.clone(), *at))
+                    .collect()
+            })
+            .unwrap_or_default();
         let state = AgentWatchPersistedState {
             schema_version: AGENT_WATCH_STATE_VERSION,
             saved_at_ms: now_ms,
             sessions,
+            ack_at_ms,
         };
         let Ok(body) = serde_json::to_string(&state) else {
             return;
@@ -414,6 +472,8 @@ struct AgentWatchPersistedState {
     schema_version: u32,
     saved_at_ms: u64,
     sessions: Vec<AgentSession>,
+    #[serde(default)]
+    ack_at_ms: HashMap<String, u64>,
 }
 
 fn legacy_state_version() -> u32 {
@@ -688,7 +748,7 @@ fn view_response(app: &AppHandle, method: &str, path: &str, body: &str) -> ViewR
                 json_error("missing sessionId"),
             );
         }
-        let _ = monitor.remove_session(session_id);
+        monitor.acknowledge(session_id, now_ms());
         let snapshot = monitor
             .snapshot(now_ms())
             .and_then(|snapshot| serde_json::to_string(&snapshot).map_err(|e| e.to_string()));
@@ -1115,9 +1175,12 @@ fn watch_page_html() -> String {
 
     function detailOf(session) {
       const display = session.display || {};
+      const head = String(display.headline || '').trim();
       const lines = [display.detail, session.user_prompt_preview, session.last_response_preview]
         .map(v => String(v || '').trim())
-        .filter(Boolean);
+        .filter(Boolean)
+        // headline 已含文件名等 detail 时不再重复（与桌面浮窗同款包含去重）。
+        .filter(v => !head || (v !== head && !head.includes(v)));
       const detail = [...new Set(lines)].join('\n');
       return detail.length > 900 ? `${detail.slice(0, 900)}...` : detail;
     }
@@ -1126,7 +1189,7 @@ fn watch_page_html() -> String {
       const display = session.display || {};
       const meta = [];
       if (session.machine) meta.push({ value: session.machine, className: 'device' });
-      meta.push({ value: session.workspace_name || 'unknown' });
+      // 项目名已是卡片标题，meta 不再重复；保留设备/来源/用量/子任务。
       meta.push({ value: display.source_label || session.source || 'Agent' });
       if (display.usage_label) meta.push({ value: display.usage_label });
       if (display.subtask_label) meta.push({ value: display.subtask_label });
@@ -1142,7 +1205,7 @@ fn watch_page_html() -> String {
             ${meta.map(item => `<span class="${esc(item.className || '')}" title="${esc(item.value)}">${esc(item.value)}</span>`).join('')}
           </div>
           <div class="detail">${esc(subtitleOf(session))}${detail ? '\n' + esc(detail) : ''}</div>
-          <button class="dismiss" type="button" data-id="${esc(session.session_id)}" title="Hide this task" aria-label="Hide this task">×</button>
+          <button class="dismiss" type="button" data-id="${esc(session.session_id)}" title="Mark viewed, stop repeat alerts" aria-label="Mark viewed, stop repeat alerts">×</button>
         </div>`;
     }
 
@@ -1338,12 +1401,16 @@ pub fn handle_hook_payload(app: &AppHandle, raw: &str) -> Result<(), String> {
             .map_err(|e| format!("agent sessions lock poisoned: {e}"))?;
         let changed = apply_session_event(&mut sessions, event);
         let updated = sessions.get(&updated_session_id).cloned();
+        // 已查看抑制：更新的待处理/失败 episode 解除标记，卡片重新浮现并提醒。
+        if let Some(s) = updated.as_ref() {
+            if matches!(s.status, AgentStatus::Waiting | AgentStatus::Error) {
+                monitor.clear_ack_if_new_episode(&s.session_id, s.status_changed_at_ms);
+            }
+        }
         let sorted = sort_sessions(sessions.values().cloned().collect());
-        (
-            snapshot_from_sessions(sorted, now_ms, seq, Some(now_ms)),
-            updated,
-            changed,
-        )
+        let mut snapshot = snapshot_from_sessions(sorted, now_ms, seq, Some(now_ms));
+        monitor.apply_ack_quiet(&mut snapshot);
+        (snapshot, updated, changed)
     };
 
     // 高频心跳事件（如 opencode session.updated）不触发 UI 与 nudge，
@@ -1500,6 +1567,21 @@ fn evaluate_nudge(
         return Ok(());
     }
     let settings = AppSettings::load().agent_watch;
+    // 已查看：用户处理过的 episode 不再重复提醒，直到新的待处理/失败 episode
+    // （ingest 路径已解除标记）。决策落日志，保证"为什么没提醒"可复盘。
+    if monitor.is_acknowledged(&session.session_id) {
+        write_nudge_log(AgentNudgeLogRecord {
+            seq: now_ms,
+            at_ms: now_ms,
+            session_id: session.session_id.clone(),
+            kind: "none".to_string(),
+            decision: "skipped".to_string(),
+            status: session.status.as_str().to_string(),
+            reason: Some("acknowledged".to_string()),
+            message: None,
+        });
+        return Ok(());
+    }
     // 静默时段：抑制全部 agent 提醒（通知/TTS/气泡），浮窗照常显示。
     // 决策写入 nudge 日志，保证"刚才为什么没提醒"可复盘。
     if settings.quiet_hours.contains_now() {
@@ -1720,7 +1802,9 @@ fn agent_toast_payload(
     let view = AgentSessionView::from_session(session, now_ms());
     let project = view.display.project.trim();
     let source = view.display.source_label.trim();
-    let context = [project, source]
+    let machine = session.machine.as_deref().unwrap_or("").trim();
+    // 标题已含项目名；context 补充来源与设备，避免项目名出现两遍。
+    let context = [source, machine]
         .into_iter()
         .filter(|value| !value.is_empty())
         .collect::<Vec<_>>()
@@ -1929,7 +2013,9 @@ pub async fn cmd_dismiss_agent_session(
     monitor: tauri::State<'_, SharedAgentMonitor>,
     session_id: String,
 ) -> Result<AgentSessionsSnapshot, String> {
-    monitor.remove_session(&session_id)?;
+    // 「已查看」而非删除：保留会话以抑制重复提醒，卡片置 quiet 隐藏，
+    // 直到新的待处理/失败 episode 才重新浮现。
+    monitor.acknowledge(&session_id, now_ms());
     monitor.persist_sessions(now_ms());
     let snapshot = monitor.snapshot(now_ms())?;
     crate::emit_to_windows(
@@ -1996,6 +2082,45 @@ mod tests {
     use super::*;
     use bitcat_core::agent_session::{apply_session_event, AgentSource, AgentStatus};
     use rstest::rstest;
+
+    #[test]
+    fn acknowledge_quiets_card_until_new_attention_episode() {
+        let monitor = SharedAgentMonitor::default();
+        let session: AgentSession = serde_json::from_str(
+            r#"{"session_id":"s1","source":"claude_code","status":"waiting","workspace":"/p","updated_at_ms":1000,"status_changed_at_ms":1000,"needs_user":true}"#,
+        )
+        .unwrap();
+        monitor
+            .sessions
+            .lock()
+            .unwrap()
+            .insert("s1".into(), session);
+
+        monitor.acknowledge("s1", 2000);
+        assert!(monitor.is_acknowledged("s1"));
+        let snap = monitor.snapshot(3000).unwrap();
+        let view = snap.sessions.iter().find(|v| v.session_id == "s1").unwrap();
+        assert!(
+            view.display.quiet,
+            "acknowledged card should be quiet/hidden"
+        );
+
+        // 更新的待处理 episode 解除标记，卡片重新浮现。
+        monitor.clear_ack_if_new_episode("s1", 4000);
+        assert!(!monitor.is_acknowledged("s1"));
+        let snap2 = monitor.snapshot(5000).unwrap();
+        let view2 = snap2
+            .sessions
+            .iter()
+            .find(|v| v.session_id == "s1")
+            .unwrap();
+        assert!(!view2.display.quiet);
+
+        // 旧于标记的 episode 不解除。
+        monitor.acknowledge("s1", 6000);
+        monitor.clear_ack_if_new_episode("s1", 5000);
+        assert!(monitor.is_acknowledged("s1"));
+    }
 
     #[test]
     fn snapshot_sorts_and_marks_primary() {
@@ -2154,7 +2279,7 @@ mod tests {
     )]
     #[case(
         r#"{"hookEventName":"PostToolUseFailure","sessionId":"z-session","cwd":"D:\\repo","toolName":"Bash","toolInput":{"command":"cargo test"},"error":"failed","isInterrupt":false}"#,
-        AgentStatus::Error
+        AgentStatus::Working
     )]
     #[case(
         r#"{"hookEventName":"Stop","sessionId":"z-session","cwd":"D:\\repo","lastAssistantMessage":"修复完成"}"#,
@@ -2407,6 +2532,7 @@ mod tests {
             schema_version: 1,
             saved_at_ms: 10,
             sessions: vec![suggestion, user],
+            ack_at_ms: HashMap::new(),
         };
 
         assert!(migrate_agent_watch_state(&mut state));
@@ -2693,7 +2819,7 @@ mod tests {
         let toast = agent_toast_payload(&nudge, &session);
 
         assert_eq!(toast.title, "data 等你处理");
-        assert_eq!(toast.context, "data · Claude Code");
+        assert_eq!(toast.context, "Claude Code · qy113");
         assert_eq!(toast.detail, "Shell 需要确认");
         assert!(!toast.title.contains("/mnt/"));
         assert!(!toast.detail.contains("Monitor event"));

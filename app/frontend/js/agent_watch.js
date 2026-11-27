@@ -179,17 +179,9 @@
   }
 
   function renderContext(view) {
-    const machine = view.machine
-      ? `<span class="task-device" data-tooltip="设备 ${escapeAttr(view.machine)}">${escapeHtml(view.machine)}</span>`
-      : "";
-    const source = view.source
-      ? `<span class="task-source" data-tooltip="${escapeAttr(view.source)}">${escapeHtml(view.source)}</span>`
-      : "";
-    const usage = view.usage
-      ? `<span class="task-usage" data-tooltip="${escapeAttr(view.usageTooltip)}">${escapeHtml(view.usage)}</span>`
-      : "";
-    if (!machine && !source && !usage) return "";
-    return `${source}${machine}${usage}`;
+    // 来源/设备已由徽章行常显，展开态 context 只补充徽章没有的用量，避免同一信息两遍。
+    if (!view.usage) return "";
+    return `<span class="task-usage" data-tooltip="${escapeAttr(view.usageTooltip)}">${escapeHtml(view.usage)}</span>`;
   }
 
   function detailText(view, session) {
@@ -245,15 +237,37 @@
     };
   }
 
+  function subtaskChildren(session, allSessions) {
+    return allSessions.filter(
+      (candidate) =>
+        candidate.background &&
+        candidate.parent_session_id === session.session_id &&
+        !candidate.display?.quiet &&
+        String(candidate.status || "").toLowerCase() !== "idle"
+    );
+  }
+
+  // 计数 chip 只显数字，状态靠颜色表达；悬浮 tooltip 给出子任务明细。
+  function subtaskSummary(session, allSessions) {
+    const kids = subtaskChildren(session, allSessions);
+    if (!kids.length) return { count: 0, state: "", tooltip: "" };
+    const statuses = kids.map((c) => String(c.status || "").toLowerCase());
+    const state = statuses.some((s) => s === "waiting" || s === "error")
+      ? "needs"
+      : statuses.some((s) => s === "working" || s === "tool_running" || s === "compacting")
+        ? "active"
+        : "done";
+    const lines = kids.slice(0, 6).map((c) => {
+      const d = c.display || {};
+      const label = d.action_label || d.headline || statusLabel(c.status);
+      return `${label} · ${statusLabel(c.status)}`;
+    });
+    if (kids.length > 6) lines.push(`… 共 ${kids.length} 个子任务`);
+    return { count: kids.length, state, tooltip: lines.join("\n") };
+  }
+
   function subtaskRows(session, allSessions) {
-    return allSessions
-      .filter(
-        (candidate) =>
-          candidate.background &&
-          candidate.parent_session_id === session.session_id &&
-          !candidate.display?.quiet &&
-          String(candidate.status || "").toLowerCase() !== "idle"
-      )
+    return subtaskChildren(session, allSessions)
       .map((candidate) => {
         const display = candidate.display || {};
         const status = String(candidate.status || "").toLowerCase();
@@ -295,7 +309,7 @@
           <div class="task-actions"><button class="task-action" type="button" data-action="open-workspace" title="打开这个任务的文件夹" aria-label="打开这个任务的文件夹">打开目录</button></div>
         ` : ""}
       </div>
-      <button class="task-dismiss" type="button" data-action="dismiss" title="隐藏这条任务" aria-label="隐藏这条任务">×</button>`;
+      <button class="task-dismiss" type="button" data-action="dismiss" title="标记已查看，不再重复提醒" aria-label="标记已查看，不再重复提醒">×</button>`;
   }
 
   function updateCard(card, session, view, isExpanded, allSessions) {
@@ -339,9 +353,19 @@
     deviceBadge.title = view.machine ? `设备 ${view.machine}` : "";
 
     const subtaskCount = card.querySelector(".task-subtask-count");
-    AgentIcons?.setText(subtaskCount, view.subtaskLabel);
-    subtaskCount.hidden = !view.subtaskLabel;
-    subtaskCount.dataset.tooltip = view.subtaskLabel;
+    const sub = subtaskSummary(session, allSessions);
+    AgentIcons?.setText(subtaskCount, sub.count ? String(sub.count) : "");
+    subtaskCount.hidden = !sub.count;
+    subtaskCount.dataset.state = sub.state;
+    subtaskCount.dataset.tooltip = sub.tooltip;
+    subtaskCount.title = sub.tooltip;
+    // 视觉只留数字，但读屏仍播报完整语义。
+    subtaskCount.setAttribute(
+      "aria-label",
+      sub.count
+        ? `${sub.count} 个子任务${sub.state === "needs" ? "，有待处理" : sub.state === "done" ? "，已完成" : "，运行中"}`
+        : ""
+    );
 
     const age = card.querySelector(".task-age");
     AgentIcons?.setText(age, view.age);

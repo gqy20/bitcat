@@ -584,6 +584,19 @@ body.dragging .watch-shell {
   white-space: nowrap;
 }
 
+/* 计数 chip 只显数字，状态由颜色表达：运行=橙、完成=绿、需处理=红。 */
+.task-subtask-count[data-state="done"] {
+  border-color: color-mix(in srgb, var(--agent-success) 35%, transparent);
+  background: color-mix(in srgb, var(--agent-success) 12%, transparent);
+  color: color-mix(in srgb, var(--agent-success) 82%, white);
+}
+
+.task-subtask-count[data-state="needs"] {
+  border-color: color-mix(in srgb, var(--agent-danger) 40%, transparent);
+  background: color-mix(in srgb, var(--agent-danger) 12%, transparent);
+  color: color-mix(in srgb, var(--agent-danger) 82%, white);
+}
+
 .task-subtasks {
   margin: 4px 0 0;
   padding: 0 0 0 17px;

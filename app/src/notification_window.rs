@@ -313,6 +313,9 @@ mod tests {
     #[test]
     fn notification_sound_respects_source_settings() {
         let mut settings = AppSettings::default();
+        // 默认静音（D3）；本测试验证来源开关逻辑，先显式开启。
+        settings.appearance.notification_sound_enabled = true;
+        settings.appearance.notification_sound_reminder = true;
         assert!(should_play_notification_sound(
             &payload("reminder", "warning"),
             &settings
@@ -335,6 +338,8 @@ mod tests {
     #[test]
     fn agent_watch_sound_can_skip_when_tts_is_enabled() {
         let mut settings = AppSettings::default();
+        settings.appearance.notification_sound_enabled = true;
+        settings.appearance.notification_sound_agent_watch = true;
         settings.agent_watch.use_tts = true;
         assert!(!should_play_notification_sound(
             &payload("agent_watch", "success"),

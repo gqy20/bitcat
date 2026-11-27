@@ -293,7 +293,8 @@ pub fn map_hook_status(name: &str) -> AgentStatus {
         "posttoolbatch" => AgentStatus::Working,
         "sessionend" => AgentStatus::Idle,
         "notification" => AgentStatus::Waiting,
-        "permissiondenied" => AgentStatus::Waiting,
+        // 用户已拒绝权限＝用户已行动，Claude 会继续工作，不应再标「待处理」。
+        "permissiondenied" => AgentStatus::Working,
         // 工具失败（命令非零退出、Edit 未匹配等）由 Claude 自行消化并继续工作，
         // 不是会话级错误；真正的回合失败由 StopFailure 表达。映射 Working，
         // 避免把普通工具失败误报成「遇到异常了」并置顶提醒。
@@ -686,7 +687,7 @@ mod tests {
         assert_eq!(map_hook_status("StopFailure"), AgentStatus::Error);
         assert_eq!(map_hook_status("SubagentStop"), AgentStatus::Working);
         assert_eq!(map_hook_status("SubagentStopFailure"), AgentStatus::Working);
-        assert_eq!(map_hook_status("PermissionDenied"), AgentStatus::Waiting);
+        assert_eq!(map_hook_status("PermissionDenied"), AgentStatus::Working);
         assert_eq!(map_hook_status("PostToolUseFailure"), AgentStatus::Working);
         assert_eq!(map_hook_status("Notification"), AgentStatus::Waiting);
         assert_eq!(map_hook_status("SessionEnd"), AgentStatus::Idle);
