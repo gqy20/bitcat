@@ -149,22 +149,29 @@ actions:
 
 ## config/panel_action.yml
 
-快捷面板布局和按钮来自该文件。当前默认 480x360、2x2，四个入口都是内置小游戏：
+快捷面板布局和按钮来自该文件。当前默认 360×290；主视图只保留 1 个主推游戏和 1 个游戏库入口，其余游戏收进二级游戏库（两列）：
 
 ```yaml
 defaults:
-  width: 480
-  height: 360
+  width: 360
+  height: 290
   columns: 2
-  rows: 2
+  rows: 4
 
 actions:
-  game:
-    label: 毛线球大作战
-    icon: "🎮"
+  invasion:
+    label: 桌面保卫战
+    icon: "🛡"
     order: 10
     type: builtin
-    command: game
+    command: invasion
+
+  gamelib:
+    label: 游戏库
+    icon: "🎲"
+    order: 20
+    type: builtin
+    command: gamelib
 ```
 
 支持：

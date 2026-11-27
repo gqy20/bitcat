@@ -200,10 +200,10 @@ panel / AI start_game → ActionBus 内置游戏动作
 
 | 游戏 | 操作 | 复杂度 |
 |------|------|--------|
-| 毛线球大作战（Snake） | 方向键转向，A 加速 | 已落地 |
+| 单词贪吃蛇（Snake） | 方向键转向，A 加速 | 已落地 |
 | 翻牌配对（Memory） | 方向键移动 + A 翻牌 | 已落地 |
 | 接食物（Catch） | 方向键移动篮子 | 已落地 |
-| 飞机守护战（Battle） | 方向键移动，A 射击，X/Y/L1 技能 | 已落地 |
+| 守护召唤战（Battle） | 方向键移动，A 射击，X/Y/L1 技能 | 已落地 |
 | 五子棋（Gomoku） | 棋盘落子 + AI 思路/讲解 | 已落地；结构化 commentary 已稳定 |
 | 猫猫擂台（Arena） | 3D 对战训练 | 已落地 |
 | Pixel Beads（Beads） | 调色/放置/撤销 | 已落地 |
@@ -478,8 +478,8 @@ pet/bubble/panel ──→ E2 状态呈现与手柄操作
 
 推荐最短路径：
 
-1. E1 已有本地/远程只读 MVP：继续补 JSONL watcher、PID 存活检测和真实 hook 端到端回归。信噪比治理已落地（2026-11-26）：空闲 Notification、PostToolUseFailure、PermissionDenied 不再误报「待处理/遇到异常」。
-2. E2 已有浮动任务栈和顶部通知：已查看标记已落地（2026-11-26）；下一步收敛到 panel 页签，补静音/置顶等交互。
+1. E1 已有本地/远程只读 MVP：继续补 JSONL watcher、PID 存活检测和真实 hook 端到端回归。信噪比治理已落地（2026-11-26）：空闲 Notification、PostToolUseFailure、PermissionDenied 不再误报「待处理/遇到异常」。游戏 HUD 去重已落地（2026-11-27）：Gomoku/Invasion/Snake 不再 DOM+Canvas 双显，Battle/Arena 专用 HUD 单一来源，初始化不再闪现默认 HUD。
+2. E2 已有浮动任务栈和顶部通知：已查看标记已落地（2026-11-26）；Agent Watch 展开正文、Pet Inbox 元信息、设置页提醒计数等重复展示已于 2026-11-27 清理。下一步收敛到 panel 页签，补静音/置顶等交互。
 3. 复用 B4：把会话控制动作纳入同一套审计和安全提示。
 4. 最后考虑 E3/E4：可控唤醒、多工作区、远程机 sidecar。
 

@@ -304,7 +304,6 @@
         </div>
         ${isExpanded ? `
           <div class="task-context"></div>
-          <p class="task-detail"></p>
           ${hasSubtasks ? `<ul class="task-subtasks"></ul>` : ""}
           <div class="task-actions"><button class="task-action" type="button" data-action="open-workspace" title="打开这个任务的文件夹" aria-label="打开这个任务的文件夹">打开目录</button></div>
         ` : ""}
@@ -399,9 +398,6 @@
         context.innerHTML = contextHtml;
         context.__html = contextHtml;
       }
-      const detail = card.querySelector(".task-detail");
-      AgentIcons?.setText(detail, detailText(view, session));
-      detail.hidden = !detail.textContent;
       const list = card.querySelector(".task-subtasks");
       if (list) {
         const subtaskHtml = subtasks.join("");

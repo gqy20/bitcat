@@ -178,8 +178,7 @@
       const left = Math.max(0, this.targets.filter((target) => !target.stolen).length);
       const seconds = Math.max(0, Math.ceil((45000 - this.elapsedMs) / 1000));
       const combo = this.combo > 1 ? ` - x${this.combo}` : '';
-      const pulse = this.pulseCooldownMs <= 0 ? 'pulse ready' : `pulse ${Math.ceil(this.pulseCooldownMs / 1000)}s`;
-      return `wave ${this.wave}/4 - ${left} safe - ${this.defeated}/${this.config.rules.win_length}${combo} - ${seconds}s - ${pulse}`;
+      return `wave ${this.wave}/4 - ${left} safe - ${this.defeated}/${this.config.rules.win_length}${combo} - ${seconds}s`;
     }
 
     handleInput(input) {

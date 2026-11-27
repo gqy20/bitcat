@@ -186,6 +186,14 @@ describe('Desktop Invasion rules', () => {
     expect(engine.player.y).toBe(3);
   });
 
+  it('leaves pulse status to the Canvas skill HUD', () => {
+    const { InvasionEngine } = loadInvasion();
+    const engine = new InvasionEngine(config, {});
+    engine.pulseCooldownMs = 2300;
+
+    expect(engine.hudText()).not.toMatch(/pulse/i);
+  });
+
   it('reports detailed end metrics for flawless wins', () => {
     const { InvasionEngine } = loadInvasion();
     const engine = new InvasionEngine(config, {});

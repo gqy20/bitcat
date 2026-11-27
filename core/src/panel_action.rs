@@ -47,7 +47,7 @@ fn default_terminal() -> String {
     "powershell".into()
 }
 fn default_width() -> u32 {
-    420
+    360
 }
 fn default_height() -> u32 {
     290
@@ -271,7 +271,7 @@ mod tests {
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../config/panel_action.yml");
         let config = PanelActionConfig::load(path).unwrap();
         let vm = config.to_view_model();
-        assert_eq!((vm.width, vm.height, vm.columns, vm.rows), (420, 290, 2, 4));
+        assert_eq!((vm.width, vm.height, vm.columns, vm.rows), (360, 290, 2, 4));
         // F2 收敛：主视图只留主推 Invasion + 游戏库入口，其余游戏收进 library。
         let ids: Vec<&str> = vm.actions.iter().map(|action| action.id.as_str()).collect();
         assert_eq!(ids, vec!["invasion", "gamelib"]);

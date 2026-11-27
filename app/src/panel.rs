@@ -402,7 +402,7 @@ mod tests {
     #[test]
     fn test_load_panel_actions_from_yml() {
         let config = bitcat_core::panel_action::PanelActionConfig::load(PANEL_CONFIG_PATH).unwrap();
-        assert_eq!(config.defaults.width, 420);
+        assert_eq!(config.defaults.width, 360);
         assert_eq!(config.defaults.height, 290);
         assert_eq!(config.defaults.columns, 2);
         assert_eq!(config.defaults.rows, 4);

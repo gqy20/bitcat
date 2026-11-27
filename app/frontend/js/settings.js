@@ -2680,7 +2680,6 @@ function renderReminders(review) {
     : "";
   box.innerHTML = `
     <div class="memory-meta">
-      <span>${formatNumber(review.active_count || 0)} 个活跃提醒</span>
       <span>更新于 ${escapeHtml(formatDateTime(review.generated_at))}</span>
     </div>
     ${storePath}

@@ -5,8 +5,8 @@ const MAIN_VIEW_HEIGHT = 290;
 const LOADING_VIEW_HEIGHT = 252;
 const ERROR_VIEW_HEIGHT = 196;
 const LIBRARY_COLUMNS = 2;
-const LIBRARY_ROW_HEIGHT = 84;
-const LIBRARY_GAP = 10;
+const LIBRARY_ROW_HEIGHT = 76;
+const LIBRARY_GAP = 8;
 const PANEL_CHROME_HEIGHT = 74;
 
 const ACTION_COPY = {
@@ -112,7 +112,8 @@ function renderHeader() {
   const hint = document.getElementById("panel-hint");
   if (back) back.classList.toggle("hidden", !inLibraryView || viewState === "error");
   if (title) title.textContent = inLibraryView ? "游戏库" : "玩一会儿";
-  if (hint) hint.textContent = inLibraryView ? "B 返回" : "方向键选择 · A 确认";
+  // 左侧已有「返回」按钮，右侧只提示选择/打开，避免同一动作说两遍。
+  if (hint) hint.textContent = inLibraryView ? "方向键选择 · A 打开" : "方向键选择 · A 确认";
 }
 
 function createCell(action, index) {
@@ -418,7 +419,6 @@ async function loadPanelActions() {
 
 document.addEventListener("wheel", (event) => event.preventDefault(), { passive: false });
 document.getElementById("panel-back")?.addEventListener("click", backToMain);
-document.getElementById("panel-close")?.addEventListener("click", closePanel);
 
 window.addEventListener("focus", () => loadPanelActions());
 initEvents();

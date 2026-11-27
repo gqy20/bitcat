@@ -125,7 +125,7 @@ SDL2 手柄输入 → gamepad_loop() [80ms tick, lib.rs]
 
 - **pet** — 128×128 透明窗口，Canvas 像素精灵动画
 - **bubble** — 动态高度透明窗口，AI 流式文本渲染。前端可拖拽调整，Rust follower 会跟随宠物定位
-- **panel** — 默认 480×360 玻璃面板，2×2 网格，方向键导航，布局来自 `config/panel_action.yml`
+- **panel** — 默认 360×290 紧凑玻璃面板，主视图 1 个主推游戏 + 1 个游戏库入口，方向键导航，布局来自 `config/panel_action.yml`
 - **voice** — 280×40 录音条，textarea 接收 IME 注入（预创建在屏幕外）
 - **settings** — 1040×720 设置窗口，覆盖层配置、记忆/提醒审查、用量统计和 Agent Watch 管理
 - **game** — 透明置顶小游戏窗口，支持 Snake / Memory / Catch / Battle / Gomoku / Arena / Beads / Invasion

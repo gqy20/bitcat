@@ -212,6 +212,26 @@ describe('settings reminder formatting', () => {
     // 原始 RFC3339 的时区偏移、秒和 ISO 形式都不应该泄露到卡片上
     expect(card?.textContent).not.toMatch(/[+-]\d{2}:\d{2}/);
     expect(card?.textContent).not.toContain('2026-06-02T19:45:17');
+
+    const meta = dom.window.document.querySelector('#reminder-review .memory-meta');
+    expect(meta?.textContent).toContain('更新于');
+    expect(meta?.textContent).not.toContain('活跃');
+    expect(meta?.querySelectorAll('span')).toHaveLength(1);
+    expect(dom.window.document.getElementById('reminder-status')?.textContent).toBe('1 个活跃 / 1 个总计');
+  });
+});
+
+describe('settings companion section', () => {
+  it('uses a statistics heading while keeping the duration row label', () => {
+    const html = fs.readFileSync(resolve(process.cwd(), 'settings.html'), 'utf8');
+    const dom = new JSDOM(html);
+    const heading = [...dom.window.document.querySelectorAll('h3')]
+      .find((node) => node.textContent === '陪伴统计');
+
+    expect(heading).toBeDefined();
+    const panel = heading.closest('.section-panel');
+    expect(panel.querySelector('label')?.textContent).toBe('陪伴时长');
+    dom.window.close();
   });
 });
 

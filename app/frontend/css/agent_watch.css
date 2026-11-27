@@ -424,25 +424,6 @@ body.dragging .watch-shell {
 .task-card.done .task-status-text { color: color-mix(in srgb, var(--agent-success) 82%, white); }
 .task-card.error .task-status-text { color: color-mix(in srgb, var(--agent-danger) 84%, white); }
 
-.task-detail {
-  margin: 3px 0 0 23px;
-  max-height: 92px;
-  overflow-y: auto;
-  overflow-x: hidden;
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-  color: rgba(255, 255, 255, 0.8);
-  font-family: var(--font-mono);
-  font-size: var(--type-dense-caption);
-  line-height: var(--leading-compact);
-  font-weight: var(--weight-semibold);
-  user-select: text;
-  scrollbar-width: none;
-  -ms-overflow-style: none;
-}
-
-.task-detail::-webkit-scrollbar { display: none; }
-
 .task-dismiss {
   border: 0;
   border-radius: 999px;

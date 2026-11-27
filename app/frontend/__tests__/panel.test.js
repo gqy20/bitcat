@@ -14,7 +14,6 @@ function loadPanel() {
         </div>
         <div class="header-actions">
           <span class="hint" id="panel-hint"></span>
-          <button class="close-button" id="panel-close" type="button">×</button>
         </div>
       </header>
       <div class="grid" id="grid" role="listbox"></div>
@@ -35,7 +34,7 @@ const MAIN_ACTIONS = [
   { id: 'gamelib', label: '游戏库', icon: '🎲', enabled: true },
 ];
 const LIBRARY_ACTIONS = [
-  { id: 'game', label: '毛线球大作战', icon: '🎮', enabled: true },
+  { id: 'game', label: '单词贪吃蛇', icon: '🎮', enabled: true },
   { id: 'memory', label: '翻牌配对', icon: 'M', enabled: false },
   { id: 'catch', label: '接食物', icon: 'C', enabled: true },
 ];
@@ -62,6 +61,7 @@ describe('panel game library', () => {
     expect(cells[1].classList.contains('secondary')).toBe(true);
     expect(cells[0].querySelector('.description').textContent).toContain('守住桌面');
     expect(dom.window.document.getElementById('panel-title').textContent).toBe('玩一会儿');
+    expect(dom.window.document.getElementById('panel-close')).toBeNull();
     expect(dom.window.document.getElementById('panel-back').classList.contains('hidden')).toBe(true);
   });
 
@@ -70,7 +70,7 @@ describe('panel game library', () => {
     expect(test.currentActions()).toEqual(['game', 'memory', 'catch']);
     expect(dom.window.document.querySelectorAll('.cell')).toHaveLength(3);
     expect(dom.window.document.getElementById('panel-title').textContent).toBe('游戏库');
-    expect(dom.window.document.getElementById('panel-hint').textContent).toBe('B 返回');
+    expect(dom.window.document.getElementById('panel-hint').textContent).toBe('方向键选择 · A 打开');
     const back = dom.window.document.getElementById('panel-back');
     expect(back.classList.contains('hidden')).toBe(false);
     back.click();
@@ -86,7 +86,7 @@ describe('panel game library', () => {
   it('uses different compact heights for the main and library views', () => {
     expect(test.viewportHeight()).toBe(290);
     test.showLibrary();
-    expect(test.viewportHeight()).toBe(252);
+    expect(test.viewportHeight()).toBe(234);
   });
 
   it('skips disabled games during directional navigation', () => {

@@ -33,6 +33,30 @@ function createDom(invoke) {
   return dom;
 }
 
+function createPetInboxDom(session) {
+  const dom = new JSDOM(`<!doctype html>
+    <div id="inbox-title"></div>
+    <div class="inbox-head-actions"></div>
+    <button id="inbox-close" type="button"></button>
+    <div id="inbox-body"></div>`, {
+    url: 'http://localhost/pet_inbox.html',
+    runScripts: 'outside-only',
+  });
+  dom.window.setInterval = () => 0;
+  dom.window.__TAURI__ = {
+    core: {
+      invoke: async (name) => {
+        if (name === 'cmd_get_agent_sessions') return { sessions: [session] };
+        if (name === 'cmd_get_hidden_screenshot_count') return 0;
+        if (name === 'cmd_get_recent_screenshot_analyses') return [];
+        return null;
+      },
+    },
+  };
+  dom.window.eval(readFileSync(resolve(process.cwd(), 'js/pet_inbox.js'), 'utf8'));
+  return dom;
+}
+
 describe('agent watch metadata', () => {
   let dom;
 
@@ -233,7 +257,7 @@ describe('agent watch metadata', () => {
     expect(card.querySelector('.task-icon svg')).not.toBeNull();
   });
 
-  it('expands a task row to reveal detail and contextual actions', () => {
+  it('expands a task row to reveal contextual actions without repeating its activity', () => {
     dom.window.__agentWatchTest.render({
       sessions: [{
         session_id: 's-detail',
@@ -260,7 +284,9 @@ describe('agent watch metadata', () => {
     const expandedCard = dom.window.document.querySelector('.task-card');
     expect(expandedCard.classList.contains('expanded')).toBe(true);
     expect(expandedCard.getAttribute('aria-expanded')).toBe('true');
-    expect(expandedCard.querySelector('.task-detail')?.textContent).toContain('将执行 cargo test');
+    expect(expandedCard.getAttribute('aria-label')).toBe('等待确认\n将执行 cargo test');
+    expect(expandedCard.querySelector('.task-detail')).toBeNull();
+    expect(expandedCard.querySelector('.task-activity')?.textContent).toContain('将执行 cargo test');
     // 来源/设备只在徽章行出现一次；展开态 context 不再重复它们。
     expect(expandedCard.querySelector('.task-source-badge')).not.toBeNull();
     expect(expandedCard.querySelector('.task-context')?.textContent || '').not.toContain('Claude');
@@ -317,7 +343,7 @@ describe('agent watch metadata', () => {
     expect(dom.window.document.querySelector('.task-card .task-usage')).toBeNull();
   });
 
-  it('renders running status and command as separate detail layers', () => {
+  it('keeps running status and command in the activity row and accessible label', () => {
     dom.window.__agentWatchTest.render({
       sessions: [{
         session_id: 's-shell',
@@ -339,8 +365,12 @@ describe('agent watch metadata', () => {
 
     dom.window.document.querySelector('.task-card').click();
 
-    const detail = dom.window.document.querySelector('.task-detail')?.textContent || '';
-    expect(detail).toBe('执行\nnpm mvp:play');
+    const card = dom.window.document.querySelector('.task-card');
+    expect(card.querySelector('.task-detail')).toBeNull();
+    expect(card.querySelector('.task-status-text')?.textContent).toBe('执行');
+    expect(card.querySelector('.task-action-preview')?.textContent).toBe('npm mvp:play');
+    expect(card.getAttribute('aria-label')).toBe('执行\nnpm mvp:play');
+    expect(card.textContent.match(/npm mvp:play/g)).toHaveLength(1);
   });
 
   it('dismisses a processed task through an action button', async () => {
@@ -444,8 +474,6 @@ describe('agent watch metadata', () => {
     expect(sheet).toContain('.task-identity');
     expect(sheet).toContain('.task-activity');
     expect(sheet).toContain('.watch-tooltip.visible');
-    expect(sheet).toContain('scrollbar-width: none;');
-    expect(sheet).toContain('.task-detail::-webkit-scrollbar { display: none; }');
     expect(sheet).toContain('background: transparent;');
     expect(sheet).not.toContain('.task-expanded-actions');
     expect(sheet).not.toContain('.task-open');
@@ -563,5 +591,48 @@ describe('agent watch subtask grouping', () => {
     };
     dom.window.__agentWatchTest.render({ sessions: [orphan] });
     expect(dom.window.document.querySelectorAll('.task-card')).toHaveLength(1);
+  });
+});
+
+describe('pet inbox agent summaries', () => {
+  let dom;
+
+  afterEach(() => {
+    dom?.window?.close();
+  });
+
+  async function renderSession(detail) {
+    dom = createPetInboxDom({
+      session_id: 'inbox-waiting',
+      source: 'codex',
+      workspace_name: 'bitcat',
+      status: 'waiting',
+      display: {
+        action_label: 'Shell',
+        headline: '等待确认',
+        detail,
+        project: 'bitcat',
+        source_label: 'Codex',
+        tone: 'needs_user',
+      },
+    });
+    await dom.window.__petInboxRefresh();
+    return dom.window.document.querySelector('.inbox-item.agent');
+  }
+
+  it.each([undefined, ''])('shows context once when detail is %s', async (detail) => {
+    const item = await renderSession(detail);
+    const context = 'bitcat · Codex · Shell';
+
+    expect(item.querySelector('span')?.textContent).toBe(context);
+    expect(item.querySelector('em')).toBeNull();
+    expect(item.textContent.match(/bitcat · Codex · Shell/g)).toHaveLength(1);
+  });
+
+  it('keeps secondary metadata alongside a non-empty detail', async () => {
+    const item = await renderSession('需要批准');
+
+    expect(item.querySelector('span')?.textContent).toBe('需要批准');
+    expect(item.querySelector('em')?.textContent).toBe('bitcat · Codex · Shell');
   });
 });

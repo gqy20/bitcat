@@ -571,19 +571,19 @@ impl AgentSessionDisplay {
                         .as_deref()
                         .and_then(|value| compact_preview(value, 72))
                 })
-                .unwrap_or_else(|| format!("{project} 等待确认")),
+                .unwrap_or_else(|| "等待确认".to_string()),
             AgentStatus::Error => session
                 .last_response_preview
                 .as_deref()
                 .and_then(|value| compact_preview(value, 72))
                 .or(action.detail)
-                .unwrap_or_else(|| format!("{project} 返回了错误")),
+                .unwrap_or_else(|| "返回了错误".to_string()),
             AgentStatus::Done => session
                 .last_response_preview
                 .as_deref()
                 .and_then(|text| compact_preview(text, 72))
                 .or_else(|| action.detail.clone())
-                .unwrap_or_else(|| format!("{project} 的任务已结束")),
+                .unwrap_or_else(|| "任务已结束".to_string()),
             _ => action
                 .detail
                 .or_else(|| {
@@ -592,7 +592,7 @@ impl AgentSessionDisplay {
                         .as_deref()
                         .and_then(|value| compact_preview(value, 72))
                 })
-                .unwrap_or_else(|| project.clone()),
+                .unwrap_or_default(),
         };
 
         Self {
@@ -1325,6 +1325,28 @@ mod tests {
         session.tool_input_preview = Some(r#"{"command":"large raw payload"}"#.into());
         let view = AgentSessionView::from_session(&session, 6100);
         assert!(view.display.headline.is_empty());
+    }
+
+    #[rstest]
+    #[case(AgentStatus::Waiting, "等待确认")]
+    #[case(AgentStatus::Error, "返回了错误")]
+    #[case(AgentStatus::Done, "任务已结束")]
+    fn display_fallback_detail_omits_project_name(
+        #[case] status: AgentStatus,
+        #[case] expected: &str,
+    ) {
+        let session = event("project-name", status, 1000).into_session();
+        let view = AgentSessionView::from_session(&session, 1100);
+        assert_eq!(view.display.project, "project-name");
+        assert_eq!(view.display.detail, expected);
+    }
+
+    #[test]
+    fn working_without_content_has_empty_detail() {
+        let session = event("project-name", AgentStatus::Working, 1000).into_session();
+        let view = AgentSessionView::from_session(&session, 1100);
+        assert_eq!(view.display.project, "project-name");
+        assert!(view.display.detail.is_empty());
     }
 
     #[test]
