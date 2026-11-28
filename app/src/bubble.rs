@@ -112,7 +112,6 @@ fn compute_bubble_placement(
     bubble_w: i32,
     bubble_h: i32,
     scale: f64,
-    preserve_height: bool,
 ) -> BubblePlacement {
     let edge_margin = scaled_px(EDGE_MARGIN_LP, scale);
     let pet_gap = scaled_px(PET_GAP_LP, scale);
@@ -131,18 +130,11 @@ fn compute_bubble_placement(
     let fits_above = desired_h <= space_above;
     let fits_below = desired_h <= space_below;
 
-    let (above_pet, available_h) = if fits_above || (!fits_below && space_above >= space_below) {
-        (true, space_above)
-    } else {
-        (false, space_below)
-    };
-    // 主动聊天/阅读必须保留完整内容高度；空间不足时只在屏幕内移动，允许与宠物
-    // 短暂重叠，也不能把窗口裁成半截。普通通知仍按一侧剩余空间收缩。
-    let h = if preserve_height {
-        desired_h
-    } else {
-        desired_h.min(available_h.max(1))
-    };
+    let above_pet = fits_above || (!fits_below && space_above >= space_below);
+    // 前端已经根据内容请求窗口高度，Rust 只负责屏幕安全区内定位，不再按宠物
+    // 一侧的剩余空间裁窗。否则聊天输入框会落到背景外，且 cmd_enter_chat 与
+    // resize 的时序竞态会让窗口反复在完整/裁短之间跳动。
+    let h = desired_h;
     let raw_y = if above_pet {
         pet.y - pet_gap - h
     } else {
@@ -671,7 +663,6 @@ pub fn position_above_pet(app: &AppHandle, bubble: &tauri::WebviewWindow) {
         (BUBBLE_H * scale) as u32,
     ));
 
-    let state: State<SharedBubble> = app.state();
     let placement = compute_bubble_placement(
         RectI {
             x: monitor_pos.x,
@@ -688,7 +679,6 @@ pub fn position_above_pet(app: &AppHandle, bubble: &tauri::WebviewWindow) {
         bubble_size.width as i32,
         bubble_size.height as i32,
         scale,
-        state.is_interacting(),
     );
 
     if placement.h != bubble_size.height as i32 {
@@ -1073,7 +1063,6 @@ mod tests {
             280,
             140,
             1.0,
-            false,
         );
 
         assert!(placement.x <= -12);
@@ -1100,7 +1089,6 @@ mod tests {
             280,
             140,
             1.25,
-            false,
         );
 
         assert!(!placement.above_pet);
@@ -1109,7 +1097,7 @@ mod tests {
     }
 
     #[test]
-    fn test_bubble_placement_clamps_bottom_for_tall_bubble() {
+    fn test_bubble_placement_clamps_to_screen_for_oversized_bubble() {
         let placement = compute_bubble_placement(
             RectI {
                 x: 0,
@@ -1124,39 +1112,17 @@ mod tests {
                 h: 128,
             },
             420,
-            680,
+            1000,
             1.25,
-            false,
         );
 
-        assert!(placement.y >= 15);
-        let pet = RectI {
-            x: 700,
-            y: 200,
-            w: 128,
-            h: 128,
-        };
-        let bubble = RectI {
-            x: placement.x,
-            y: placement.y,
-            w: 420,
-            h: placement.h,
-        };
-
-        assert!(placement.h < 680);
+        assert_eq!(placement.h, 930);
         assert!(placement.y >= 15);
         assert!(placement.y + placement.h <= 960 - 15);
-        assert!(!bubble.intersects(pet));
     }
 
     #[test]
-    fn test_bubble_placement_avoids_pet_when_both_sides_are_tight() {
-        let pet = RectI {
-            x: 700,
-            y: 400,
-            w: 128,
-            h: 128,
-        };
+    fn test_bubble_placement_preserves_height_when_both_sides_are_tight() {
         let placement = compute_bubble_placement(
             RectI {
                 x: 0,
@@ -1164,21 +1130,20 @@ mod tests {
                 w: 1536,
                 h: 960,
             },
-            pet,
+            RectI {
+                x: 700,
+                y: 400,
+                w: 128,
+                h: 128,
+            },
             420,
             680,
             1.25,
-            false,
         );
-        let bubble = RectI {
-            x: placement.x,
-            y: placement.y,
-            w: 420,
-            h: placement.h,
-        };
 
-        assert!(placement.h < 680);
-        assert!(!bubble.intersects(pet));
+        assert_eq!(placement.h, 680);
+        assert!(placement.y >= 15);
+        assert!(placement.y + placement.h <= 960 - 15);
     }
 
     #[test]
@@ -1199,7 +1164,6 @@ mod tests {
             400,
             440,
             1.0,
-            true,
         );
 
         assert_eq!(placement.h, 440);
@@ -1225,7 +1189,6 @@ mod tests {
             280,
             140,
             1.0,
-            false,
         );
 
         assert_eq!(placement.x, 12);

@@ -926,10 +926,18 @@ body.reading-mode .icon-contract,
 
 .input-row:focus-within {
   border-color: var(--bubble-accent);
+  background: rgba(49, 95, 184, 0.055);
+  box-shadow: 0 0 0 3px rgba(49, 95, 184, 0.08);
+}
+
+.input-row.has-value {
+  border-color: rgba(49, 95, 184, 0.34);
+  background: rgba(49, 95, 184, 0.035);
 }
 
 .input-row textarea::placeholder {
   color: var(--bubble-faint);
+  opacity: 0.78;
 }
 
 .input-row button {
@@ -953,6 +961,12 @@ body.reading-mode .icon-contract,
 
 .input-row button:active {
   transform: translateY(1px);
+}
+
+.input-row button:disabled {
+  background: rgba(74, 60, 45, 0.07);
+  color: var(--bubble-faint);
+  cursor: default;
 }
 
 .input-row button:disabled {

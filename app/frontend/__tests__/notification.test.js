@@ -65,20 +65,73 @@ describe('notification island', () => {
     expect(dom.window.document.querySelector('.notification-action').textContent).toBe('10 分钟后');
   });
 
-  it('sends reminder action through ipc and fades locally', () => {
+  it('disables the action while waiting and fades only after ipc succeeds', async () => {
+    let resolveAction;
+    const actionResult = new Promise((resolve) => {
+      resolveAction = resolve;
+    });
+    invoke.mockImplementation((command) => (
+      command === 'cmd_notification_action' ? actionResult : Promise.resolve()
+    ));
     dom.window.__notificationShow({
       title: '喝水',
       tone: 'warning',
       reminder_id: 'rem_1',
       actions: [{ id: 'complete', label: '完成' }],
     });
-    dom.window.document.querySelector('.notification-action').click();
+    const root = dom.window.document.getElementById('notification');
+    const button = dom.window.document.querySelector('.notification-action');
+    button.click();
 
     expect(invoke).toHaveBeenCalledWith('cmd_notification_action', {
       action: 'complete',
       reminderId: 'rem_1',
     });
-    expect(dom.window.document.getElementById('notification').classList.contains('hidden')).toBe(true);
+    expect(button.disabled).toBe(true);
+    expect(root.classList.contains('hidden')).toBe(false);
+
+    resolveAction();
+    await vi.waitFor(() => {
+      expect(root.classList.contains('hidden')).toBe(true);
+    });
+  });
+
+  it('keeps a failed reminder action visible and retries it successfully', async () => {
+    let rejectAction;
+    invoke.mockImplementation((command) => {
+      if (command !== 'cmd_notification_action') return Promise.resolve();
+      return new Promise((resolve, reject) => {
+        rejectAction = reject;
+      });
+    });
+    dom.window.__notificationShow({
+      title: '喝水',
+      body: '该喝水了',
+      tone: 'warning',
+      reminder_id: 'rem_1',
+      actions: [{ id: 'complete', label: '完成' }],
+    });
+    const root = dom.window.document.getElementById('notification');
+    const body = dom.window.document.getElementById('notificationBody');
+    const button = dom.window.document.querySelector('.notification-action');
+    button.click();
+    rejectAction(new Error('save failed'));
+
+    await vi.waitFor(() => {
+      expect(body.textContent).toBe('完成没有成功，请重试。');
+    });
+    expect(root.classList.contains('hidden')).toBe(false);
+    expect(root.classList.contains('tone-danger')).toBe(true);
+    expect(button.textContent).toBe('重试');
+    expect(button.disabled).toBe(false);
+
+    invoke.mockResolvedValue(undefined);
+    button.click();
+
+    await vi.waitFor(() => {
+      expect(root.classList.contains('hidden')).toBe(true);
+    });
+    expect(invoke.mock.calls.filter(([command]) => command === 'cmd_notification_action')).toHaveLength(2);
   });
 
   it('dismisses quickly when the notification body is clicked', () => {

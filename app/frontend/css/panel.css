@@ -146,6 +146,7 @@ body {
 
 .library-view {
   flex: 1;
+  gap: 8px;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   grid-auto-rows: 76px;
   align-content: start;

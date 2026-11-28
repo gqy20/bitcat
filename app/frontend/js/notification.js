@@ -123,18 +123,47 @@
     scheduleHide(Math.max(current.ttl_ms || 6000, 8000));
   });
 
-  actionsEl.addEventListener("click", (event) => {
+  actionsEl.addEventListener("click", async (event) => {
     const button = event.target.closest("[data-action]");
-    if (!button || !current) return;
+    if (!button || !current || button.disabled) return;
     event.stopPropagation();
+
+    const notification = current;
     const action = button.dataset.action;
-    if (invoke) {
-      invoke("cmd_notification_action", {
+    const actionDefinition = (notification.actions || []).find((item) => String(item.id) === action);
+    const actionLabel = actionDefinition?.label || action;
+    const buttons = [...actionsEl.querySelectorAll(".notification-action")];
+
+    clearTimeout(hideTimer);
+    clearTimeout(clickTimer);
+    buttons.forEach((item) => {
+      item.disabled = true;
+      const definition = (notification.actions || []).find((entry) => String(entry.id) === item.dataset.action);
+      item.textContent = definition?.label || item.dataset.action;
+    });
+    button.textContent = "处理中…";
+    window.AgentIcons?.setText(bodyEl, escapeText(notification.body || ""));
+    setTone(notification.tone);
+
+    try {
+      if (!invoke) throw new Error("Notification action is unavailable");
+      await invoke("cmd_notification_action", {
         action,
-        reminderId: current.reminder_id || null,
-      }).catch(() => hide("local-only"));
+        reminderId: notification.reminder_id || null,
+      });
+      if (current === notification) hide("local-only");
+    } catch {
+      if (current !== notification) return;
+      clearTimeout(hideTimer);
+      buttons.forEach((item) => {
+        item.disabled = false;
+      });
+      button.textContent = "重试";
+      setTone("danger");
+      root.classList.add("expanded");
+      window.AgentIcons?.setText(bodyEl, `${actionLabel}没有成功，请重试。`);
+      resizeWindow();
     }
-    hide("local-only");
   });
 
   window.__notificationShow = show;

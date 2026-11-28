@@ -2783,42 +2783,60 @@ async function saveAll() {
   savingAll = true;
   const saveBtn = $("btn-save");
   if (saveBtn) saveBtn.disabled = true;
+  const aiWasDirty = dirty.ai;
+  const savedCategories = [];
+  let saveStage = "section";
   try {
-    if (dirty.ai && !await saveAiConnection(false)) return;
+    if (aiWasDirty && !await saveAiConnection(false)) return;
     if (dirty.user) {
       await invoke("cmd_settings_save_user", { payload: collectUser() });
-      clearDirty("user");
+      savedCategories.push("user");
     }
     if (dirty.actions) {
       await invoke("cmd_settings_save_actions", { payload: collectActions() });
-      clearDirty("actions");
+      savedCategories.push("actions");
     }
     if (dirty.prompts) {
       await invoke("cmd_settings_save_prompts", { payload: collectPrompts() });
-      clearDirty("prompts");
+      savedCategories.push("prompts");
     }
-  if (dirty.appearance) {
+    if (dirty.appearance) {
       await invoke("cmd_settings_save_appearance", { payload: collectAppearance() });
       await invoke("cmd_settings_save_storage", { payload: collectStorage() });
-      clearDirty("appearance");
+      savedCategories.push("appearance");
       await loadMusicModeStatus();
       loadScreenTimeSummary();
       loadEarningsSummary();
     }
     if (dirty.permissions) {
       await invoke("cmd_settings_save_permissions", { payload: collectPermissions() });
-      clearDirty("permissions");
+      savedCategories.push("permissions");
     }
     if (dirty.agent_watch) {
       await invoke("cmd_settings_save_agent_watch", { payload: collectAgentWatch() });
-      clearDirty("agent_watch");
+      savedCategories.push("agent_watch");
     }
+    // 各分区先写入磁盘，全部成功后才统一生效；生效失败时保留 dirty，供整批重试。
+    saveStage = "apply";
     await invoke("cmd_settings_apply");
+    savedCategories.forEach(clearDirty);
     toast("已保存", "ok");
     await loadSnapshot();
   } catch (e) {
+    // AI 单独保存会自行清除 dirty；批量后续阶段失败时把它恢复到待保存状态。
+    const aiSaved = aiWasDirty && !dirty.ai;
+    if (aiSaved) markDirty("ai");
     log("保存失败: " + e);
-    toast("保存失败：" + String(e), "err");
+    if (saveStage === "apply") {
+      toast(savedCategories.length || aiSaved
+        ? "设置已经保存，但还没有生效。请再点一次保存重试。"
+        : "设置生效失败。请稍后重试。", "err");
+    } else if (savedCategories.length || aiSaved) {
+      const labels = [...savedCategories, ...(aiSaved ? ["ai"] : [])].map(tabLabel).join("、");
+      toast(`${labels}已保存，但还有设置未完成。请检查后再次保存，未完成的部分会重试。`, "err");
+    } else {
+      toast("保存失败：" + String(e), "err");
+    }
   } finally {
     savingAll = false;
     if (saveBtn) saveBtn.disabled = false;
@@ -2837,7 +2855,7 @@ const EXPERT_RESET_CATEGORY = {
   "agent-watch": "agent_watch",
   actions: "actions",
   permissions: "permissions",
-  diagnostics: "appearance",
+  // 诊断与日志只有只读视图，没有可恢复的默认配置，刻意不映射保存类别。
 };
 
 async function resetCurrent() {
@@ -2905,10 +2923,16 @@ async function loadSnapshot() {
       showWizard();
     }
     ["ai", "user", "actions", "prompts", "appearance", "permissions", "agent_watch"].forEach(clearDirty);
+    return true;
   } catch (e) {
     log("加载失败: " + e);
     toast("加载配置失败：" + String(e), "err");
+    return false;
   }
+}
+
+async function cancelChanges() {
+  if (await loadSnapshot()) toast("已取消修改", "ok");
 }
 
 async function tryClose() {
@@ -3018,10 +3042,7 @@ function bindGlobal() {
   $("revoke-all").addEventListener("click", revokeAllPermissions);
   bindCameraMaster();
   $("btn-close").addEventListener("click", tryClose);
-  $("btn-cancel").addEventListener("click", async () => {
-    await loadSnapshot();
-    toast("已取消修改", "ok");
-  });
+  $("btn-cancel").addEventListener("click", cancelChanges);
   $("btn-save").addEventListener("click", saveAll);
   $("btn-reset").addEventListener("click", resetCurrent);
   $("usage-model").addEventListener("change", () => {
@@ -3627,6 +3648,10 @@ if (typeof window !== "undefined") {
     bindConnection,
     testAiConnection,
     saveAiConnection,
+    saveAll,
+    cancelChanges,
+    resetCurrent,
+    setCurrentPage: (tab, expertPage) => { currentTab = tab; currentExpertPage = expertPage; },
     getDirty: () => ({ ...dirty }),
     markDirty,
     renderUsageBreakdown,

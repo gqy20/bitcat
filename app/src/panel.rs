@@ -52,92 +52,84 @@ pub async fn cmd_execute_panel_action(id: String, app: AppHandle) -> Result<(), 
                 Ok(())
             }
             "game" => {
-                hide_panel(&app)?;
-                crate::action_bus::ActionBus::dispatch(
+                crate::action_bus::ActionBus::dispatch_result(
                     &app,
                     crate::action_bus::Action::PlayGameDefault,
                     crate::action_bus::ActionSource::Frontend {
                         cmd: "cmd_execute_panel_action:game".into(),
                     },
-                );
-                Ok(())
+                )?;
+                hide_panel(&app)
             }
             "memory" => {
-                hide_panel(&app)?;
-                crate::action_bus::ActionBus::dispatch(
+                crate::action_bus::ActionBus::dispatch_result(
                     &app,
                     crate::action_bus::Action::PlayMemoryDefault,
                     crate::action_bus::ActionSource::Frontend {
                         cmd: "cmd_execute_panel_action:memory".into(),
                     },
-                );
-                Ok(())
+                )?;
+                hide_panel(&app)
             }
             "catch" => {
-                hide_panel(&app)?;
-                crate::action_bus::ActionBus::dispatch(
+                crate::action_bus::ActionBus::dispatch_result(
                     &app,
                     crate::action_bus::Action::PlayCatchDefault,
                     crate::action_bus::ActionSource::Frontend {
                         cmd: "cmd_execute_panel_action:catch".into(),
                     },
-                );
-                Ok(())
+                )?;
+                hide_panel(&app)
             }
             "battle" => {
-                hide_panel(&app)?;
-                crate::action_bus::ActionBus::dispatch(
+                crate::action_bus::ActionBus::dispatch_result(
                     &app,
                     crate::action_bus::Action::PlayBattleDefault,
                     crate::action_bus::ActionSource::Frontend {
                         cmd: "cmd_execute_panel_action:battle".into(),
                     },
-                );
-                Ok(())
+                )?;
+                hide_panel(&app)
             }
             "gomoku" => {
-                hide_panel(&app)?;
-                crate::action_bus::ActionBus::dispatch(
+                crate::action_bus::ActionBus::dispatch_result(
                     &app,
                     crate::action_bus::Action::PlayGomokuDefault,
                     crate::action_bus::ActionSource::Frontend {
                         cmd: "cmd_execute_panel_action:gomoku".into(),
                     },
-                );
-                Ok(())
+                )?;
+                hide_panel(&app)
             }
             "arena" => {
-                hide_panel(&app)?;
-                crate::action_bus::ActionBus::dispatch(
+                crate::action_bus::ActionBus::dispatch_result(
                     &app,
                     crate::action_bus::Action::PlayArenaDefault,
                     crate::action_bus::ActionSource::Frontend {
                         cmd: "cmd_execute_panel_action:arena".into(),
                     },
-                );
-                Ok(())
+                )?;
+                hide_panel(&app)
             }
             "beads" => {
-                hide_panel(&app)?;
-                crate::action_bus::ActionBus::dispatch(
+                crate::action_bus::ActionBus::dispatch_result(
                     &app,
                     crate::action_bus::Action::PlayBeadsDefault,
                     crate::action_bus::ActionSource::Frontend {
                         cmd: "cmd_execute_panel_action:beads".into(),
                     },
-                );
-                Ok(())
+                )?;
+                hide_panel(&app)
             }
             "invasion" => {
-                hide_panel(&app)?;
-                crate::action_bus::ActionBus::dispatch(
+                crate::action_bus::ActionBus::dispatch_result(
                     &app,
                     crate::action_bus::Action::PlayInvasionDefault,
                     crate::action_bus::ActionSource::Frontend {
                         cmd: "cmd_execute_panel_action:invasion".into(),
                     },
-                );
-                Ok(())
+                )?;
+                hide_panel(&app)
             }
             "music" => {
                 hide_panel(&app)?;

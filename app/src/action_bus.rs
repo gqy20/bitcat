@@ -167,8 +167,21 @@ impl ActionBus {
     ///
     /// 每个 match 分支负责一种动作类型：面板切换、对话开启/退出、截图、
     /// 程序启动、脚本执行、热键触发等。所有分支都会记录带 `source` 的结构化日志。
-    #[allow(unused_variables)]
     pub fn dispatch(app: &AppHandle, action: Action, source: ActionSource) {
+        if let Err(error) = Self::dispatch_result(app, action, source) {
+            warn!(%error, "action dispatch failed");
+        }
+    }
+
+    /// 分发动作并返回执行失败，供需要保留界面以便重试的调用方使用。
+    ///
+    /// 既有 [`dispatch`](Self::dispatch) 继续记录并吞掉错误，其他调用方无需改动。
+    #[allow(unused_variables)]
+    pub fn dispatch_result(
+        app: &AppHandle,
+        action: Action,
+        source: ActionSource,
+    ) -> Result<(), String> {
         debug!(?source, ?action, "action dispatch");
         match &action {
             Action::TogglePanel => {
@@ -204,51 +217,35 @@ impl ActionBus {
             }
             Action::PlayGameDefault => {
                 info!(?source, action = "PlayGameDefault", "action dispatch");
-                if let Err(e) = crate::game::start_default_game(app) {
-                    warn!(error = %e, "play game action failed");
-                }
+                crate::game::start_default_game(app)?;
             }
             Action::PlayMemoryDefault => {
                 info!(?source, action = "PlayMemoryDefault", "action dispatch");
-                if let Err(e) = crate::game::start_default_memory(app) {
-                    warn!(error = %e, "play memory action failed");
-                }
+                crate::game::start_default_memory(app)?;
             }
             Action::PlayCatchDefault => {
                 info!(?source, action = "PlayCatchDefault", "action dispatch");
-                if let Err(e) = crate::game::start_default_catch(app) {
-                    warn!(error = %e, "play catch action failed");
-                }
+                crate::game::start_default_catch(app)?;
             }
             Action::PlayBattleDefault => {
                 info!(?source, action = "PlayBattleDefault", "action dispatch");
-                if let Err(e) = crate::game::start_default_battle(app) {
-                    warn!(error = %e, "play battle action failed");
-                }
+                crate::game::start_default_battle(app)?;
             }
             Action::PlayGomokuDefault => {
                 info!(?source, action = "PlayGomokuDefault", "action dispatch");
-                if let Err(e) = crate::game::start_default_gomoku(app) {
-                    warn!(error = %e, "play gomoku action failed");
-                }
+                crate::game::start_default_gomoku(app)?;
             }
             Action::PlayArenaDefault => {
                 info!(?source, action = "PlayArenaDefault", "action dispatch");
-                if let Err(e) = crate::game::start_default_arena(app) {
-                    warn!(error = %e, "play arena action failed");
-                }
+                crate::game::start_default_arena(app)?;
             }
             Action::PlayBeadsDefault => {
                 info!(?source, action = "PlayBeadsDefault", "action dispatch");
-                if let Err(e) = crate::game::start_default_beads(app) {
-                    warn!(error = %e, "play beads action failed");
-                }
+                crate::game::start_default_beads(app)?;
             }
             Action::PlayInvasionDefault => {
                 info!(?source, action = "PlayInvasionDefault", "action dispatch");
-                if let Err(e) = crate::game::start_default_invasion(app) {
-                    warn!(error = %e, "play invasion action failed");
-                }
+                crate::game::start_default_invasion(app)?;
             }
             Action::StartMusicMode => {
                 info!(?source, action = "StartMusicMode", "action dispatch");
@@ -336,6 +333,7 @@ impl ActionBus {
                 info!(?source, action = "Custom", tag = %tag, "action dispatch");
             }
         }
+        Ok(())
     }
 }
 

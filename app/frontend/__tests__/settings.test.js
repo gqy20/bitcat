@@ -522,6 +522,57 @@ describe('AI connection draft lifecycle', () => {
     dom.window.close();
   });
 
+  it('restores connection dirty state when a later batch apply fails', async () => {
+    const calls = [];
+    const { dom, helpers } = connectionPage(async (command, args) => {
+      calls.push([command, args]);
+      if (command === 'cmd_settings_load') return { ai: ai() };
+      if (command === 'cmd_settings_apply') throw new Error('apply failed');
+      return null;
+    });
+    helpers.markDirty('user');
+    const model = dom.window.document.getElementById('ai-model');
+    model.value = 'new-model';
+    model.dispatchEvent(new dom.window.Event('input'));
+
+    await helpers.saveAll();
+
+    expect(calls.filter(([command]) => command !== 'cmd_settings_log').map(([command]) => command)).toEqual([
+      'cmd_settings_save_ai',
+      'cmd_settings_load',
+      'cmd_settings_save_user',
+      'cmd_settings_apply',
+    ]);
+    expect(helpers.getDirty()).toMatchObject({ ai: true, user: true });
+    const toast = dom.window.document.getElementById('toast');
+    expect(toast.classList.contains('err')).toBe(true);
+    expect(toast.textContent).toContain('还没有生效');
+    expect(toast.textContent).not.toBe('已保存');
+    dom.window.close();
+  });
+
+  it('includes the saved connection in partial-save feedback when a later section fails', async () => {
+    const { dom, helpers } = connectionPage(async command => {
+      if (command === 'cmd_settings_load') return { ai: ai() };
+      if (command === 'cmd_settings_save_user') throw new Error('user failed');
+      return null;
+    });
+    helpers.markDirty('user');
+    const model = dom.window.document.getElementById('ai-model');
+    model.value = 'new-model';
+    model.dispatchEvent(new dom.window.Event('input'));
+
+    await helpers.saveAll();
+
+    expect(helpers.getDirty()).toMatchObject({ ai: true, user: true });
+    const toast = dom.window.document.getElementById('toast');
+    expect(toast.classList.contains('err')).toBe(true);
+    expect(toast.textContent).toContain('连接已保存');
+    expect(toast.textContent).toContain('还有设置未完成');
+    expect(toast.textContent).not.toBe('已保存');
+    dom.window.close();
+  });
+
   it('invalidates a successful check after the draft changes, without saving during a check', async () => {
     const calls = [];
     const { dom, helpers } = connectionPage(async command => {
@@ -558,6 +609,106 @@ describe('AI connection draft lifecycle', () => {
     dom.window.document.getElementById('ai-baseurl').value = 'https://example.com';
     dom.window.document.getElementById('ai-maxtokens').value = '1.5';
     expect(() => helpers.collectConnectionDraft()).toThrow('正整数');
+    dom.window.close();
+  });
+});
+
+describe('settings save and reset lifecycle', () => {
+  function settingsPage(invoke) {
+    const html = fs.readFileSync(resolve(process.cwd(), 'settings.html'), 'utf8');
+    return loadSettings(html, invoke);
+  }
+
+  it('keeps sections dirty when applying the saved settings fails', async () => {
+    const calls = [];
+    const { dom, helpers } = settingsPage(async command => {
+      calls.push(command);
+      if (command === 'cmd_settings_apply') throw new Error('apply failed');
+      return null;
+    });
+    helpers.markDirty('user');
+    helpers.markDirty('actions');
+
+    await helpers.saveAll();
+
+    expect(calls.filter(command => command !== 'cmd_settings_log')).toEqual([
+      'cmd_settings_save_user',
+      'cmd_settings_save_actions',
+      'cmd_settings_apply',
+    ]);
+    expect(helpers.getDirty()).toMatchObject({ user: true, actions: true });
+    expect(dom.window.document.getElementById('btn-save').disabled).toBe(false);
+    const toast = dom.window.document.getElementById('toast');
+    expect(toast.classList.contains('err')).toBe(true);
+    expect(toast.textContent).toContain('还没有生效');
+    expect(toast.textContent).toContain('再点一次保存');
+    expect(toast.textContent).not.toBe('已保存');
+    dom.window.close();
+  });
+
+  it('reports a partial save accurately and leaves the whole batch retryable', async () => {
+    const calls = [];
+    const { dom, helpers } = settingsPage(async command => {
+      calls.push(command);
+      if (command === 'cmd_settings_save_actions') throw new Error('actions failed');
+      return null;
+    });
+    helpers.markDirty('user');
+    helpers.markDirty('actions');
+
+    await helpers.saveAll();
+
+    expect(calls.filter(command => command !== 'cmd_settings_log')).toEqual([
+      'cmd_settings_save_user',
+      'cmd_settings_save_actions',
+    ]);
+    expect(helpers.getDirty()).toMatchObject({ user: true, actions: true });
+    const toast = dom.window.document.getElementById('toast');
+    expect(toast.classList.contains('err')).toBe(true);
+    expect(toast.textContent).toContain('你告诉它的已保存');
+    expect(toast.textContent).toContain('还有设置未完成');
+    expect(toast.textContent).toContain('未完成的部分会重试');
+    expect(toast.textContent).not.toBe('已保存');
+    dom.window.close();
+  });
+
+  it('does not reset appearance from the diagnostics page', async () => {
+    const calls = [];
+    const { dom, helpers } = settingsPage(async (command, args) => {
+      calls.push([command, args]);
+      return null;
+    });
+    helpers.setCurrentPage('expert', 'diagnostics');
+
+    const resetting = helpers.resetCurrent();
+    const layer = dom.window.document.getElementById('confirm-layer');
+    if (!layer.classList.contains('hidden')) {
+      dom.window.document.getElementById('confirm-ok').click();
+    }
+    await resetting;
+
+    expect(calls.filter(([command]) => command === 'cmd_settings_reset')).toEqual([]);
+    expect(calls.filter(([command]) => command === 'cmd_settings_save_appearance')).toEqual([]);
+    expect(layer.classList.contains('hidden')).toBe(true);
+    expect(dom.window.document.getElementById('toast').textContent).not.toBe('已重置');
+    dom.window.close();
+  });
+
+  it('does not report cancelled changes when reloading them fails', async () => {
+    const calls = [];
+    const { dom, helpers } = loadSettings('<div id="toast" class="toast hidden"></div>', async command => {
+      calls.push(command);
+      if (command === 'cmd_settings_load') throw new Error('load failed');
+      return null;
+    });
+
+    await helpers.cancelChanges();
+
+    expect(calls.filter(command => command !== 'cmd_settings_log')).toEqual(['cmd_settings_load']);
+    const toast = dom.window.document.getElementById('toast');
+    expect(toast.classList.contains('err')).toBe(true);
+    expect(toast.textContent).toContain('加载配置失败');
+    expect(toast.textContent).not.toContain('已取消修改');
     dom.window.close();
   });
 });

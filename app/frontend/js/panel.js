@@ -2,7 +2,7 @@ const invoke = window.__TAURI__?.core?.invoke;
 const listen = window.__TAURI__?.event?.listen;
 
 const MAIN_VIEW_HEIGHT = 290;
-const LOADING_VIEW_HEIGHT = 252;
+const LOADING_VIEW_HEIGHT = MAIN_VIEW_HEIGHT;
 const ERROR_VIEW_HEIGHT = 196;
 const LIBRARY_COLUMNS = 2;
 const LIBRARY_ROW_HEIGHT = 76;
@@ -22,6 +22,8 @@ const ACTION_COPY = {
 
 let actions = [];
 let libraryActions = [];
+let actionsLoaded = false;
+let loadPromise = null;
 let inLibraryView = false;
 let selectedIndex = 0;
 let viewState = "loading";
@@ -335,7 +337,7 @@ function showLoadError() {
   viewState = "error";
   inLibraryView = false;
   selectedIndex = -1;
-  setFeedback("error", "没能准备游戏面板", "请重试；如果仍然失败，请重新载入配置。", loadPanelActions);
+  setFeedback("error", "没能准备游戏面板", "请重试；如果仍然失败，请重新载入配置。", () => loadPanelActions(true));
   render();
 }
 
@@ -397,24 +399,36 @@ async function initEvents() {
   }
 }
 
-async function loadPanelActions() {
+async function loadPanelActions(force = false) {
+  if (loadPromise) return loadPromise;
+  if (actionsLoaded && !force) return;
+
   viewState = "loading";
   inLibraryView = false;
   selectedIndex = 0;
   render();
   if (!invoke) {
+    actionsLoaded = false;
     showLoadError();
     return;
   }
-  try {
-    const vm = await invoke("cmd_get_panel_actions");
-    actions = Array.isArray(vm.actions) ? vm.actions : [];
-    libraryActions = Array.isArray(vm.library) ? vm.library : [];
-    viewState = "ready";
-    render();
-  } catch {
-    showLoadError();
-  }
+
+  loadPromise = (async () => {
+    try {
+      const vm = await invoke("cmd_get_panel_actions");
+      actions = Array.isArray(vm.actions) ? vm.actions : [];
+      libraryActions = Array.isArray(vm.library) ? vm.library : [];
+      actionsLoaded = true;
+      viewState = "ready";
+      render();
+    } catch {
+      actionsLoaded = false;
+      showLoadError();
+    } finally {
+      loadPromise = null;
+    }
+  })();
+  return loadPromise;
 }
 
 document.addEventListener("wheel", (event) => event.preventDefault(), { passive: false });
@@ -429,6 +443,7 @@ if (typeof window !== "undefined") {
     setActions: (main, library) => {
       actions = main;
       libraryActions = library;
+      actionsLoaded = true;
       inLibraryView = false;
       selectedIndex = 0;
       viewState = "ready";
