@@ -112,6 +112,7 @@ fn compute_bubble_placement(
     bubble_w: i32,
     bubble_h: i32,
     scale: f64,
+    preserve_height: bool,
 ) -> BubblePlacement {
     let edge_margin = scaled_px(EDGE_MARGIN_LP, scale);
     let pet_gap = scaled_px(PET_GAP_LP, scale);
@@ -135,7 +136,13 @@ fn compute_bubble_placement(
     } else {
         (false, space_below)
     };
-    let h = desired_h.min(available_h.max(1));
+    // 主动聊天/阅读必须保留完整内容高度；空间不足时只在屏幕内移动，允许与宠物
+    // 短暂重叠，也不能把窗口裁成半截。普通通知仍按一侧剩余空间收缩。
+    let h = if preserve_height {
+        desired_h
+    } else {
+        desired_h.min(available_h.max(1))
+    };
     let raw_y = if above_pet {
         pet.y - pet_gap - h
     } else {
@@ -664,6 +671,7 @@ pub fn position_above_pet(app: &AppHandle, bubble: &tauri::WebviewWindow) {
         (BUBBLE_H * scale) as u32,
     ));
 
+    let state: State<SharedBubble> = app.state();
     let placement = compute_bubble_placement(
         RectI {
             x: monitor_pos.x,
@@ -680,6 +688,7 @@ pub fn position_above_pet(app: &AppHandle, bubble: &tauri::WebviewWindow) {
         bubble_size.width as i32,
         bubble_size.height as i32,
         scale,
+        state.is_interacting(),
     );
 
     if placement.h != bubble_size.height as i32 {
@@ -1064,6 +1073,7 @@ mod tests {
             280,
             140,
             1.0,
+            false,
         );
 
         assert!(placement.x <= -12);
@@ -1090,6 +1100,7 @@ mod tests {
             280,
             140,
             1.25,
+            false,
         );
 
         assert!(!placement.above_pet);
@@ -1115,6 +1126,7 @@ mod tests {
             420,
             680,
             1.25,
+            false,
         );
 
         assert!(placement.y >= 15);
@@ -1156,6 +1168,7 @@ mod tests {
             420,
             680,
             1.25,
+            false,
         );
         let bubble = RectI {
             x: placement.x,
@@ -1166,6 +1179,32 @@ mod tests {
 
         assert!(placement.h < 680);
         assert!(!bubble.intersects(pet));
+    }
+
+    #[test]
+    fn test_bubble_placement_preserves_chat_height_when_pet_is_centered() {
+        let placement = compute_bubble_placement(
+            RectI {
+                x: 0,
+                y: 0,
+                w: 1536,
+                h: 960,
+            },
+            RectI {
+                x: 700,
+                y: 400,
+                w: 128,
+                h: 128,
+            },
+            400,
+            440,
+            1.0,
+            true,
+        );
+
+        assert_eq!(placement.h, 440);
+        assert!(placement.y >= 12);
+        assert!(placement.y + placement.h <= 960 - 12);
     }
 
     #[test]
@@ -1186,6 +1225,7 @@ mod tests {
             280,
             140,
             1.0,
+            false,
         );
 
         assert_eq!(placement.x, 12);
