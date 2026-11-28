@@ -166,12 +166,13 @@ language: "zh-CN"
 
 ## 面向开发者
 
-Rust workspace 三 crate：`core`（纯逻辑，无 UI 依赖）+ `app`（Tauri 2.0 壳，SDL2 静态链接）+ `xtask`（构建/测试/打包工具链）。前端源码为纯静态 HTML/JS/CSS，无框架；`xtask prepare-frontend` 准备发行目录，Vitest 负责前端测试。测试数量以当前测试报告为准。
+Rust workspace 三 crate：`core`（纯逻辑，无 UI 依赖）+ `app`（Tauri 2.0 壳，SDL2 静态链接）+ `xtask`（构建/测试/打包工具链）。前端源码为纯静态 HTML/JS/CSS，无框架；pnpm 仅管理前端测试/工具依赖，`xtask prepare-frontend` 准备发行目录，Vitest 负责前端测试。测试数量以当前测试报告为准。
 
 ```bash
 make test-fast        # core 快速测试（~20s）
 make test             # 完整 workspace
-cd app/frontend && npx vitest run
+cd app/frontend && pnpm install --frozen-lockfile
+cd app/frontend && pnpm vitest run
 ```
 
 - 架构与编码约定：[CLAUDE.md](CLAUDE.md) · [docs/roadmap.md](docs/roadmap.md) · [docs/architecture/design-tradeoffs.md](docs/architecture/design-tradeoffs.md)

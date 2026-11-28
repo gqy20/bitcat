@@ -423,6 +423,9 @@ body.dragging .watch-shell {
 .task-card.waiting .task-status-text { color: color-mix(in srgb, var(--agent-waiting) 82%, white); }
 .task-card.done .task-status-text { color: color-mix(in srgb, var(--agent-success) 82%, white); }
 .task-card.error .task-status-text { color: color-mix(in srgb, var(--agent-danger) 84%, white); }
+.task-card.connection-stale { border-style: dashed; }
+.task-card.connection-stale .task-status-text,
+.task-card.connection-stale .task-icon { color: var(--agent-muted); }
 
 .task-dismiss {
   border: 0;

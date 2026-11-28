@@ -4,7 +4,7 @@
 
 ## 自检
 
-- [ ] `make test-fast` 通过（改了前端另跑 `cd app/frontend && npx vitest run`）
+- [ ] `make test-fast` 通过（改了前端另跑 `cd app/frontend && pnpm vitest run`）
 - [ ] 新增模块有 `//!` 模块文档，日志符合 `.claude/rules/logging.md`
 - [ ] 用户可见改动已先读 [docs/product/design-spec.md](../docs/product/design-spec.md)
 

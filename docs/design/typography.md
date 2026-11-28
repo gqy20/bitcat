@@ -47,8 +47,8 @@ Agent Watch、通知与 Inbox 使用 `--type-dense-*`：标题 14px、正文 13p
 在 `app/frontend` 运行：
 
 ```sh
-npm run check:typography
-npm test
+pnpm run check:typography
+pnpm test
 ```
 
 检查器覆盖生产 CSS 和语音窗口内联样式，拒绝局部数值字号、字重、行高和数值字体简写。新增角色先修改 typography.css 和本规范，再在组件引用；不要绕过检查增加局部数值。

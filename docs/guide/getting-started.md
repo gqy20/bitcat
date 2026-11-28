@@ -40,7 +40,7 @@ make build
 ```bash
 make test-core                    # core 测试，配置复制由 xtask 处理
 cargo test -p bitcat-app --lib     # 仅 app 层 lib 单测
-cd app/frontend && npx vitest run  # 全部前端测试
+cd app/frontend && pnpm vitest run  # 全部前端测试
 python3 -m http.server 4178        # 在 app/frontend 下静态起页，在浏览器里调 UI
 ```
 

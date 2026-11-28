@@ -478,6 +478,9 @@ pub struct AgentSessionView {
     pub subtasks_recent_done: u32,
     pub updated_at_ms: u64,
     pub age_sec: u64,
+    /// 远程设备连接已失联；保留原 status 供恢复，但展示层不得再当作运行中。
+    #[serde(default)]
+    pub connection_stale: bool,
     pub display: AgentSessionDisplay,
 }
 
@@ -518,6 +521,7 @@ impl AgentSessionView {
             subtasks_recent_done: 0,
             updated_at_ms: session.updated_at_ms,
             age_sec,
+            connection_stale: false,
             display: AgentSessionDisplay::from_session(session, age_sec),
         }
     }

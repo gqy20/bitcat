@@ -141,7 +141,10 @@
       deviceBadge: compactMachine(machine),
       age: display.age_label || ageLabel(session.age_sec),
       tone: display.tone || session.status || "idle",
-      iconName: AgentIcons?.iconForSession(session) || "activity",
+      connectionStale: Boolean(session.connection_stale),
+      iconName: session.connection_stale
+        ? "interrupted"
+        : AgentIcons?.iconForSession(session) || "activity",
       quiet: Boolean(display.quiet),
       usage: String(display.usage_label || ""),
       usageTooltip,
@@ -213,24 +216,26 @@
 
   function summaryState(sessions) {
     const visible = sessions.filter((session) => !shouldHideSession(session, sessions));
-    const count = (statuses) => visible.filter((session) => statuses.includes(String(session.status || "").toLowerCase())).length;
+    const stale = visible.filter((session) => session.connection_stale).length;
+    const fresh = visible.filter((session) => !session.connection_stale);
+    const count = (statuses) => fresh.filter((session) => statuses.includes(String(session.status || "").toLowerCase())).length;
     const errors = count(["error"]);
     const waiting = count(["waiting"]);
     const active = count(["working", "tool_running", "compacting"]);
     const done = count(["done"]);
-    // 标题徽章同时呈现「待处理」与「运行中」，避免有等待时运行数被完全隐藏；
-    // 颜色仍按最高优先级（失败 > 等待 > 运行 > 完成）取单一状态。
+    // 徽章同时呈现待处理、连接中断和运行数；stale 会话保留原状态，但不再算作运行中。
     const segments = [];
     const labels = [];
     if (errors) { segments.push(`× ${errors}`); labels.push(`${errors} 个任务失败`); }
     if (waiting) { segments.push(`! ${waiting}`); labels.push(`${waiting} 个任务待处理`); }
+    if (stale) { segments.push(`⚠ ${stale}`); labels.push(`${stale} 个连接中断`); }
     if (active) { segments.push(`▶ ${active}`); labels.push(`${active} 个任务运行中`); }
-    if (!errors && !waiting && !active && done) { segments.push(`✓ ${done}`); labels.push(`${done} 个任务完成`); }
-    const state = errors ? "error" : waiting ? "waiting" : active ? "active" : done ? "success" : "muted";
-    const symbol = errors ? "×" : waiting ? "!" : active ? "▶" : done ? "✓" : "–";
+    if (!errors && !waiting && !stale && !active && done) { segments.push(`✓ ${done}`); labels.push(`${done} 个任务完成`); }
+    const state = errors ? "error" : waiting ? "waiting" : stale ? "muted" : active ? "active" : done ? "success" : "muted";
+    const symbol = errors ? "×" : waiting ? "!" : stale ? "⚠" : active ? "▶" : done ? "✓" : "–";
     return {
       symbol,
-      count: errors || waiting || active || done || 0,
+      count: errors || waiting || stale || active || done || 0,
       state,
       text: segments.join("  ") || "– 0",
       label: labels.join(" · ") || "暂无任务",
@@ -321,7 +326,7 @@
       : "";
     const subtasks = isExpanded ? subtaskRows(session, allSessions) : [];
     const markup = cardMarkup(isExpanded, subtasks.length > 0);
-    card.className = `task-card ${status} tone-${view.tone} ${view.quiet ? "quiet" : ""} ${isExpanded ? "expanded" : ""}`;
+    card.className = `task-card ${status} tone-${view.tone} ${view.connectionStale ? "connection-stale" : ""} ${view.quiet ? "quiet" : ""} ${isExpanded ? "expanded" : ""}`;
     card.dataset.id = session.session_id;
     card.dataset.status = status;
     card.dataset.icon = view.iconName;

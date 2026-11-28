@@ -54,9 +54,11 @@
 
   --control-h: 42px;
   --control-h-sm: 36px;
+  --control-h-xs: 28px;
   --control-h-icon: 40px;
   --control-px: 16px;
   --control-px-sm: 12px;
+  --control-px-xs: 10px;
   --control-radius: 7px;
   --control-bg: rgba(255, 255, 255, 0.72);
   --control-bg-hover: rgba(244, 248, 252, 0.96);

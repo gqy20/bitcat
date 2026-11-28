@@ -46,6 +46,7 @@ describe('settings reminder formatting', () => {
     const { dom, helpers } = loadSettings(`
       <div id="confirm-layer" class="confirm-layer hidden" aria-hidden="true">
         <div class="confirm-island" role="dialog">
+          <span id="confirm-dot" class="confirm-dot"></span>
           <strong id="confirm-title"></strong>
           <span id="confirm-message"></span>
           <button id="confirm-cancel" type="button"></button>
@@ -61,11 +62,15 @@ describe('settings reminder formatting', () => {
 
     const result = helpers.confirmDialog({
       title: '删除提醒',
-      message: '这个提醒会被彻底删除。',
+      message: '删除后，这条提醒会从列表移除，也不再触发。此操作无法撤销。',
       okText: '删除',
+      cancelText: '保留',
     });
     expect(dom.window.document.getElementById('confirm-layer').classList.contains('hidden')).toBe(false);
+    expect(dom.window.document.getElementById('confirm-layer').dataset.tone).toBe('danger');
+    expect(dom.window.document.getElementById('confirm-dot').textContent).toBe('!');
     expect(dom.window.document.getElementById('confirm-title').textContent).toBe('删除提醒');
+    expect(dom.window.document.getElementById('confirm-cancel').textContent).toBe('保留');
     dom.window.document.getElementById('confirm-ok').click();
 
     await expect(result).resolves.toBe(true);
@@ -219,9 +224,68 @@ describe('settings reminder formatting', () => {
     expect(meta?.querySelectorAll('span')).toHaveLength(1);
     expect(dom.window.document.getElementById('reminder-status')?.textContent).toBe('1 个活跃 / 1 个总计');
   });
+
+  it('shows concise status-aware reminder actions', () => {
+    const { dom, helpers } = loadSettings(`
+      <div id="reminder-status"></div>
+      <div id="reminder-review"></div>
+    `);
+    const fireAt = localRfc3339(new Date(2026, 5, 2, 19, 45, 17));
+    const entry = {
+      id: 'rem_active', title: '泡茶', message: null, status: 'active',
+      schedule_label: `一次 · ${fireAt}`, next_fire_at: fireAt,
+      last_fired_at: null, fire_count: 0,
+    };
+    helpers.renderReminders({
+      generated_at: fireAt, active_count: 1, total_entries: 1,
+      store_path: '', events_path: '', entries: [entry],
+    });
+    const card = dom.window.document.querySelector('.reminder-entry');
+    expect(card.querySelector('.reminder-complete')?.textContent).toBe('完成');
+    expect(card.querySelector('.reminder-snooze')?.textContent).toBe('10 分钟后');
+    expect(card.querySelector('.reminder-cancel')?.textContent).toBe('停止提醒');
+    expect(card.querySelector('.memory-entry-head .reminder-delete')?.textContent).toBe('删除');
+    expect(card.querySelector('.reminder-actions .reminder-delete')).toBeNull();
+    expect(card.textContent).not.toContain('🗑');
+  });
+
+  it('only offers delete for finished or cancelled reminders', () => {
+    const { dom, helpers } = loadSettings(`
+      <div id="reminder-status"></div>
+      <div id="reminder-review"></div>
+    `);
+    const fireAt = localRfc3339(new Date(2026, 5, 2, 19, 45, 17));
+    helpers.renderReminders({
+      generated_at: fireAt, active_count: 0, total_entries: 2,
+      store_path: '', events_path: '',
+      entries: ['done', 'cancelled'].map((status) => ({
+        id: `rem_${status}`, title: status, message: null, status,
+        schedule_label: `一次 · ${fireAt}`, next_fire_at: fireAt,
+        last_fired_at: null, fire_count: 1,
+      })),
+    });
+    const cards = [...dom.window.document.querySelectorAll('.reminder-entry')];
+    expect(cards).toHaveLength(2);
+    for (const card of cards) {
+      expect(card.querySelector('.reminder-complete')).toBeNull();
+      expect(card.querySelector('.reminder-snooze')).toBeNull();
+      expect(card.querySelector('.reminder-cancel')).toBeNull();
+      expect(card.querySelector('.reminder-actions')).toBeNull();
+      expect(card.querySelector('.memory-entry-head .reminder-delete')?.textContent).toBe('删除');
+    }
+  });
 });
 
 describe('settings companion section', () => {
+  it('shares compact control geometry between reminder status and delete', () => {
+    const css = fs.readFileSync(resolve(process.cwd(), 'css/settings.css'), 'utf8');
+    const tokens = fs.readFileSync(resolve(process.cwd(), 'css/ui-tokens.css'), 'utf8');
+    expect(tokens).toContain('--control-h-xs: 28px');
+    expect(css).toMatch(
+      /\.reminder-entry \.reminder-head-actions \.reminder-status-pill,\s*\.reminder-entry \.reminder-head-actions \.reminder-delete\s*\{[^}]*height:\s*var\(--control-h-xs\)/s,
+    );
+  });
+
   it('uses a statistics heading while keeping the duration row label', () => {
     const html = fs.readFileSync(resolve(process.cwd(), 'settings.html'), 'utf8');
     const dom = new JSDOM(html);

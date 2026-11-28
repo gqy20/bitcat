@@ -53,7 +53,7 @@ The installer:
 
 The pi and opencode watchers are auto-discovered by their hosts, so no config merge or trust step is needed; start a new session after installing. They try the configured Windows hosts in order and back off for 45 seconds when all targets are down, mirroring `sender.sh`.
 
-The sender is intentionally best-effort: it uses a short network timeout and exits successfully even when the Windows monitor is unreachable, so it does not block Claude Code or Codex. When the monitor is down, the sender records that state locally and skips network work until the next probe window. Defaults are `BITCAT_PROBE_INTERVAL_SEC=45` and `BITCAT_CONNECT_TIMEOUT_SEC=1`.
+The sender is intentionally best-effort: it uses a short network timeout and exits successfully even when the Windows monitor is unreachable, so it does not block Claude Code or Codex. When the monitor is down, ordinary events skip network work until the next probe window. Terminal lifecycle events (`Stop`, `SessionEnd`, `PostToolUse`, `PostToolUseFailure`, `TaskCompleted`, `SubagentStop`) bypass that backoff and use bounded retries, so a transient failure cannot swallow the event that moves a card out of running/waiting. Defaults are `BITCAT_PROBE_INTERVAL_SEC=45`, `BITCAT_CONNECT_TIMEOUT_SEC=1`, `BITCAT_SEND_RETRIES=1`, `BITCAT_TERMINAL_SEND_RETRIES=3`, and `BITCAT_RETRY_DELAY_SEC=0.5`.
 
 After installation, the script sends one self-test envelope to the Windows monitor. This should make the remote device appear in Agent Watch immediately when port `5342` is reachable. You can opt out with `--no-self-test`.
 

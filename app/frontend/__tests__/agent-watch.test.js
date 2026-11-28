@@ -130,6 +130,31 @@ describe('agent watch metadata', () => {
     expect(preview.textContent).toBe('cargo test');
   });
 
+  it('shows stale remote sessions as disconnected instead of active', () => {
+    const stale = {
+      session_id: 'stale-remote', source: 'codex', machine: 'qy113',
+      workspace_name: 'data', status: 'tool_running', connection_stale: true,
+      display: { headline: '连接中断', detail: '状态待确认', tone: 'muted', project: 'data' },
+    };
+    const active = {
+      session_id: 'active-local', source: 'codex', machine: 'QY',
+      workspace_name: 'local', status: 'working',
+      display: { headline: '执行', detail: 'cargo test', tone: 'active', project: 'local' },
+    };
+    expect(dom.window.__agentWatchTest.summaryState([stale])).toMatchObject({
+      symbol: '⚠', count: 1, state: 'muted',
+    });
+
+    dom.window.__agentWatchTest.render({ sessions: [stale, active] });
+    const badge = dom.window.document.getElementById('watch-count');
+    expect(badge.textContent).toBe('⚠ 1  ▶ 1');
+    const card = [...dom.window.document.querySelectorAll('.task-card')]
+      .find((node) => node.dataset.id === 'stale-remote');
+    expect(card.classList.contains('connection-stale')).toBe(true);
+    expect(card.querySelector('.task-status-text')?.textContent).toBe('连接中断');
+    expect(card.querySelector('.task-action-preview')?.textContent).toBe('状态待确认');
+  });
+
   it('labels all supported agent sources', () => {
     const label = dom.window.__agentWatchTest.agentSourceLabel;
     expect(label('claude_code')).toBe('Claude Code');

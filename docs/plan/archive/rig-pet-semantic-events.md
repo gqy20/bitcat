@@ -432,7 +432,7 @@ pub struct MemoryCandidate {
 3. 工具被阻止或失败时，宠物进入 `ToolBlocked` / `ToolFailed` 表现，并按 TTL 回落。
 4. 睡眠和游戏模式不会被普通工具通知永久覆盖。
 5. `make test-core` 通过。
-6. `cd app/frontend && npx vitest run` 通过。
+6. `cd app/frontend && pnpm vitest run` 通过。
 7. 手动验证一次聊天、一次工具调用、一次被阻止的 shell、一次跳舞、一次睡眠切换。
 8. 对话结束后 `AgentReaction` 在 8 秒内完成或 fallback，不阻塞主回复。
 9. 长期记忆不再由 `should_store()` 关键词规则写入，而由结构化 `memory_candidates` 写入。

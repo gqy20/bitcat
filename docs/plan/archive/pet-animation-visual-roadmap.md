@@ -32,7 +32,7 @@ Verification:
 
 ```powershell
 cd app/frontend
-npx vitest run app/frontend/__tests__/pet.test.js
+pnpm vitest run app/frontend/__tests__/pet.test.js
 ```
 
 ## Phase 2: Semantic Visual Completion
@@ -62,7 +62,7 @@ Verification:
 
 ```powershell
 cd app/frontend
-npx vitest run
+pnpm vitest run
 ```
 
 ## Phase 3: Performance Priority Rules
@@ -91,7 +91,7 @@ Verification:
 
 ```powershell
 cd app/frontend
-npx vitest run app/frontend/__tests__/dance.test.js app/frontend/__tests__/pet.test.js
+pnpm vitest run app/frontend/__tests__/dance.test.js app/frontend/__tests__/pet.test.js
 ```
 
 ## Phase 4: Idle Variants

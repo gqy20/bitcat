@@ -450,7 +450,7 @@ oc-claw 的状态宠物可以作为参考，但 BitCat 应把状态直接接进�
 
 1. `open_agent_workspace`：打开会话对应目录或终端。
 2. `copy_agent_prompt`：复制后续提示到剪贴板，让用户自己粘贴。
-3. `run_project_test`：按项目约定执行 `make test-core` / `npx vitest run` 等安全命令。
+3. `run_project_test`：按项目约定执行 `make test-core` / `pnpm vitest run` 等安全命令。
 4. `summarize_agent_session`：读取会话日志，生成短摘要写入记忆。
 5. `nudge_agent`：仅对显式支持 hook/stdin 的工具发送下一步提示，默认需要确认。
 
@@ -478,7 +478,7 @@ pet/bubble/panel ──→ E2 状态呈现与手柄操作
 
 推荐最短路径：
 
-1. E1 已有本地/远程只读 MVP：继续补 JSONL watcher、PID 存活检测和真实 hook 端到端回归。信噪比治理已落地（2026-11-26）：空闲 Notification、PostToolUseFailure、PermissionDenied 不再误报「待处理/遇到异常」。游戏 HUD 去重已落地（2026-11-27）：Gomoku/Invasion/Snake 不再 DOM+Canvas 双显，Battle/Arena 专用 HUD 单一来源，初始化不再闪现默认 HUD。
+1. E1 已有本地/远程只读 MVP：继续补 JSONL watcher、PID 存活检测和真实 hook 端到端回归。信噪比治理已落地（2026-11-26）：空闲 Notification、PostToolUseFailure、PermissionDenied 不再误报「待处理/遇到异常」；远程失联会话于 2026-11-28 降级为「连接中断·状态待确认」，不再计入运行徽章，终态仍保持完成/失败。游戏 HUD 去重已落地（2026-11-27）：Gomoku/Invasion/Snake 不再 DOM+Canvas 双显，Battle/Arena 专用 HUD 单一来源，初始化不再闪现默认 HUD。
 2. E2 已有浮动任务栈和顶部通知：已查看标记已落地（2026-11-26）；Agent Watch 展开正文、Pet Inbox 元信息、设置页提醒计数等重复展示已于 2026-11-27 清理。下一步收敛到 panel 页签，补静音/置顶等交互。
 3. 复用 B4：把会话控制动作纳入同一套审计和安全提示。
 4. 最后考虑 E3/E4：可控唤醒、多工作区、远程机 sidecar。
@@ -667,7 +667,7 @@ PetEvent + points + achievements + Steam stats
 发布前每个 build 必须过这些检查：
 
 - `make test-fast`
-- `cd app/frontend && npx vitest run`
+- `cd app/frontend && pnpm vitest run`
 - `make release` 或 `make dist`
 - 干净 Windows 用户目录启动，不依赖开发环境 `.env` 或源码路径
 - 无 Steam 客户端 / 有 Steam 客户端 / Steam AppID 缺失三种模式均有可解释行为

@@ -33,6 +33,8 @@ const SESSION_SNAPSHOT_LOG_INTERVAL_MS: u64 = 60_000;
 const NUDGE_SKIP_LOG_INTERVAL_MS: u64 = 60_000;
 /// 恢复的会话超过该时长没有事件就丢弃：陈旧会话不如让下一个事件重建。
 const RESTORE_MAX_AGE_MS: u64 = 30 * 60 * 1000;
+/// 远程设备超过该时长没有新事件，展示层降级为「连接中断」，不再当作活跃任务。
+const REMOTE_CONNECTION_STALE_MS: u64 = 5 * 60 * 1000;
 /// 活跃主会话（Working/ToolRunning/Compacting）沉默超过该时长视为僵尸。
 /// hook 是单向一次性连接，完成事件丢失后没有对账机制，必须有兜底上限。
 const ACTIVE_SILENCE_LIMIT_MS: u64 = 6 * 60 * 60 * 1000;
@@ -1891,6 +1893,35 @@ impl AgentWatchEventLogRecord {
     }
 }
 
+fn mark_connection_stale(views: &mut [AgentSessionView], now_ms: u64, local_machine: Option<&str>) {
+    let Some(local_machine) = local_machine else {
+        return;
+    };
+    for view in views.iter_mut() {
+        let Some(machine) = view.machine.as_deref() else {
+            continue;
+        };
+        if machine.trim().is_empty() || machine.eq_ignore_ascii_case(local_machine) {
+            continue;
+        }
+        // 已完成/失败是终态，不因设备离线改写成连接中断；只降级仍可能“假运行”的状态。
+        if !matches!(
+            view.status.as_str(),
+            "working" | "tool_running" | "compacting" | "waiting"
+        ) {
+            continue;
+        }
+        if now_ms.saturating_sub(view.updated_at_ms) <= REMOTE_CONNECTION_STALE_MS {
+            continue;
+        }
+        view.connection_stale = true;
+        view.display.tone = "muted".to_string();
+        view.display.headline = "连接中断".to_string();
+        view.display.detail = "状态待确认".to_string();
+        view.display.quiet = false;
+    }
+}
+
 fn snapshot_from_sessions(
     sessions: Vec<AgentSession>,
     now_ms: u64,
@@ -1906,6 +1937,11 @@ fn snapshot_from_sessions(
         .map(|session| AgentSessionView::from_session(session, now_ms))
         .collect();
     bitcat_core::agent_session::attach_subtask_summaries(&mut views);
+    mark_connection_stale(
+        &mut views,
+        now_ms,
+        std::env::var("COMPUTERNAME").ok().as_deref(),
+    );
     let primary = views
         .iter()
         .find(|view| !view.background || view.parent_session_id.is_none())
@@ -2001,7 +2037,7 @@ fn remote_devices(monitor: &SharedAgentMonitor, now: u64) -> Result<Vec<DeviceSu
     }
     let mut devices = devices.into_values().collect::<Vec<_>>();
     for device in &mut devices {
-        device.stale = now.saturating_sub(device.last_updated_at_ms) > 5 * 60 * 1000;
+        device.stale = now.saturating_sub(device.last_updated_at_ms) > REMOTE_CONNECTION_STALE_MS;
     }
     devices.sort_by(|left, right| left.machine.cmp(&right.machine));
     Ok(devices)
@@ -2120,6 +2156,74 @@ mod tests {
         monitor.acknowledge("s1", 6000);
         monitor.clear_ack_if_new_episode("s1", 5000);
         assert!(monitor.is_acknowledged("s1"));
+    }
+
+    #[test]
+    fn remote_silence_marks_only_remote_views_as_connection_stale() {
+        let now = 1_000_000;
+        let stale_at = now - REMOTE_CONNECTION_STALE_MS - 1;
+        let make = |id: &str, machine: &str, status: AgentStatus, updated_at: u64| AgentSession {
+            session_id: id.into(),
+            source: AgentSource::Codex,
+            origin: AgentSessionOrigin::Interactive,
+            workspace: "/repo".into(),
+            parent_session_id: None,
+            background: false,
+            agent_id: None,
+            agent_type: None,
+            task_id: None,
+            output_file: None,
+            status,
+            tool_name: Some("Bash".into()),
+            tool_input_preview: Some("cargo test".into()),
+            user_prompt_preview: None,
+            last_response_preview: None,
+            pid: None,
+            machine: Some(machine.into()),
+            first_seen_at_ms: updated_at,
+            has_run_tools: true,
+            tokens_in: None,
+            tokens_out: None,
+            cost_usd_micros: None,
+            waiting_reason: None,
+            updated_at_ms: updated_at,
+            status_changed_at_ms: updated_at,
+            needs_user: false,
+        };
+        let mut views = vec![
+            AgentSessionView::from_session(
+                &make("remote-stale", "qy113", AgentStatus::ToolRunning, stale_at),
+                now,
+            ),
+            AgentSessionView::from_session(
+                &make(
+                    "remote-fresh",
+                    "qy113",
+                    AgentStatus::ToolRunning,
+                    now - 1_000,
+                ),
+                now,
+            ),
+            AgentSessionView::from_session(
+                &make("local-stale", "QY", AgentStatus::ToolRunning, stale_at),
+                now,
+            ),
+            AgentSessionView::from_session(
+                &make("remote-done", "qy113", AgentStatus::Done, stale_at),
+                now,
+            ),
+        ];
+
+        mark_connection_stale(&mut views, now, Some("QY"));
+
+        assert!(views[0].connection_stale);
+        assert_eq!(views[0].display.headline, "连接中断");
+        assert_eq!(views[0].display.detail, "状态待确认");
+        assert_eq!(views[0].status, "tool_running");
+        assert!(!views[1].connection_stale);
+        assert!(!views[2].connection_stale);
+        assert!(!views[3].connection_stale);
+        assert_eq!(views[3].display.headline, "完成");
     }
 
     #[test]
@@ -3009,6 +3113,17 @@ mod tests {
             remote_access_forbidden("/watch", &settings, false).map(|response| response.status),
             Some("403 Forbidden")
         );
+    }
+
+    #[test]
+    fn remote_sender_terminal_events_bypass_backoff_and_retry() {
+        let script = include_str!("../../scripts/remote-install.sh");
+        assert!(script.contains("TERMINAL_SEND_RETRIES"));
+        assert!(script
+            .contains("Stop|SessionEnd|PostToolUse|PostToolUseFailure|TaskCompleted|SubagentStop"));
+        assert!(script.contains(r#"can_attempt_network "\$is_terminal" || exit 0"#));
+        assert!(script.contains(r#"if [ "\$force" != "1" ]"#));
+        assert!(script.contains(r#"while [ "\$attempt" -le "\$retries" ]"#));
     }
 
     #[test]

@@ -10,21 +10,17 @@ const invoke = window.__TAURI__?.core?.invoke || mockInvoke;
 const ACTION_TYPES = ["unbound", "launch", "hotkey", "script", "voice", "screenshot"];
 const PET_ASSET_PRESETS = [
   { value: "", label: "默认", group: "推荐" },
-  { value: "/__fixtures__/pets/cat-pixel-tabby", label: "狸花猫 · 像素", group: "猫咪" },
-  { value: "/__fixtures__/pets/cat-pixel-calico", label: "三花猫 · 像素", group: "猫咪" },
-  { value: "/__fixtures__/pets/cat-pixel-siamese", label: "暹罗猫 · 像素", group: "猫咪" },
-  { value: "/__fixtures__/pets/cat-pixel-tuxedo", label: "燕尾服猫 · 像素", group: "猫咪" },
-  { value: "/__fixtures__/pets/cat-pixel-black", label: "黑猫 · 像素", group: "猫咪" },
-  { value: "/__fixtures__/pets/cat-pixel-white", label: "白猫 · 像素", group: "猫咪" },
-  { value: "/__fixtures__/pets/cat-pixel-ginger", label: "橘猫 · 像素", group: "猫咪" },
-  { value: "/__fixtures__/pets/cat-gray", label: "灰猫", group: "猫咪" },
-  { value: "/__fixtures__/pets/cat-cream", label: "奶油猫", group: "猫咪" },
-  { value: "/__fixtures__/pets/cat-pixel-british-blue", label: "英短蓝猫 · 像素", group: "猫咪" },
-  { value: "/__fixtures__/pets/cat-pixel-cow", label: "奶牛猫 · 像素", group: "猫咪" },
-  { value: "/__fixtures__/pets/cat-tortie", label: "玳瑁猫", group: "猫咪" },
-  { value: "/__fixtures__/pets/cat-pixel-ragdoll", label: "布偶猫 · 像素", group: "猫咪" },
-  { value: "/__fixtures__/pets/cat-snowshoe", label: "雪鞋猫", group: "猫咪" },
-  { value: "/__fixtures__/pets/cat-pixel-maine-coon", label: "缅因猫 · 像素", group: "猫咪" },
+  { value: "/__fixtures__/pets/cat-pixel-tabby", label: "狸花猫", group: "猫咪" },
+  { value: "/__fixtures__/pets/cat-pixel-calico", label: "三花猫", group: "猫咪" },
+  { value: "/__fixtures__/pets/cat-pixel-siamese", label: "暹罗猫", group: "猫咪" },
+  { value: "/__fixtures__/pets/cat-pixel-tuxedo", label: "燕尾服猫", group: "猫咪" },
+  { value: "/__fixtures__/pets/cat-pixel-black", label: "黑猫", group: "猫咪" },
+  { value: "/__fixtures__/pets/cat-pixel-white", label: "白猫", group: "猫咪" },
+  { value: "/__fixtures__/pets/cat-pixel-ginger", label: "橘猫", group: "猫咪" },
+  { value: "/__fixtures__/pets/cat-pixel-british-blue", label: "英短蓝猫", group: "猫咪" },
+  { value: "/__fixtures__/pets/cat-pixel-cow", label: "奶牛猫", group: "猫咪" },
+  { value: "/__fixtures__/pets/cat-pixel-ragdoll", label: "布偶猫", group: "猫咪" },
+  { value: "/__fixtures__/pets/cat-pixel-maine-coon", label: "缅因猫", group: "猫咪" },
 ];
 const PET_ASSET_DEFAULT = "/__fixtures__/pets/cat-tabby";
 const PET_ASSET_DEFAULT_PREVIEW = PET_ASSET_DEFAULT;
@@ -402,6 +398,7 @@ function confirmDialog(options = {}) {
   const message = $("confirm-message");
   const ok = $("confirm-ok");
   const cancel = $("confirm-cancel");
+  const dot = $("confirm-dot");
   if (!layer || !title || !message || !ok || !cancel) {
     // 对话框缺失时拒绝危险操作，不能退回浏览器默认确认。
     if (options.tone !== "primary") return Promise.resolve(false);
@@ -410,6 +407,8 @@ function confirmDialog(options = {}) {
 
   const dangerous = options.tone !== "primary";
   const previousFocus = document.activeElement;
+  layer.dataset.tone = dangerous ? "danger" : "primary";
+  if (dot) dot.textContent = dangerous ? "!" : "✓";
   title.textContent = options.title || "确认操作";
   message.textContent = options.message || "";
   ok.textContent = options.okText || "确认";
@@ -2686,6 +2685,7 @@ function renderReminders(review) {
     ${eventsPath}
     ${entries.map(entry => {
       const description = reminderDescription(entry);
+      const canAct = entry.status === "active" || entry.status === "pending_ack";
       return `
       <div class="reminder-entry ${escapeAttr(entry.status)}">
         <div class="memory-entry-head">
@@ -2693,7 +2693,10 @@ function renderReminders(review) {
             <strong>${escapeHtml(entry.title || "提醒")}</strong>
             ${description ? `<p>${escapeHtml(description)}</p>` : ""}
           </div>
-          <span class="reminder-status-pill">${escapeHtml(reminderStatusLabel(entry.status))}</span>
+          <div class="reminder-head-actions">
+            <span class="reminder-status-pill">${escapeHtml(reminderStatusLabel(entry.status))}</span>
+            <button class="btn small reminder-delete" type="button" data-id="${escapeAttr(entry.id)}">删除</button>
+          </div>
         </div>
         <div class="memory-entry-meta">
           <span>${escapeHtml(formatReminderSchedule(entry))}</span>
@@ -2701,12 +2704,11 @@ function renderReminders(review) {
           <span>触发 ${formatNumber(entry.fire_count || 0)} 次</span>
           ${entry.last_fired_at ? `<span>上次 ${escapeHtml(formatDateTime(entry.last_fired_at))}</span>` : ""}
         </div>
-        <div class="reminder-actions">
+        ${canAct ? `<div class="reminder-actions">
           <button class="btn small reminder-complete" type="button" data-id="${escapeAttr(entry.id)}">完成</button>
           <button class="btn small ghost reminder-snooze" type="button" data-id="${escapeAttr(entry.id)}">10 分钟后</button>
-          <button class="btn small danger reminder-cancel" type="button" data-id="${escapeAttr(entry.id)}">取消</button>
-          <button class="icon-btn danger reminder-delete" type="button" data-id="${escapeAttr(entry.id)}" aria-label="删除提醒" title="删除提醒">🗑</button>
-        </div>
+          <button class="btn small ghost reminder-cancel" type="button" data-id="${escapeAttr(entry.id)}">停止提醒</button>
+        </div>` : ""}
       </div>`;
     }).join("")}
   `;
@@ -2719,9 +2721,10 @@ function renderReminders(review) {
   box.querySelectorAll(".reminder-cancel").forEach(btn => {
     btn.addEventListener("click", async () => {
       if (await confirmDialog({
-        title: "取消提醒",
-        message: "提醒会保留记录，但不再触发。",
-        okText: "取消提醒",
+        title: "停止提醒",
+        message: "停止后保留记录，但不再触发。",
+        okText: "停止提醒",
+        cancelText: "继续提醒",
       })) reminderAction("cmd_cancel_reminder", btn.dataset.id);
     });
   });
@@ -2729,8 +2732,9 @@ function renderReminders(review) {
     btn.addEventListener("click", async () => {
       if (await confirmDialog({
         title: "删除提醒",
-        message: "这个提醒会被彻底删除。",
+        message: "删除后，这条提醒会从列表移除，也不再触发。此操作无法撤销。",
         okText: "删除",
+        cancelText: "保留",
       })) reminderAction("cmd_delete_reminder", btn.dataset.id);
     });
   });

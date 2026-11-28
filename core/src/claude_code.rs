@@ -561,7 +561,10 @@ pub(crate) fn preview_tool_input(tool_name: Option<&str>, value: &Value) -> Opti
     if output.is_empty() {
         return None;
     }
-    preview_json(&Value::Object(output))
+    // 字段已经逐项截断并脱敏；这里只序列化，不再二次截断整个 JSON。
+    // 否则长 command 会留下非法 JSON（如结尾的 …），后续 action_summary
+    // 无法提取命令，只能回退显示「命令」。
+    serde_json::to_string(&Value::Object(output)).ok()
 }
 
 fn preview_value(value: &Value) -> Option<Value> {
@@ -1100,6 +1103,33 @@ mod tests {
         assert_eq!(event.status, AgentStatus::Waiting);
         assert!(event.needs_user);
         assert_eq!(event.waiting_reason, Some(WaitingReason::Input));
+    }
+
+    #[test]
+    fn long_tool_preview_stays_valid_json_and_keeps_command_summary() {
+        let command = format!("printf '{}' {}", "x".repeat(2_000), "done");
+        let raw = serde_json::json!({
+            "session_id": "long-command",
+            "hook_event_name": "PreToolUse",
+            "cwd": "/repo",
+            "tool_name": "Bash",
+            "tool_input": { "command": command },
+        })
+        .to_string();
+        let event = ClaudeHookEvent::from_json(&raw)
+            .unwrap()
+            .into_session_event(100)
+            .unwrap();
+        let preview = event.tool_input_preview.as_deref().unwrap();
+        let parsed: Value = serde_json::from_str(preview).expect("preview must remain valid JSON");
+        let summarized = parsed["command"].as_str().unwrap();
+        assert!(summarized.starts_with("printf"));
+        assert!(summarized.chars().count() <= PREVIEW_CHARS + 1);
+
+        let session = event.into_session();
+        let view = crate::agent_session::AgentSessionView::from_session(&session, 100);
+        assert_ne!(view.display.detail, "命令");
+        assert!(view.display.detail.contains("printf"));
     }
 
     #[test]

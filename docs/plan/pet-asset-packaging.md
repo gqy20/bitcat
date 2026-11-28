@@ -7,7 +7,7 @@
 
 ## 当前基线
 
-当前打包保留 15 个原版资源包，并新增 11 个 `cat-pixel-*` 试用资源包（用户已要求接入黑白猫和十类猫），目录位于 `app/frontend/__fixtures__/pets/`。默认仍为原版 `cat-tabby`，已保存的原版地址不自动迁移。
+当前打包保留 15 个原版资源包，并新增 11 个 `cat-pixel-*` 试用资源包（用户已要求接入黑白猫和十类猫），目录位于 `app/frontend/__fixtures__/pets/`。默认仍为原版 `cat-tabby`，已保存的原版地址不自动迁移。设置页选择器只展示“默认 + 11 个像素猫”；原版资源继续保留用于默认加载和旧配置兼容，不再作为可选项出现。
 
 | 资源包 | 类型 | 尺寸策略 | 备注 |
 |------|------|----------|------|
@@ -34,7 +34,7 @@
 - catalog 资源包统一使用 manifest 加载，并补 `metadata.qualityTier` / `assetClass` / `releaseTier`。
 - manifest `actions` 已支持 timeline；15 个猫咪资源包均提供语义动作，用于截图、输入和拖拽反馈。
 - 配置了外部资源时加载失败直接失败，不回退内置宠物。
-- 设置页已经提供 bundled preset 选择和自定义地址入口；展示的选择列表以 `PET_ASSET_PRESETS` 为准，不保证每个 bundled 原版包都单独列出。
+- 设置页已经提供 bundled preset 选择和自定义地址入口；展示列表收敛为“默认 + 11 个像素猫”，以 `PET_ASSET_PRESETS` 为准，原版包仅保留默认/兼容路径。
 
 ## 待决策
 

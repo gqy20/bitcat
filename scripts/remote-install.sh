@@ -111,6 +111,9 @@ LOG_DIR="${HOOK_DIR}/logs"
 LOG_FILE="\${LOG_DIR}/agent-hook-bridge.jsonl"
 PROBE_INTERVAL_SEC="\${BITCAT_PROBE_INTERVAL_SEC:-45}"
 CONNECT_TIMEOUT_SEC="\${BITCAT_CONNECT_TIMEOUT_SEC:-1}"
+SEND_RETRIES="\${BITCAT_SEND_RETRIES:-1}"
+TERMINAL_SEND_RETRIES="\${BITCAT_TERMINAL_SEND_RETRIES:-3}"
+RETRY_DELAY_SEC="\${BITCAT_RETRY_DELAY_SEC:-0.5}"
 LOG_MAX_BYTES="\${BITCAT_HOOK_LOG_MAX_BYTES:-1048576}"
 
 raw=\$(cat || true)
@@ -163,6 +166,14 @@ FIELD_EOF
   fi
 }
 
+# 终态事件决定卡片能否离开 running/waiting，绝不能因普通事件的失败退避而丢失。
+hook_name=\$(payload_field hook_event_name)
+[ -n "\$hook_name" ] || hook_name=\$(payload_field hookEventName)
+is_terminal=0
+case "\$hook_name" in
+  Stop|SessionEnd|PostToolUse|PostToolUseFailure|TaskCompleted|SubagentStop) is_terminal=1 ;;
+esac
+
 log_event() {
   status="\$1"
   detail="\${2:-}"
@@ -175,7 +186,7 @@ log_event() {
     fi
   fi
   ts=\$(date -u +"%Y-%m-%dT%H:%M:%SZ" 2>/dev/null || date)
-  hook=\$(payload_field hook_event_name)
+  hook="\$hook_name"
   [ -n "\$hook" ] || hook=\$(payload_field hookEventName)
   session_id=\$(payload_field session_id)
   [ -n "\$session_id" ] || session_id=\$(payload_field sessionId)
@@ -195,6 +206,7 @@ log_event() {
 }
 
 can_attempt_network() {
+  force="\${1:-0}"
   last_status="\$(state_field status)"
   checked_at="\$(state_field checked_at)"
   now="\$(now_epoch)"
@@ -204,7 +216,7 @@ can_attempt_network() {
   case "\$PROBE_INTERVAL_SEC" in
     ''|*[!0-9]*) PROBE_INTERVAL_SEC=45 ;;
   esac
-  if [ "\$last_status" = "down" ] && [ \$((now - checked_at)) -lt "\$PROBE_INTERVAL_SEC" ]; then
+  if [ "\$force" != "1" ] && [ "\$last_status" = "down" ] && [ \$((now - checked_at)) -lt "\$PROBE_INTERVAL_SEC" ]; then
     return 1
   fi
   return 0
@@ -225,7 +237,7 @@ TCP_EOF
   return 1
 }
 
-can_attempt_network || exit 0
+can_attempt_network "\$is_terminal" || exit 0
 
 if command -v python3 >/dev/null 2>&1; then
   envelope=\$(SOURCE="\$SOURCE" MACHINE="\$MACHINE" python3 -c '
@@ -246,15 +258,28 @@ if [ -z "\$envelope" ]; then
   envelope=\$(printf '{"schema":"bitcat.agent-hook.v1","source":"%s","machine":"%s","payload":%s}' "\$SOURCE" "\$MACHINE" "\$raw")
 fi
 
+retries=\$SEND_RETRIES
+if [ "\$is_terminal" = "1" ]; then retries=\$TERMINAL_SEND_RETRIES; fi
+case "\$retries" in ''|*[!0-9]*) retries=1 ;; esac
+[ "\$retries" -lt 1 ] && retries=1
+[ "\$retries" -gt 5 ] && retries=5
+
 for host in \$(printf '%s' "\$HOSTS" | tr ',' ' '); do
-  if send_to_host "\$host"; then
-    write_state up "\$host"
-    log_event sent "\$host:\$PORT"
-    exit 0
-  fi
+  attempt=1
+  while [ "\$attempt" -le "\$retries" ]; do
+    if send_to_host "\$host"; then
+      write_state up "\$host"
+      log_event sent "\$host:\$PORT attempt=\$attempt/\$retries"
+      exit 0
+    fi
+    if [ "\$attempt" -lt "\$retries" ]; then
+      sleep "\$RETRY_DELAY_SEC" 2>/dev/null || sleep 1
+    fi
+    attempt=\$((attempt + 1))
+  done
 done
 write_state down ""
-log_event failed "all-targets-unreachable"
+log_event failed "all-targets-unreachable attempts=\$retries terminal=\$is_terminal"
 exit 0
 EOF
   chmod +x "$SENDER"

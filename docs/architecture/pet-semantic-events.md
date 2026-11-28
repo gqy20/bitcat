@@ -177,7 +177,7 @@ Recommended verification after touching this path:
 cargo run -p xtask -- test-core
 cargo check -p bitcat-app
 cargo nextest run -p bitcat-app
-cd app/frontend && npx vitest run
+cd app/frontend && pnpm vitest run
 ```
 
 ## Extension Points
