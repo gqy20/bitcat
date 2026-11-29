@@ -10,7 +10,7 @@
 
 | 能力 | 状态 |
 |------|------|
-| v2 宠物资源包系统（manifest + spritesheet + 设置页选择） | 已落地；当前打包保留 15 个原版猫包 + 11 个 `cat-pixel-*` 试用包，默认仍为 `cat-tabby`（2026-10-02 源码校准） |
+| v2 宠物资源包系统（manifest + spritesheet + 设置页选择） | 已落地；当前打包保留 15 个原版猫包 + 11 个 `cat-pixel-*` 试用包，默认改为 `cat-pixel-tabby`，设置页只展示像素猫（2026-11-28 校准） |
 | 语义宠物动画（非均匀帧时长 + 瞬态 repeat+fallback + idle variants） | 已有（2026-05-13 增强，2026-05-17 收敛到 v2 pack） |
 | AI 对话（Anthropic Claude via rig 0.42，流式输出） | 已有 |
 | 16 个内置工具（launch/shell/read_file/get_time/recent_screenshots/search_memory/remember/reminder/hotkey/clipboard/foreground/dance/start_game 等） | 已有；工具说明以 rig schema 为主，prompt 只保留高风险政策 |
@@ -114,7 +114,7 @@ BitCat 当前不是 Web 应用套壳，而是 **Windows-first 的 Rust 桌面自
 | App crate | Rust 2021 + Tauri 2 | `app/Cargo.toml`, `app/tauri.conf.json` | 桌面窗口、托盘、全局快捷键、IPC |
 | UI Runtime | WebView2 via Tauri | `tauri.conf.json` `frontendDist: ./frontend-dist` | 多窗口透明桌宠；发行目录由 `xtask prepare-frontend` 和 app build script 准备 |
 | Frontend | Vanilla HTML/CSS/JS + Canvas | `app/frontend/*.html`, `app/frontend/js/*.js` | 无框架和前端打包器；Rust 工具准备发行目录，Node 用于测试及资源生成脚本 |
-| Pet Assets | v2 manifest + 15 个原版猫包 / 11 个像素试用包 | `app/frontend/__fixtures__/pets/*/manifest.json`, `app/frontend/js/sprite-loader.js` | 默认加载 `cat-tabby`，旧非猫资源不打包；设置页展示的 preset 是选择列表，bundled 清单以资源目录与打包流程为准 |
+| Pet Assets | v2 manifest + 15 个原版猫包 / 11 个像素试用包 | `app/frontend/__fixtures__/pets/*/manifest.json`, `app/frontend/js/sprite-loader.js` | 默认加载 `cat-pixel-tabby`，空值和旧默认 `cat-tabby` 自动映射；设置页只展示 11 个像素预设，旧非猫资源不打包 |
 | Frontend Tests | Vitest 3 + jsdom | `app/frontend/package.json`, `vitest.config.ts` | 测试 `bubble/pet/game/sprite` 等纯 JS 逻辑 |
 | AI Agent | `rig` 0.42 facade + Anthropic provider | `core/src/agent.rs`, `core/src/vision.rs` | 流式对话、Tool、Extractor、Vision 结构化输出 |
 | Reminder Personalizer | rig Extractor（no-tool） | `core/src/reminder_personalizer.rs`, `config/prompts.yml` | 到期提醒短文案可选 AI 润色，失败回退原始提醒 |
@@ -338,7 +338,7 @@ panel / AI start_game → ActionBus 内置游戏动作
 ### C2. 动画增强
 
 - ~~呼吸微动、眨眼、走路改进~~ ✅ **已完成 (2026-05-13)** — 非均匀帧时长 + 瞬态 repeat+fallback
-- ~~硬编码小猫迁移到资源包~~ ✅ **已完成 (2026-05-17)** — v2-only manifest loader，默认 `cat-tabby`；2026-06-08 收敛为 15 个内置猫咪品种
+- ~~硬编码小猫迁移到资源包~~ ✅ **已完成 (2026-05-17)** — v2-only manifest loader，迁移时默认 `cat-tabby`；2026-06-08 收敛为 15 个内置猫咪品种，2026-11-28 默认改为 `cat-pixel-tabby`
 - ~~语义短动作 overlay~~ ✅ **已完成 (2026-05-17)** — manifest action timeline，`observe/nudge/acknowledge/blocked/dragging` 可用于截图、输入和拖拽反馈
 - ~~宠物资源包发布策略第一轮~~ ✅ **已完成 (2026-06-08)** — 当时收敛为 15 个 `cat-*` 原版猫包并移除旧非猫形象；2026-09-27 后新增 11 个像素试用包，当前打包边界见 [plan/pet-asset-packaging.md](plan/pet-asset-packaging.md)
 - 粒子系统迁移到 Three.js Points
@@ -768,7 +768,7 @@ F3(恐慌测试) ──→ D1(权限向导) 向导即首次信任建立，截图
 | **B2** | Token 追踪 + 设置页统计 | 已完成 MVP | 0 | Done |
 | **B3** | Extractor 改造主链路 | 已完成 | 0 | Done |
 | **B3 cleanup** | 删除旧 raw helper / parser / 惰性配置 | 已完成，净删为主 | 0 | Done |
-| **Pet v2 assets** | 宠物 manifest loader、默认 `cat-tabby`、15 个原版猫包 + 11 个像素试用包、catalog preset | 已完成；用户目录加载、资源诊断和体积预算为 P2 打磨 | 0 | Done/P2 follow-up |
+| **Pet v2 assets** | 宠物 manifest loader、默认 `cat-pixel-tabby`、15 个原版猫包 + 11 个像素试用包、仅像素 catalog preset | 已完成；用户目录加载、资源诊断和体积预算为 P2 打磨 | 0 | Done/P2 follow-up |
 | **B6** | 程序化提醒 + 顶部通知 + 提示音 | create/list/cancel、scheduler、notification island、AI personalizer 已完成；剩余费用/批量/更多动作工具打磨 | 0 | Done/P2 follow-up |
 | **E1** | AI 编码工具会话监听 | 本地 Claude/Codex hook + Remote LAN ingest/viewer MVP 已完成；剩余 JSONL watcher、PID 存活和端到端回归 | 0 | Done/P1 follow-up |
 | **E2** | 桌宠化 Agent 状态管理 | 独立浮动任务栈 + 顶部通知已完成；剩余 panel 收敛、已查看去重和手柄入口 | 0 | Done/P1 follow-up |
@@ -803,7 +803,7 @@ F3(恐慌测试) ──→ D1(权限向导) 向导即首次信任建立，截图
 | B5 记忆 | grep-first 长期记忆主链路已可用 | 减少默认预塞上下文；让 `search_memory` 按需召回后再由模型压缩判断 |
 | B7 积分与成就 | points JSONL、等级、成就和设置页展示已可用 | 接成长上下文、按等级能力 gate、商店、每日任务和心情系统 |
 | D4 Invasion | MVP 可运行，真实投影、结束 details、专属 points/checklist 已接入 | 跑真机窗口/手柄 smoke；继续微调敌人节奏、目标反馈和 Steam achievement 映射 |
-| Pet v2 assets | 15 个原版猫包 + 11 个像素试用包，默认 `cat-tabby`，旧非猫资源不打包 | P2：用户目录加载、资源诊断、体积预算、外部包/DLC 分层 |
+| Pet v2 assets | 15 个原版猫包 + 11 个像素试用包，默认 `cat-pixel-tabby`，选择器只展示像素猫，旧默认自动映射 | P2：用户目录加载、资源诊断、体积预算、外部包/DLC 分层 |
 | 音乐响应舞动 | 第一版音乐模式可用 | 增强舞感状态机、fake source 诊断、节奏/静音/高潮回落表现 |
 
 ---

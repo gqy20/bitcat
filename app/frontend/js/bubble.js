@@ -932,6 +932,11 @@
     if (!inputEl) return;
     inputEl.value = text || '';
     draftRevision += 1;
+    // 快捷提示按钮会在新请求开始后被正文替换，先把焦点交回输入框，
+    // 用户才能立即继续补充下一句，而不必重新点击。
+    inputEl.focus();
+    inputEl.setSelectionRange(inputEl.value.length, inputEl.value.length);
+    updateComposer();
     submitChat();
   }
 
@@ -1105,9 +1110,6 @@
         else setFeedback('猫还在回复，你可以先写下一句。');
       }
       else submitChat();
-    } else if (e.key === 'Escape') {
-      e.preventDefault();
-      hide();
     }
   }
 
@@ -1627,6 +1629,14 @@
     });
     updateComposer();
   }
+
+  document.addEventListener('keydown', function(e) {
+    if (e.key !== 'Escape' || isComposing || e.isComposing || e.keyCode === 229) return;
+    if (document.body.classList.contains('hidden')) return;
+    e.preventDefault();
+    e.stopPropagation();
+    hide();
+  });
 
   document.addEventListener('DOMContentLoaded', init);
 

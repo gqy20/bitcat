@@ -8,7 +8,7 @@ const iconsScript = readFileSync(resolve(process.cwd(), 'js/agent_icons.js'), 'u
 
 function createDom(invoke = vi.fn().mockResolvedValue(undefined)) {
   const dom = new JSDOM(`<!doctype html>
-    <main id="notification" class="notification hidden">
+    <main id="notification" class="notification hidden" aria-live="polite" aria-hidden="true" inert>
       <span id="notificationIcon" class="notification-icon"></span>
       <section class="notification-copy">
         <div class="notification-title" id="notificationTitle"></div>
@@ -43,6 +43,57 @@ describe('notification island', () => {
 
   afterEach(() => {
     dom?.window?.close();
+  });
+
+  it('restores keyboard access when a hidden notification is shown', () => {
+    const root = dom.window.document.getElementById('notification');
+    expect(root.classList.contains('hidden')).toBe(true);
+    expect(root.hasAttribute('inert')).toBe(true);
+    expect(root.getAttribute('aria-hidden')).toBe('true');
+
+    dom.window.__notificationShow({
+      title: '喝水',
+      tone: 'warning',
+      actions: [{ id: 'snooze_10', label: '10 分钟后' }],
+    });
+
+    expect(root.classList.contains('hidden')).toBe(false);
+    expect(root.hasAttribute('inert')).toBe(false);
+    expect(root.getAttribute('aria-hidden')).toBe('false');
+    const button = dom.window.document.querySelector('.notification-action');
+    button.focus();
+    expect(dom.window.document.activeElement).toBe(button);
+  });
+
+  it('blocks hidden actions and clears focus and controls after exit', () => {
+    dom.window.__notificationShow({
+      title: '喝水',
+      tone: 'warning',
+      actions: [{ id: 'complete', label: '完成' }],
+    });
+    const root = dom.window.document.getElementById('notification');
+    const actions = dom.window.document.getElementById('notificationActions');
+    const button = actions.querySelector('.notification-action');
+    button.focus();
+    expect(dom.window.document.activeElement).toBe(button);
+
+    root.click();
+    dom.window.__lastTimeout();
+
+    expect(root.classList.contains('hidden')).toBe(true);
+    expect(root.hasAttribute('inert')).toBe(true);
+    expect(root.getAttribute('aria-hidden')).toBe('true');
+    button.click();
+    expect(invoke).not.toHaveBeenCalledWith('cmd_notification_action', expect.anything());
+
+    dom.window.__lastTimeout();
+
+    expect(dom.window.document.activeElement).not.toBe(button);
+    expect(actions.children).toHaveLength(0);
+    button.focus();
+    button.click();
+    expect(dom.window.document.activeElement).not.toBe(button);
+    expect(invoke).not.toHaveBeenCalledWith('cmd_notification_action', expect.anything());
   });
 
   it('renders reminder payload with calm expanded actions', () => {

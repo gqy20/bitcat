@@ -9,7 +9,6 @@ const invoke = window.__TAURI__?.core?.invoke || mockInvoke;
 
 const ACTION_TYPES = ["unbound", "launch", "hotkey", "script", "voice", "screenshot"];
 const PET_ASSET_PRESETS = [
-  { value: "", label: "默认", group: "推荐" },
   { value: "/__fixtures__/pets/cat-pixel-tabby", label: "狸花猫", group: "猫咪" },
   { value: "/__fixtures__/pets/cat-pixel-calico", label: "三花猫", group: "猫咪" },
   { value: "/__fixtures__/pets/cat-pixel-siamese", label: "暹罗猫", group: "猫咪" },
@@ -22,11 +21,12 @@ const PET_ASSET_PRESETS = [
   { value: "/__fixtures__/pets/cat-pixel-ragdoll", label: "布偶猫", group: "猫咪" },
   { value: "/__fixtures__/pets/cat-pixel-maine-coon", label: "缅因猫", group: "猫咪" },
 ];
-const PET_ASSET_DEFAULT = "/__fixtures__/pets/cat-tabby";
+const PET_ASSET_DEFAULT = "/__fixtures__/pets/cat-pixel-tabby";
+const PET_ASSET_LEGACY_DEFAULT = "/__fixtures__/pets/cat-tabby";
 const PET_ASSET_DEFAULT_PREVIEW = PET_ASSET_DEFAULT;
-const PET_ASSET_PRESET_VALUES = new Set(PET_ASSET_PRESETS.map(item => item.value).filter(Boolean));
+const PET_ASSET_PRESET_VALUES = new Set(PET_ASSET_PRESETS.map(item => item.value));
 const petAssetPreviewCache = new Map();
-let selectedPetAssetPreset = "";
+let selectedPetAssetPreset = PET_ASSET_DEFAULT;
 const PET_PREVIEW_STATES = [
   ["idle", "安静待着"], ["happy", "开心"], ["walk", "走两步"],
   ["sleep", "打个盹"], ["talk", "说话中"], ["focused", "认真思考"],
@@ -571,7 +571,10 @@ function switchTab(name) {
 function switchExpertPage(name) {
   currentExpertPage = name;
   document.querySelectorAll(".expert-subnav-item").forEach(b => {
-    b.classList.toggle("active", b.dataset.expert === name);
+    const selected = b.dataset.expert === name;
+    b.classList.toggle("active", selected);
+    b.setAttribute("aria-selected", String(selected));
+    b.tabIndex = selected ? 0 : -1;
   });
   document.querySelectorAll(".expert-page").forEach(s => {
     s.classList.toggle("hidden", s.dataset.expertPane !== name);
@@ -588,6 +591,25 @@ function switchExpertPage(name) {
     loadPetEventLog();
     loadResourceUsage();
   }
+}
+
+function bindExpertTabs() {
+  const tablist = document.querySelector(".expert-subnav[role='tablist']");
+  if (!tablist) return;
+  tablist.addEventListener("keydown", (event) => {
+    const tabs = [...tablist.querySelectorAll("[role='tab']")];
+    const current = tabs.indexOf(event.target);
+    if (current < 0) return;
+    let next = current;
+    if (event.key === "ArrowRight" || event.key === "ArrowDown") next = (current + 1) % tabs.length;
+    else if (event.key === "ArrowLeft" || event.key === "ArrowUp") next = (current - 1 + tabs.length) % tabs.length;
+    else if (event.key === "Home") next = 0;
+    else if (event.key === "End") next = tabs.length - 1;
+    else return;
+    event.preventDefault();
+    switchExpertPage(tabs[next].dataset.expert);
+    tabs[next].focus();
+  });
 }
 
 function setConnectionEditor(open) {
@@ -1566,16 +1588,69 @@ function collectPermissions() {
 // ---- D1 三步信任向导：它是谁 → 会什么/不会什么 → 随时可收回 ----
 
 let wizardStep = 1;
+let wizardReturnFocus = null;
+const wizardBackgroundInertState = new Map();
+
+function setWizardBackgroundInert(inert) {
+  if (inert) {
+    document.querySelectorAll(".shell > .shell-close, .shell > .body, .shell > .actionsbar").forEach((el) => {
+      wizardBackgroundInertState.set(el, el.inert === true || el.hasAttribute("inert"));
+      el.inert = true;
+      el.setAttribute("inert", "");
+    });
+    return;
+  }
+  wizardBackgroundInertState.forEach((wasInert, el) => {
+    el.inert = wasInert;
+    el.toggleAttribute("inert", wasInert);
+  });
+  wizardBackgroundInertState.clear();
+}
+
+function wizardFocusableElements() {
+  const wizard = $("onboarding-wizard");
+  if (!wizard) return [];
+  return [...wizard.querySelectorAll("button, input, select, textarea, a[href], summary, [tabindex]")]
+    .filter((el) => !el.disabled && el.tabIndex >= 0 && !el.closest(".hidden, [hidden], [inert]"));
+}
+
+function focusWizardControl() {
+  const wizard = $("onboarding-wizard");
+  if (!wizard || wizard.classList.contains("hidden")) return;
+  const focusable = wizardFocusableElements();
+  const step = wizard.querySelector(".wizard-step:not(.hidden)");
+  const preferred = step?.querySelector(".btn.primary");
+  const target = preferred && focusable.includes(preferred) ? preferred : focusable[0] || wizard;
+  target.focus({ preventScroll: true });
+}
 
 function showWizard(step = 1) {
   const wizard = $("onboarding-wizard");
   if (!wizard) return;
+  if (wizard.classList.contains("hidden")) {
+    const active = document.activeElement;
+    wizardReturnFocus = active && active !== document.body && active !== document.documentElement
+      && !wizard.contains(active) && typeof active.focus === "function"
+      ? active
+      : document.querySelector(".nav-item.active");
+    setWizardBackgroundInert(true);
+  }
   wizard.classList.remove("hidden");
+  wizard.setAttribute("aria-hidden", "false");
   setWizardStep(step);
 }
 
 function hideWizard() {
-  $("onboarding-wizard").classList.add("hidden");
+  const wizard = $("onboarding-wizard");
+  if (!wizard) return;
+  wizard.classList.add("hidden");
+  wizard.setAttribute("aria-hidden", "true");
+  setWizardBackgroundInert(false);
+  const returnFocus = wizardReturnFocus;
+  wizardReturnFocus = null;
+  if (returnFocus?.isConnected && typeof returnFocus.focus === "function") {
+    returnFocus.focus({ preventScroll: true });
+  }
 }
 
 function setWizardStep(step) {
@@ -1588,6 +1663,7 @@ function setWizardStep(step) {
     el.classList.toggle("active", dot === wizardStep);
     el.classList.toggle("done", dot < wizardStep);
   });
+  focusWizardControl();
 }
 
 async function finishWizard() {
@@ -1621,6 +1697,28 @@ async function finishWizard() {
 function setupWizard() {
   const wizard = $("onboarding-wizard");
   if (!wizard) return;
+  wizard.addEventListener("keydown", (event) => {
+    if (event.key !== "Tab" || wizard.classList.contains("hidden")) return;
+    const focusable = wizardFocusableElements();
+    if (!focusable.length) {
+      event.preventDefault();
+      wizard.focus({ preventScroll: true });
+      return;
+    }
+    const current = focusable.indexOf(document.activeElement);
+    if (current < 0) {
+      event.preventDefault();
+      (event.shiftKey ? focusable.at(-1) : focusable[0]).focus();
+      return;
+    }
+    if (event.shiftKey && current === 0) {
+      event.preventDefault();
+      focusable.at(-1).focus();
+    } else if (!event.shiftKey && current === focusable.length - 1) {
+      event.preventDefault();
+      focusable[0].focus();
+    }
+  });
   // 显式跳过出口：关掉窗口、下次启动再回来；比隐藏的 Esc 更可控。
   const later = $("wizard-later");
   if (later) later.onclick = () => tryClose();
@@ -1638,11 +1736,9 @@ function setupWizard() {
 }
 
 function renderPetAssetChoice(value) {
-  const normalized = normalizePetAssetUrl(value);
-  if (!normalized) {
-    selectedPetAssetPreset = "";
-    $("a-pet-asset").value = "";
-  } else if (PET_ASSET_PRESET_VALUES.has(normalized)) {
+  const raw = normalizePetAssetUrl(value);
+  const normalized = !raw || raw === PET_ASSET_LEGACY_DEFAULT ? PET_ASSET_DEFAULT : raw;
+  if (PET_ASSET_PRESET_VALUES.has(normalized)) {
     selectedPetAssetPreset = normalized;
     $("a-pet-asset").value = normalized;
   } else {
@@ -2648,8 +2744,9 @@ function renderMemoryReview(review) {
       const id = btn.dataset.id;
       if (id && await confirmDialog({
         title: "删除长期记忆",
-        message: "这条记忆会从审查列表中移除。",
+        message: "删除后，这条记忆会被永久删除。此操作无法撤销。",
         okText: "删除",
+        cancelText: "保留",
       })) {
         deleteMemoryEntry(id);
       }
@@ -3011,6 +3108,7 @@ function bindGlobal() {
   document.querySelectorAll(".expert-subnav-item").forEach(btn => {
     btn.addEventListener("click", () => switchExpertPage(btn.dataset.expert));
   });
+  bindExpertTabs();
   document.querySelectorAll("[data-goto]").forEach(el => {
     const go = () => switchTab(el.dataset.goto);
     el.addEventListener("click", go);
@@ -3652,9 +3750,13 @@ if (typeof window !== "undefined") {
     cancelChanges,
     resetCurrent,
     setCurrentPage: (tab, expertPage) => { currentTab = tab; currentExpertPage = expertPage; },
+    bindGlobal,
+    bindExpertTabs,
+    switchExpertPage,
     getDirty: () => ({ ...dirty }),
     markDirty,
     renderUsageBreakdown,
+    renderMemoryReview,
     renderMemoryImportance,
     memoryRelativeTime,
     renderPetAssetPreview,
@@ -3669,6 +3771,9 @@ if (typeof window !== "undefined") {
     formatReminderSchedule,
     reminderDescription,
     renderReminders,
+    setupWizard,
+    showWizard,
+    hideWizard,
     setWizardStep,
     finishWizard,
     // 闭包内写 SNAPSHOT：eval 环境下顶层 let 不进全局词法，外部无法直接赋值。

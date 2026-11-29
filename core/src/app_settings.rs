@@ -238,8 +238,8 @@ pub struct AppearanceSettings {
     /// 只存本机，用于墙钟推导式掉金币，不上传。
     #[serde(default)]
     pub earnings: crate::earnings::EarningsConfig,
-    /// 外部宠物资产根 URL。为空时使用内置 sprite。
-    /// 开发期可填 `/__fixtures__/pets/cat-tabby` 或 file/server URL。
+    /// 外部宠物资产根 URL。为空时使用内置像素猫资源。
+    /// 开发期可填 `/__fixtures__/pets/cat-pixel-tabby` 或 file/server URL。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pet_asset_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

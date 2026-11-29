@@ -68,14 +68,6 @@ impl RectI {
             h: (self.h - margin * 2).max(1),
         }
     }
-
-    #[cfg(test)]
-    fn intersects(self, other: Self) -> bool {
-        self.x < other.right()
-            && self.right() > other.x
-            && self.y < other.bottom()
-            && self.bottom() > other.y
-    }
 }
 
 /// 气泡放置结果：位置、高度、箭头偏移、是否在宠物上方。

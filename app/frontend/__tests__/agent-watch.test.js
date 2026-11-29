@@ -10,7 +10,7 @@ const sourcesScript = readFileSync(resolve(process.cwd(), 'js/agent_sources.js')
 const iconsScript = readFileSync(resolve(process.cwd(), 'js/agent_icons.js'), 'utf8');
 const uiStateScript = readFileSync(resolve(process.cwd(), 'js/ui_state.js'), 'utf8');
 
-function createDom(invoke) {
+function createDom(invoke, listeners = {}) {
   const dom = new JSDOM(`<!doctype html>
     <section id="agent-watch">
       <header id="watch-header" tabindex="0">
@@ -23,7 +23,15 @@ function createDom(invoke) {
     url: 'http://localhost/agent_watch.html',
     runScripts: 'outside-only',
   });
-  dom.window.__TAURI__ = invoke ? { core: { invoke } } : {};
+  dom.window.__TAURI__ = {
+    core: { invoke },
+    event: {
+      listen: (name, handler) => {
+        listeners[name] = handler;
+        return Promise.resolve(() => {});
+      },
+    },
+  };
   dom.window.localStorage.clear();
   dom.window.setInterval = () => 0;
   dom.window.eval(sourcesScript);
@@ -59,9 +67,18 @@ function createPetInboxDom(session) {
 
 describe('agent watch metadata', () => {
   let dom;
+  let listeners;
+  const navigationSession = {
+    session_id: 's-navigation',
+    source: 'codex',
+    workspace_name: 'bitcat',
+    status: 'working',
+    display: { action_label: 'Shell', project: 'bitcat', source_label: 'Codex' },
+  };
 
   beforeEach(() => {
-    dom = createDom();
+    listeners = {};
+    dom = createDom(undefined, listeners);
   });
 
   afterEach(() => {
@@ -319,6 +336,47 @@ describe('agent watch metadata', () => {
     expect(expandedCard.querySelector('[data-action="open"]')).toBeNull();
     expect(expandedCard.querySelector('.task-expanded-actions')).toBeNull();
     expect(expandedCard.querySelector('[data-action="open-workspace"]')).not.toBeNull();
+  });
+
+  it('lets a child button handle Enter without toggling the card', () => {
+    dom.window.__agentWatchTest.render({ sessions: [navigationSession] });
+    dom.window.document.querySelector('.task-card').click();
+
+    const card = dom.window.document.querySelector('.task-card');
+    const button = card.querySelector('[data-action="open-workspace"]');
+    const event = new dom.window.KeyboardEvent('keydown', {
+      key: 'Enter',
+      bubbles: true,
+      cancelable: true,
+    });
+    button.dispatchEvent(event);
+
+    expect(event.defaultPrevented).toBe(false);
+    expect(card.dataset.expanded).toBe('true');
+  });
+
+  it('B clears a collapsed card instead of expanding it', () => {
+    dom.window.__agentWatchTest.render({ sessions: [navigationSession] });
+
+    const card = dom.window.document.querySelector('.task-card');
+    card.classList.add('gamepad-focus');
+    expect(card.classList.contains('gamepad-focus')).toBe(true);
+
+    listeners['agent-watch-back']();
+
+    expect(card.dataset.expanded).toBe('false');
+    expect(card.classList.contains('gamepad-focus')).toBe(false);
+  });
+
+  it('confirm still expands the focused card', () => {
+    dom.window.__agentWatchTest.render({ sessions: [navigationSession] });
+    dom.window.document.querySelector('.task-card').classList.add('gamepad-focus');
+
+    listeners['agent-watch-confirm']();
+
+    const card = dom.window.document.querySelector('.task-card');
+    expect(card.dataset.expanded).toBe('true');
+    expect(card.getAttribute('aria-expanded')).toBe('true');
   });
 
   it('shows usage label in expanded context when the backend provides one', () => {

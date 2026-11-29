@@ -41,6 +41,11 @@ function loadSettings(body = '', invoke = null) {
   return { dom, helpers: dom.window.__settingsTest };
 }
 
+function loadSettingsPage(invoke = null) {
+  const html = fs.readFileSync(resolve(process.cwd(), 'settings.html'), 'utf8');
+  return loadSettings(html, invoke);
+}
+
 describe('settings reminder formatting', () => {
   it('uses the in-app island confirmation instead of browser confirm', async () => {
     const { dom, helpers } = loadSettings(`
@@ -299,6 +304,76 @@ describe('settings companion section', () => {
   });
 });
 
+describe('settings expert tabs', () => {
+  it('connects every tab to its labelled tabpanel', () => {
+    const html = fs.readFileSync(resolve(process.cwd(), 'settings.html'), 'utf8');
+    const dom = new JSDOM(html);
+    const doc = dom.window.document;
+    const tabs = [...doc.querySelectorAll(".expert-subnav [role='tab']")];
+    const panels = [...doc.querySelectorAll(".expert-page[role='tabpanel']")];
+
+    expect(doc.querySelector(".expert-subnav").getAttribute('role')).toBe('tablist');
+    expect(doc.querySelector(".expert-subnav").getAttribute('aria-label')).toBe('专家模式功能');
+    expect(tabs).toHaveLength(5);
+    expect(panels).toHaveLength(5);
+    for (const tab of tabs) {
+      const panel = doc.getElementById(tab.getAttribute('aria-controls'));
+      expect(panel).not.toBeNull();
+      expect(panel.getAttribute('role')).toBe('tabpanel');
+      expect(panel.getAttribute('aria-labelledby')).toBe(tab.id);
+      expect(tab.getAttribute('aria-selected')).toBe(String(tab.classList.contains('active')));
+      expect(tab.tabIndex).toBe(tab.classList.contains('active') ? 0 : -1);
+    }
+    expect(panels.filter(panel => !panel.classList.contains('hidden'))).toHaveLength(1);
+    dom.window.close();
+  });
+
+  it('activates tabs with arrows, Home and End while keeping one tab stop', async () => {
+    const { dom, helpers } = loadSettingsPage(async () => null);
+    helpers.bindExpertTabs();
+    const doc = dom.window.document;
+    const tabs = [...doc.querySelectorAll(".expert-subnav [role='tab']")];
+    const key = (tab, value) => tab.dispatchEvent(new dom.window.KeyboardEvent('keydown', {
+      key: value, bubbles: true, cancelable: true,
+    }));
+    const expectSelected = (index) => {
+      expect(tabs[index].getAttribute('aria-selected')).toBe('true');
+      expect(tabs[index].tabIndex).toBe(0);
+      expect(tabs.filter(tab => tab.tabIndex === 0)).toHaveLength(1);
+      expect(doc.getElementById(tabs[index].getAttribute('aria-controls')).classList.contains('hidden')).toBe(false);
+    };
+
+    tabs[0].focus();
+    key(tabs[0], 'ArrowRight');
+    expect(doc.activeElement).toBe(tabs[1]);
+    expectSelected(1);
+    key(tabs[1], 'ArrowLeft');
+    expect(doc.activeElement).toBe(tabs[0]);
+    expectSelected(0);
+    key(tabs[0], 'ArrowLeft');
+    expect(doc.activeElement).toBe(tabs.at(-1));
+    expectSelected(4);
+    key(tabs[4], 'ArrowRight');
+    expect(doc.activeElement).toBe(tabs[0]);
+    expectSelected(0);
+    key(tabs[0], 'ArrowDown');
+    expect(doc.activeElement).toBe(tabs[1]);
+    expectSelected(1);
+    key(tabs[1], 'Home');
+    expect(doc.activeElement).toBe(tabs[0]);
+    expectSelected(0);
+    key(tabs[0], 'End');
+    expect(doc.activeElement).toBe(tabs[4]);
+    expectSelected(4);
+    key(tabs[4], 'Home');
+    expect(doc.activeElement).toBe(tabs[0]);
+    expectSelected(0);
+
+    await new Promise(resolve => setTimeout(resolve, 0));
+    dom.window.close();
+  });
+});
+
 describe('onboarding wizard', () => {
   const WIZARD_HTML = `
     <div id="onboarding-wizard">
@@ -343,6 +418,73 @@ describe('onboarding wizard', () => {
     expect(doc.querySelector('[data-dot="2"]').classList.contains('active')).toBe(true);
     helpers.setWizardStep(0);
     expect(doc.querySelector('[data-wizard-step="1"]').classList.contains('hidden')).toBe(false);
+  });
+
+  it('moves focus into the wizard, traps Tab and restores the trigger on close', () => {
+    const { dom, helpers } = loadSettingsPage();
+    helpers.setupWizard();
+    const doc = dom.window.document;
+    const trigger = doc.getElementById('perm-complete');
+    trigger.focus();
+
+    helpers.showWizard();
+    const wizard = doc.getElementById('onboarding-wizard');
+    const background = [
+      doc.querySelector('.shell > .shell-close'),
+      doc.querySelector('.shell > .body'),
+      doc.querySelector('.shell > .actionsbar'),
+    ];
+    expect(wizard.getAttribute('aria-hidden')).toBe('false');
+    for (const element of background) {
+      expect(element.inert).toBe(true);
+      expect(element.hasAttribute('inert')).toBe(true);
+    }
+    expect(wizard.contains(doc.activeElement)).toBe(true);
+
+    const skip = wizard.querySelector('[data-wizard-skip]');
+    const firstStepNext = wizard.querySelector('[data-wizard-step="1"] [data-wizard-next]');
+    const later = doc.getElementById('wizard-later');
+    expect(doc.activeElement).toBe(firstStepNext);
+    later.focus();
+    const forward = new dom.window.KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true });
+    later.dispatchEvent(forward);
+    expect(forward.defaultPrevented).toBe(true);
+    expect(doc.activeElement).toBe(skip);
+    skip.focus();
+    const backward = new dom.window.KeyboardEvent('keydown', { key: 'Tab', shiftKey: true, bubbles: true, cancelable: true });
+    skip.dispatchEvent(backward);
+    expect(backward.defaultPrevented).toBe(true);
+    expect(doc.activeElement).toBe(later);
+
+    firstStepNext.click();
+    expect(doc.activeElement).toBe(wizard.querySelector('[data-wizard-step="2"] [data-wizard-next]'));
+    helpers.hideWizard();
+    expect(wizard.classList.contains('hidden')).toBe(true);
+    expect(wizard.getAttribute('aria-hidden')).toBe('true');
+    for (const element of background) {
+      expect(element.inert).toBe(false);
+      expect(element.hasAttribute('inert')).toBe(false);
+    }
+    expect(doc.activeElement).toBe(trigger);
+    dom.window.close();
+  });
+
+  it('keeps the existing Escape behavior while the wizard is open', () => {
+    const commands = [];
+    const { dom, helpers } = loadSettingsPage(async command => {
+      commands.push(command);
+      return null;
+    });
+    helpers.setupWizard();
+    helpers.bindGlobal();
+    helpers.showWizard();
+    const wizard = dom.window.document.getElementById('onboarding-wizard');
+    wizard.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+
+    expect(wizard.classList.contains('hidden')).toBe(false);
+    expect(commands).not.toContain('cmd_settings_close');
+    helpers.hideWizard();
+    dom.window.close();
   });
 
   it('finish merges wizard choices into existing permissions', async () => {
@@ -427,6 +569,55 @@ describe('settings pet preview', () => {
       helpers.drawPetAssetPreview(canvas, asset);
     }
     expect(sizes).toEqual([[32, 32], [186, 186]]);
+    dom.window.close();
+  });
+});
+
+describe('long-term memory deletion', () => {
+  it('explains that deletion is permanent and cannot be undone before deleting', async () => {
+    const calls = [];
+    const { dom, helpers } = loadSettings(`
+      <div id="ov-memory-total"></div>
+      <div id="memory-review"></div>
+      <div id="toast" class="toast hidden"></div>
+      <div id="confirm-layer" class="confirm-layer hidden" aria-hidden="true">
+        <div class="confirm-island" role="dialog">
+          <strong id="confirm-title"></strong>
+          <span id="confirm-message"></span>
+          <button id="confirm-cancel" type="button"></button>
+          <button id="confirm-ok" type="button"></button>
+        </div>
+      </div>
+    `, async (command, args) => {
+      calls.push([command, args]);
+      return { entries: [], total_entries: 0 };
+    });
+    helpers.renderMemoryReview({
+      total_entries: 1,
+      entries: [{
+        id: 'mem_test', title: '喜欢清咖啡', summary: '',
+        user_msg: '我喜欢清咖啡', ai_reply: '记住了', source: 'user',
+        created_at: '2026-11-28T10:00:00+08:00', tags: [], importance: 3,
+      }],
+    });
+    const trigger = dom.window.document.querySelector('.memory-delete');
+    trigger.focus();
+    trigger.click();
+    const doc = dom.window.document;
+    expect(doc.getElementById('confirm-title').textContent).toBe('删除长期记忆');
+    expect(doc.getElementById('confirm-message').textContent).toBe('删除后，这条记忆会被永久删除。此操作无法撤销。');
+    expect(doc.getElementById('confirm-cancel').textContent).toBe('保留');
+    expect(calls).toEqual([]);
+
+    doc.getElementById('confirm-cancel').click();
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(calls).toEqual([]);
+    expect(doc.activeElement).toBe(trigger);
+
+    trigger.click();
+    doc.getElementById('confirm-ok').click();
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(calls).toEqual([['cmd_delete_memory_entry', { id: 'mem_test', limit: 20 }]]);
     dom.window.close();
   });
 });

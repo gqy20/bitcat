@@ -23,6 +23,12 @@
     root.classList.add(`tone-${tone || "info"}`);
   }
 
+  function setHidden(hidden) {
+    root.classList.toggle("hidden", hidden);
+    root.toggleAttribute("inert", hidden);
+    root.setAttribute("aria-hidden", String(hidden));
+  }
+
   function scheduleHide(ttlMs) {
     clearTimeout(hideTimer);
     hideTimer = setTimeout(() => hide("timeout"), Math.max(1800, Number(ttlMs) || 6000));
@@ -58,7 +64,7 @@
     actionsEl.replaceChildren(...(current.actions || []).map(renderAction));
     setTone(current.tone);
     root.classList.toggle("expanded", Boolean(current.body) || (current.actions || []).length > 0);
-    root.classList.remove("hidden");
+    setHidden(false);
     resizeWindow();
     scheduleHide(current.ttl_ms);
   }
@@ -96,11 +102,18 @@
   async function hide(reason) {
     clearTimeout(hideTimer);
     clearTimeout(clickTimer);
-    root.classList.add("hidden");
+    setHidden(true);
     root.classList.remove("expanded");
     invoke?.("cmd_notification_resize", { height: 75 }).catch(() => {});
     current = null;
     setTimeout(() => {
+      if (root.classList.contains("hidden")) {
+        const activeElement = document.activeElement;
+        if (activeElement?.blur && root.contains(activeElement)) {
+          activeElement.blur();
+        }
+        actionsEl.replaceChildren();
+      }
       if (queue.length) {
         showNow(queue.shift());
       } else if (reason !== "local-only" && invoke) {
@@ -110,13 +123,13 @@
   }
 
   root.addEventListener("click", () => {
-    if (!current) return;
+    if (!current || root.classList.contains("hidden")) return;
     clearTimeout(clickTimer);
     clickTimer = setTimeout(() => hide("dismiss"), 180);
   });
 
   root.addEventListener("dblclick", () => {
-    if (!current) return;
+    if (!current || root.classList.contains("hidden")) return;
     clearTimeout(clickTimer);
     root.classList.add("expanded");
     resizeWindow();
@@ -125,7 +138,7 @@
 
   actionsEl.addEventListener("click", async (event) => {
     const button = event.target.closest("[data-action]");
-    if (!button || !current || button.disabled) return;
+    if (!button || !current || button.disabled || root.classList.contains("hidden") || root.hasAttribute("inert")) return;
     event.stopPropagation();
 
     const notification = current;

@@ -537,6 +537,13 @@
     render(latest);
   }
 
+  function collapseTaskDetail(id) {
+    if (!id || !expanded.has(id)) return;
+    expanded.delete(id);
+    saveExpanded();
+    render(latest);
+  }
+
   stack.addEventListener("pointerover", (event) => {
     const target = event.target.closest("[data-tooltip]");
     if (target) showTooltip(target);
@@ -593,6 +600,12 @@
     return current >= 0 ? current : 0;
   }
 
+  function clearGamepadFocus() {
+    focusableCards().forEach((card) => card.classList.remove("gamepad-focus"));
+    const active = document.activeElement;
+    if (active?.closest?.(".task-card")) active.blur();
+  }
+
   function setupGamepadNavigation() {
     if (!listen) return;
     listen("agent-watch-nav", (event) => {
@@ -609,7 +622,11 @@
     listen("agent-watch-back", () => {
       const cards = focusableCards();
       const card = cards[focusIndex()] || cards[0];
-      if (card?.dataset.id) toggleTaskDetail(card.dataset.id);
+      if (card?.dataset.id && expanded.has(card.dataset.id)) {
+        collapseTaskDetail(card.dataset.id);
+        return;
+      }
+      clearGamepadFocus();
     });
   }
 
@@ -617,6 +634,10 @@
     if (event.key !== "Enter" && event.key !== " ") return;
     const card = event.target.closest(".task-card");
     if (!card) return;
+    const control = event.target.closest(
+      "button, a, input, select, textarea, [contenteditable]:not([contenteditable='false']), [role='button']"
+    );
+    if (control && control !== card) return;
     event.preventDefault();
     toggleTaskDetail(card.dataset.id);
   });

@@ -11,6 +11,10 @@ import {
 
 const fixtureDir = path.join(process.cwd(), '__fixtures__', 'pets', 'cat-tabby');
 const manifest = JSON.parse(readFileSync(path.join(fixtureDir, 'manifest.json'), 'utf8'));
+const defaultManifest = JSON.parse(readFileSync(
+  path.join(process.cwd(), '__fixtures__', 'pets', 'cat-pixel-tabby', 'manifest.json'),
+  'utf8',
+));
 const compactManifest = {
   ...manifest,
   id: 'cat-compact-test',
@@ -163,34 +167,57 @@ describe('sprite-loader', () => {
     window.sessionStorage.removeItem('bitcat.petAssetUrl');
   });
 
-  it('loads the tabby cat v2 pack when no asset url is configured', async () => {
+  it('loads the pixel tabby pack when no asset url is configured', async () => {
     const imageData = {
-      width: manifest.sprite.columns * manifest.sprite.frameWidth,
-      height: manifest.sprite.rows * manifest.sprite.frameHeight,
-      data: new Uint8ClampedArray(manifest.sprite.columns * manifest.sprite.frameWidth * manifest.sprite.rows * manifest.sprite.frameHeight * 4),
+      width: defaultManifest.sprite.columns * defaultManifest.sprite.frameWidth,
+      height: defaultManifest.sprite.rows * defaultManifest.sprite.frameHeight,
+      data: new Uint8ClampedArray(defaultManifest.sprite.columns * defaultManifest.sprite.frameWidth * defaultManifest.sprite.rows * defaultManifest.sprite.frameHeight * 4),
     };
     const renderer = await loadPetAssetPack(DEFAULT_PET_ASSET_URL, {
       fetch: async (url) => ({
         ok: url === `${DEFAULT_PET_ASSET_URL}/manifest.json`,
         status: 200,
-        json: async () => manifest,
+        json: async () => defaultManifest,
       }),
       imageData: async (url) => {
-        expect(url).toBe(`${DEFAULT_PET_ASSET_URL}/spritesheet.webp`);
+        expect(url).toBe(`${DEFAULT_PET_ASSET_URL}/spritesheet.png`);
         return imageData;
       },
     });
 
     expect(renderer.assetSource.kind).toBe('manifest');
-    expect(renderer.assetSource.id).toBe('cat-tabby');
+    expect(renderer.assetSource.id).toBe('cat-pixel-tabby');
     expect(renderer.assetSource.baseUrl).toBe(DEFAULT_PET_ASSET_URL);
-    expect(renderer.SPRITE_W).toBe(192);
-    expect(renderer.SPRITE_H).toBe(208);
-    expect(renderer.displayWidth).toBe(74);
-    expect(renderer.displayHeight).toBe(80);
-    expect(renderer.pixelated).toBe(false);
-    expect(renderer.actionConfig.observe.frames.map((frame) => frame.sprite)).toEqual([0, 1, 2, 4, 3, 5]);
-    expect(renderer.getSprite('observe', 0)).toBe(renderer.SPRITES.observe[0]);
+    expect(renderer.SPRITE_W).toBe(96);
+    expect(renderer.SPRITE_H).toBe(96);
+    expect(renderer.displayWidth).toBe(96);
+    expect(renderer.displayHeight).toBe(96);
+    expect(renderer.pixelated).toBe(true);
+  });
+
+  it.each([
+    '/__fixtures__/pets/cat-tabby',
+    '  /__fixtures__/pets/cat-tabby/  ',
+  ])('maps the retired non-pixel default %j to the pixel default', async (legacyUrl) => {
+    const previousTauri = window.__TAURI__;
+    const previousPetAssetUrl = window.__PET_ASSET_URL__;
+    window.__PET_ASSET_URL__ = '';
+    window.sessionStorage.removeItem('bitcat.petAssetUrl');
+    window.localStorage.removeItem('bitcat.petAssetUrl');
+    window.__TAURI__ = {
+      core: {
+        invoke: async () => ({
+          appearance: { pet_asset_url: legacyUrl },
+        }),
+      },
+    };
+
+    await expect(configuredPetAssetUrlAsync()).resolves.toBe(DEFAULT_PET_ASSET_URL);
+    expect(window.sessionStorage.getItem('bitcat.petAssetUrl')).toBe(DEFAULT_PET_ASSET_URL);
+
+    window.__TAURI__ = previousTauri;
+    window.__PET_ASSET_URL__ = previousPetAssetUrl;
+    window.sessionStorage.removeItem('bitcat.petAssetUrl');
   });
 
   it('requires an explicit asset URL when loading a pack directly', async () => {

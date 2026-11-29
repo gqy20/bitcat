@@ -274,6 +274,27 @@ describe('bubble production lifecycle', () => {
     expect(dom.send.disabled).toBe(true);
   });
 
+  it('collapses on Escape even when focus is outside the textarea', async () => {
+    await openChat();
+    dom.content.focus();
+    document.dispatchEvent(new KeyboardEvent('keydown', {
+      key: 'Escape', bubbles: true, cancelable: true,
+    }));
+    await vi.advanceTimersByTimeAsync(220);
+
+    expect(document.body.classList.contains('hidden')).toBe(true);
+  });
+
+  it('returns focus to the composer after a quick prompt is submitted', async () => {
+    await openChat();
+    const chip = [...dom.body.querySelectorAll('.compose-empty-chip')]
+      .find((button) => button.textContent === '设个提醒');
+    chip.click();
+
+    expect(document.activeElement).toBe(dom.input);
+    expect(dom.input.value).toBe('5分钟后提醒我');
+  });
+
   it.each(['voice', 'gamepad'])('queues an accepted %s message without replacing the current conversation', async (source) => {
     await beginReply('先回答当前的问题');
     api.consume.mockResolvedValue('当前回复正在逐步展开。');

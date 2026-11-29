@@ -71,14 +71,15 @@ describe('pixel companion packs',()=>{
   it('keeps the default skin and replaces choices without adding more controls',()=>{
     const settings=readFileSync(path.join(process.cwd(),'js/settings.js'),'utf8');
     const presets=settings.slice(settings.indexOf('const PET_ASSET_PRESETS'),settings.indexOf('const PET_ASSET_DEFAULT'));
-    expect((presets.match(/value:/g)||[]).length).toBe(12);
+    expect((presets.match(/value:/g)||[]).length).toBe(11);
     for(const slug of slugs){
       expect(presets).toContain('/__fixtures__/pets/cat-pixel-'+slug);
       expect(manifestFor(slug).displayName).not.toContain('像素');
     }
     expect(presets).not.toContain(' · 像素');
     for(const legacy of ['cat-gray','cat-cream','cat-tortie','cat-snowshoe'])expect(presets).not.toContain('/__fixtures__/pets/'+legacy);
-    expect(settings).toContain('const PET_ASSET_DEFAULT = "/__fixtures__/pets/cat-tabby"');
+    expect(settings).toContain('const PET_ASSET_DEFAULT = "/__fixtures__/pets/cat-pixel-tabby"');
+    expect(presets).not.toContain('label: "默认"');
   });
 
   it('mirrors left-authored sheets when facing right',async()=>{
