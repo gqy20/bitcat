@@ -1,0 +1,28 @@
+---
+source: core/src/game_result.rs
+assertion_line: 282
+expression: sample()
+---
+schema_version: 1
+run_id: "instance-1:1"
+instance_id: instance-1
+attempt: 1
+game_type: invasion
+started_at_ms: 1000
+finished_at_ms: 2000
+duration_ms: 1000
+result: win
+reason: target_reached
+score: 120
+details:
+  kind: invasion
+  defeated: 12
+  stolen: 0
+  max_combo: 4
+  guarded_targets: 3
+  elapsed_ms: 1000
+  flawless: true
+  wave: 2
+  clutch_saves: 1
+  saved_value: 9
+  lost_value: 0

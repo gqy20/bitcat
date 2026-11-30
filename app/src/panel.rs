@@ -37,6 +37,14 @@ pub async fn cmd_execute_panel_action(id: String, app: AppHandle) -> Result<(), 
     if !action_def.enabled {
         return Err(format!("动作已禁用: {id}"));
     }
+    if bitcat_core::app_settings::steam_demo_mode_active()
+        && matches!(
+            action_def.action_type.as_str(),
+            "launch" | "script" | "hotkey"
+        )
+    {
+        return Err("Steam Demo 模式已阻止程序启动、脚本和热键操作".to_string());
+    }
 
     match action_def.action_type.as_str() {
         "builtin" => match action_def.command.as_deref().unwrap_or(id.as_str()) {
@@ -197,6 +205,9 @@ pub async fn cmd_execute_panel_action(id: String, app: AppHandle) -> Result<(), 
 /// 调试用：前端通过此命令把日志转发到后端 stderr
 #[tauri::command]
 pub async fn cmd_panel_log(msg: String) -> Result<(), String> {
+    if !bitcat_core::app_settings::diagnostics_enabled() {
+        return Ok(());
+    }
     if !bitcat_core::logging::frontend_log_allowed("panel", std::time::Duration::from_millis(120)) {
         return Ok(());
     }

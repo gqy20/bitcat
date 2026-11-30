@@ -159,6 +159,7 @@
       if (!this.invoke) return;
       try {
         const projection = await this.invoke('cmd_get_game_projection');
+        if (this.ended) return;
         this.loadProjection(projection);
         this.log(`invasion projection loaded items=${this.targets.length}`);
       } catch (error) {
@@ -340,7 +341,7 @@
         warnMs: 420,
       });
       target.flashMs = Math.max(target.flashMs, 260);
-      this.log(`invasion enemy spawned target=${target.kind}:${target.title} live=${this.enemies.length}`);
+      this.log(`invasion enemy spawned target=${target.kind}:${target.id} live=${this.enemies.length}`);
     }
 
     pickTarget(liveTargets) {
@@ -388,7 +389,7 @@
           this.lostValue += target.value || 0;
           this.combo = 0;
           this.addEffect('taken', target.x, target.y, COLORS.enemy);
-          this.log(`invasion target stolen kind=${target.kind} title=${target.title} stolen=${this.stolen}`);
+          this.log(`invasion target stolen kind=${target.kind} target=${target.id} stolen=${this.stolen}`);
           if (target.effect === 'alarm') {
             this.spawnEnemy();
             this.addEffect('alarm', target.x, target.y - 0.8, COLORS.enemyHot);

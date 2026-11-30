@@ -156,9 +156,9 @@ async function mockInvoke(command, args = {}) {
           default_app_data_dir: "C:\\Users\\you\\AppData\\Roaming\\bitcat",
         },
       },
+      steam_demo_mode: false,
       permissions: {
         onboarding_completed: true,
-        steam_demo_mode: false,
         // 预览默认已开启屏幕观察，便于核对首页摘要与开关同步。
         allow_screenshot_observation: true,
         allow_camera_observation: false,
@@ -1427,7 +1427,7 @@ function formatDurationMin(minutes) {
 
 function renderPermissions(p = {}) {
   $("perm-onboarding-completed").checked = !!p.onboarding_completed;
-  $("perm-steam-demo").checked = !!p.steam_demo_mode;
+  $("steam-demo-status").classList.toggle("hidden", !SNAPSHOT?.steam_demo_mode);
   // 默认值已是 false（F3），缺失字段必须显示为关闭，不能沿用旧 !== false。
   $("perm-screenshot").checked = !!p.allow_screenshot_observation;
   $("perm-camera").checked = !!p.allow_camera_observation;
@@ -1440,13 +1440,13 @@ function renderPermissions(p = {}) {
   $("perm-agent-remote").checked = !!p.allow_agent_watch_remote;
   $("perm-diagnostics").checked = p.diagnostics_enabled !== false;
   $("perm-onboarding").classList.remove("hidden");
+  updateAgentWatchAvailability();
   updatePermissionGateSummary();
   // renderAppearance 先于本函数执行，首页摘要此刻才拿到真实开关值，必须重算一次。
   updateHomePermissionCards();
 
   [
     "perm-onboarding-completed",
-    "perm-steam-demo",
     "perm-screenshot",
     "perm-camera",
     "perm-shell",
@@ -1459,6 +1459,7 @@ function renderPermissions(p = {}) {
     "perm-diagnostics",
   ].forEach(id => {
     $(id).onchange = () => {
+      updateAgentWatchAvailability();
       updatePermissionGateSummary();
       updateHomePermissionCards();
       markDirty("permissions");
@@ -1550,28 +1551,31 @@ function setGateStatus(key, dotState, label) {
 
 function updatePermissionGateSummary() {
   const completed = $("perm-onboarding-completed")?.checked;
+  const demo = !!SNAPSHOT?.steam_demo_mode;
   const screenshot = $("perm-screenshot")?.checked;
   const camera = $("perm-camera")?.checked;
   const remote = $("perm-agent-remote")?.checked;
   const toolIds = ["perm-shell", "perm-read-file", "perm-clipboard", "perm-foreground", "perm-launch", "perm-hotkey"];
   const enabledCount = toolIds.filter(id => $(id)?.checked).length;
 
-  $("perm-gate-title").textContent = completed ? "首次说明已确认" : "等待首次确认";
-  $("perm-gate-summary").textContent = completed
-    ? "改动保存后生效，只存本机。"
-    : "完成前会自动打开本页，便于审查 AI、观察和系统工具边界。";
-  setGateStatus("screenshot", screenshot ? "ready" : "idle", screenshot ? "开启" : "关闭");
-  setGateStatus("camera", camera ? "ready" : "idle", camera ? "开启" : "关闭");
-  if (enabledCount === 0) setGateStatus("tools", "missing", "拦截");
+  $("perm-gate-title").textContent = demo ? "Steam Demo 保护中" : completed ? "首次说明已确认" : "等待首次确认";
+  $("perm-gate-summary").textContent = demo
+    ? "高风险能力已由 Steam Demo 构建锁定，普通版不受影响。"
+    : completed
+      ? "改动保存后生效，只存本机。"
+      : "完成前会自动打开本页，便于审查 AI、观察和系统工具边界。";
+  setGateStatus("screenshot", demo ? "missing" : screenshot ? "ready" : "idle", demo ? "Demo 阻止" : screenshot ? "开启" : "关闭");
+  setGateStatus("camera", demo ? "missing" : camera ? "ready" : "idle", demo ? "Demo 阻止" : camera ? "开启" : "关闭");
+  if (demo) setGateStatus("tools", "missing", "Demo 阻止");
+  else if (enabledCount === 0) setGateStatus("tools", "missing", "拦截");
   else if (enabledCount === toolIds.length) setGateStatus("tools", "ready", "全部允许");
   else setGateStatus("tools", "missing", `部分允许 ${enabledCount}/${toolIds.length}`);
-  setGateStatus("remote", remote ? "ready" : "idle", remote ? "开启" : "关闭");
+  setGateStatus("remote", demo ? "missing" : remote ? "ready" : "idle", demo ? "Demo 阻止" : remote ? "开启" : "关闭");
 }
 
 function collectPermissions() {
   return {
     onboarding_completed: $("perm-onboarding-completed").checked,
-    steam_demo_mode: $("perm-steam-demo").checked,
     allow_screenshot_observation: $("perm-screenshot").checked,
     allow_camera_observation: $("perm-camera").checked,
     allow_shell_tool: $("perm-shell").checked,
@@ -2083,6 +2087,16 @@ function drawCustomPetAssetPreview(canvas) {
   ctx.fillText("?", canvas.width / 2, canvas.height / 2);
 }
 
+function updateAgentWatchAvailability() {
+  const demo = !!SNAPSHOT?.steam_demo_mode;
+  const enabled = $("aw-enabled")?.checked && !demo;
+  if ($("aw-enabled")) $("aw-enabled").disabled = demo;
+  ["aw-away","aw-first","aw-repeat","aw-waiting","aw-done","aw-tts","aw-quiet","aw-quiet-start","aw-quiet-end","aw-remote-view","aw-remote-install","aw-connectors-check"].forEach(id => {
+    const el = $(id);
+    if (el) el.disabled = !enabled;
+  });
+}
+
 function renderAgentWatch(a) {
   const cfg = a || {};
   const quiet = cfg.quiet_hours || {};
@@ -2098,8 +2112,9 @@ function renderAgentWatch(a) {
   $("aw-quiet-end").value = quiet.end || "07:00";
   $("aw-remote-view").checked = cfg.remote_view_enabled !== false;
   $("aw-remote-install").checked = cfg.remote_install_enabled !== false;
-  ["aw-enabled","aw-away","aw-waiting","aw-done","aw-tts","aw-quiet","aw-remote-view","aw-remote-install"].forEach(id => { $(id).onchange = () => markDirty("agent_watch"); });
+  ["aw-enabled","aw-away","aw-waiting","aw-done","aw-tts","aw-quiet","aw-remote-view","aw-remote-install"].forEach(id => { $(id).onchange = () => { updateAgentWatchAvailability(); markDirty("agent_watch"); }; });
   ["aw-first","aw-repeat","aw-quiet-start","aw-quiet-end"].forEach(id => { $(id).oninput = () => markDirty("agent_watch"); });
+  updateAgentWatchAvailability();
 }
 
 function collectAgentWatch() {

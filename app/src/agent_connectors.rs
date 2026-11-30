@@ -97,6 +97,9 @@ pub async fn cmd_agent_connectors_status() -> Result<Vec<ConnectorStatus>, Strin
 /// 设置页"修复"动作：`source` 是会话同款 snake_case id。
 #[tauri::command]
 pub async fn cmd_repair_connector(source: String) -> Result<String, String> {
+    if !bitcat_core::app_settings::AppSettings::load().agent_watch_enabled() {
+        return Err("Agent Watch is disabled".into());
+    }
     let parsed = AgentSource::from_envelope(&source)
         .ok_or_else(|| format!("未知的编程助手来源：{source}"))?;
     repair(parsed)

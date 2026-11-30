@@ -48,8 +48,19 @@ pub fn spawn_agent_watch_follower(app: AppHandle) {
     });
 }
 
+/// 隐藏 Agent Watch 浮窗；开关关闭时复用此入口。
+pub fn hide_window(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window(WINDOW_LABEL) {
+        let _ = window.hide();
+    }
+}
+
 /// 确保浮窗存在，并把最新快照推给前端。
 pub fn show_snapshot(app: &AppHandle, snapshot: &AgentSessionsSnapshot) {
+    if !bitcat_core::app_settings::AppSettings::load().agent_watch_enabled() {
+        hide_window(app);
+        return;
+    }
     let Ok(window) = ensure_agent_watch_window(app) else {
         return;
     };
@@ -240,7 +251,7 @@ pub async fn cmd_agent_watch_mark_user_placed() -> Result<(), String> {
 #[tauri::command]
 pub async fn cmd_agent_watch_refresh(app: AppHandle) -> Result<(), String> {
     let monitor: tauri::State<crate::agent_monitor::SharedAgentMonitor> = app.state();
-    let snapshot = monitor.snapshot(crate::agent_monitor::now_ms())?;
+    let snapshot = monitor.runtime_snapshot(crate::agent_monitor::now_ms())?;
     show_snapshot(&app, &snapshot);
     Ok(())
 }
@@ -254,6 +265,11 @@ pub async fn cmd_agent_watch_port() -> Result<u16, String> {
 /// Frontend diagnostic bridge for the Agent Watch window.
 #[tauri::command]
 pub async fn cmd_agent_watch_log(msg: String) -> Result<(), String> {
+    if !bitcat_core::app_settings::AppSettings::load().agent_watch_enabled()
+        || !bitcat_core::app_settings::diagnostics_enabled()
+    {
+        return Ok(());
+    }
     if !bitcat_core::logging::frontend_log_allowed(
         "agent-watch",
         std::time::Duration::from_millis(120),

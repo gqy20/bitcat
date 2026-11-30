@@ -31,10 +31,12 @@ windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Media_Audio
 
 [dev-dependencies]
 rstest = "0.27"
+tempfile = "3"
 
 [features]
 default = []
 ipc-tests = ["tauri/test"]
+steam-demo = ["bitcat-core/steam-demo"]
 
 [lib]
 name = "bitcat_app_lib"

@@ -5,6 +5,9 @@
 //! core crate 只提供可序列化配置和参数边界。
 use bitcat_core::bridge::PetStateName;
 use bitcat_core::game_projection::{GameProjection, GameProjectionKind};
+use bitcat_core::game_result::{
+    GameEndReason, GameResult, GameResultDetails, GameResultQuery, GameResultRecord,
+};
 use bitcat_core::gomoku_ai::{GomokuAiMove, GomokuCommentary, GomokuPoint};
 use bitcat_core::memory::LongTermMemory;
 use bitcat_core::minigame::{validate_game_def, GameDef, MinigameType};
@@ -13,22 +16,43 @@ use bitcat_core::reminder::{list_reminders, ListRemindersArgs};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::io::Write;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Manager, PhysicalPosition, PhysicalSize, WebviewUrl, WebviewWindowBuilder};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 #[cfg(windows)]
 use windows_sys::Win32::Foundation::POINT;
 #[cfg(windows)]
 use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
 
+/// 一局已由前端 ready 握手确认的运行态。
+#[derive(Debug, Clone)]
+struct ActiveGameRun {
+    run_id: String,
+    attempt: u32,
+    started_at_ms: u64,
+}
+
+/// `cmd_game_run_start` 返回给前端的局级标识。
+#[derive(Debug, Clone, Serialize)]
+pub struct GameRunStart {
+    pub run_id: String,
+    pub instance_id: String,
+    pub attempt: u32,
+    pub started_at_ms: u64,
+}
+
 /// Shared state for the game window lifecycle.
 pub struct SharedGame {
-    pub starting: AtomicBool,
-    pub active: AtomicBool,
-    pub startup_seq: std::sync::atomic::AtomicU64,
-    pub current_def: Mutex<Option<GameDef>>,
-    pub hidden_windows: Mutex<Vec<String>>,
+    starting: AtomicBool,
+    active: AtomicBool,
+    startup_seq: AtomicU64,
+    current_def: Mutex<Option<GameDef>>,
+    instance_id: Mutex<Option<String>>,
+    next_attempt: AtomicU32,
+    active_run: Mutex<Option<ActiveGameRun>>,
+    hidden_windows: Mutex<Vec<String>>,
 }
 
 /// Logical cursor position inside the transparent game window.
@@ -69,6 +93,14 @@ pub struct GameEndDetails {
     pub elapsed_ms: Option<u32>,
     #[serde(default)]
     pub flawless: Option<bool>,
+    #[serde(default)]
+    pub wave: Option<u32>,
+    #[serde(default)]
+    pub clutch_saves: Option<u32>,
+    #[serde(default)]
+    pub saved_value: Option<u32>,
+    #[serde(default)]
+    pub lost_value: Option<u32>,
 }
 
 impl Default for SharedGame {
@@ -76,8 +108,11 @@ impl Default for SharedGame {
         Self {
             starting: AtomicBool::new(false),
             active: AtomicBool::new(false),
-            startup_seq: std::sync::atomic::AtomicU64::new(0),
+            startup_seq: AtomicU64::new(0),
             current_def: Mutex::new(None),
+            instance_id: Mutex::new(None),
+            next_attempt: AtomicU32::new(0),
+            active_run: Mutex::new(None),
             hidden_windows: Mutex::new(Vec::new()),
         }
     }
@@ -182,20 +217,35 @@ pub fn precreate_game_window(app: &AppHandle) -> Result<(), String> {
 
 /// Start a game from a validated definition.
 pub fn start_game(app: &AppHandle, def: GameDef) -> Result<(), String> {
-    bitcat_core::points::award(
-        bitcat_core::points::PointsEventKind::GamePlayed,
-        Some(&def.title),
-    );
     validate_game_def(&def)?;
     let overlay_mode = matches!(def.game_type, MinigameType::Battle);
 
     let state: tauri::State<'_, SharedGame> = app.state();
+    if state.starting.load(Ordering::SeqCst) || state.active.load(Ordering::SeqCst) {
+        cmd_game_end(
+            app.clone(),
+            None,
+            "cancel".to_string(),
+            Some("restarted".to_string()),
+            0,
+            None,
+        )?;
+    }
     let startup_id = state.startup_seq.fetch_add(1, Ordering::SeqCst) + 1;
+    let instance_id = format!("{}:{}", std::process::id(), startup_id);
     state.starting.store(true, Ordering::SeqCst);
     state.active.store(false, Ordering::SeqCst);
+    state.next_attempt.store(0, Ordering::SeqCst);
     {
         let mut current = state.current_def.lock().map_err(|e| e.to_string())?;
         *current = Some(def.clone());
+    }
+    {
+        let mut stored = state.instance_id.lock().map_err(|e| e.to_string())?;
+        *stored = Some(instance_id);
+    }
+    if let Ok(mut run) = state.active_run.lock() {
+        *run = None;
     }
 
     {
@@ -212,17 +262,16 @@ pub fn start_game(app: &AppHandle, def: GameDef) -> Result<(), String> {
                 if let Ok(mut current) = state.current_def.lock() {
                     *current = None;
                 }
+                if let Ok(mut instance) = state.instance_id.lock() {
+                    *instance = None;
+                }
+                if let Ok(mut run) = state.active_run.lock() {
+                    *run = None;
+                }
                 let _ = set_pet_state(&app, PetStateName::Idle);
                 warn!(startup_id, title = %title, "[game] startup timed out");
             }
         });
-    }
-
-    if matches!(def.game_type, MinigameType::Invasion) {
-        bitcat_core::points::award(
-            bitcat_core::points::PointsEventKind::InvasionPlayed,
-            Some(&def.title),
-        );
     }
 
     info!(
@@ -275,23 +324,31 @@ pub fn start_game(app: &AppHandle, def: GameDef) -> Result<(), String> {
     })();
 
     if let Err(e) = start_result {
-        state.starting.store(false, Ordering::SeqCst);
-        state.active.store(false, Ordering::SeqCst);
-        if let Ok(mut current) = state.current_def.lock() {
-            *current = None;
+        if state.startup_seq.load(Ordering::SeqCst) == startup_id {
+            state.starting.store(false, Ordering::SeqCst);
+            state.active.store(false, Ordering::SeqCst);
+            if let Ok(mut current) = state.current_def.lock() {
+                *current = None;
+            }
+            if let Ok(mut instance) = state.instance_id.lock() {
+                *instance = None;
+            }
+            if let Ok(mut run) = state.active_run.lock() {
+                *run = None;
+            }
+            if let Some(window) = app.get_webview_window("game") {
+                configure_game_input_capture(&window, true);
+            }
+            restore_companion_windows(app);
+            let _ = set_pet_state(app, PetStateName::Idle);
         }
-        if let Some(window) = app.get_webview_window("game") {
-            configure_game_input_capture(&window, true);
-        }
-        restore_companion_windows(app);
-        let _ = set_pet_state(app, PetStateName::Idle);
         warn!(error = %e, "[game] start failed, state rolled back");
         return Err(e);
     }
 
-    state.starting.store(false, Ordering::SeqCst);
-    state.active.store(true, Ordering::SeqCst);
-    info!(startup_id, title = %def.title, "[game] start completed");
+    // 窗口已 ready，但局级积分和 active 状态等前端 `cmd_game_run_start`
+    // 握手后再设置；启动失败或前端未加载不会伪造“完成一局”。
+    info!(startup_id, title = %def.title, "[game] window ready");
     Ok(())
 }
 
@@ -466,6 +523,14 @@ pub fn cmd_start_game_with_def(app: AppHandle, def: GameDef) -> Result<(), Strin
 /// Return the current game definition to the game window.
 #[tauri::command]
 pub fn cmd_get_current_game(shared: tauri::State<'_, SharedGame>) -> Result<GameDef, String> {
+    let run_active = shared
+        .active_run
+        .lock()
+        .map_err(|e| e.to_string())?
+        .is_some();
+    if !run_active && !shared.starting.load(Ordering::SeqCst) {
+        return Err("当前没有活动游戏".to_string());
+    }
     let current = shared.current_def.lock().map_err(|e| e.to_string())?;
     current
         .clone()
@@ -496,15 +561,18 @@ pub fn cmd_get_game_projection(
         Err(e) => warn!(error = %e, "[game] reminder projection skipped"),
     }
 
-    match monitor.snapshot(crate::agent_monitor::now_ms()) {
-        Ok(snapshot) => {
-            for session in snapshot.sessions.into_iter().take(2) {
-                let label = format!("{} · {}", session.display.project, session.display.headline);
-                let weight = if session.needs_user { 5 } else { 3 };
-                labels.push((GameProjectionKind::AgentTask, label, weight));
+    if bitcat_core::app_settings::AppSettings::load().agent_watch_enabled() {
+        match monitor.snapshot(crate::agent_monitor::now_ms()) {
+            Ok(snapshot) => {
+                for session in snapshot.sessions.into_iter().take(2) {
+                    let label =
+                        format!("{} · {}", session.display.project, session.display.headline);
+                    let weight = if session.needs_user { 5 } else { 3 };
+                    labels.push((GameProjectionKind::AgentTask, label, weight));
+                }
             }
+            Err(e) => warn!(error = %e, "[game] agent projection skipped"),
         }
-        Err(e) => warn!(error = %e, "[game] agent projection skipped"),
     }
 
     labels.push((GameProjectionKind::Treat, "focus treat".into(), 1));
@@ -568,87 +636,317 @@ fn current_cursor_position_physical() -> Result<(i32, i32), String> {
     Err("game cursor polling is only supported on Windows".to_string())
 }
 
-/// Finish the game and restore hidden companion windows.
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or_default()
+}
+
+fn parse_game_result(value: &str) -> Result<GameResult, String> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "win" => Ok(GameResult::Win),
+        "lose" => Ok(GameResult::Lose),
+        "cancel" => Ok(GameResult::Cancel),
+        _ => Err(format!("unknown game result: {value}")),
+    }
+}
+
+fn parse_game_end_reason(value: Option<&str>, result: GameResult) -> Result<GameEndReason, String> {
+    let Some(value) = value else {
+        return Ok(if result == GameResult::Cancel {
+            GameEndReason::UserCancel
+        } else {
+            GameEndReason::Other
+        });
+    };
+    match value.trim().to_ascii_lowercase().as_str() {
+        "target_reached" => Ok(GameEndReason::TargetReached),
+        "collision" => Ok(GameEndReason::Collision),
+        "timeout" => Ok(GameEndReason::Timeout),
+        "opponent_won" => Ok(GameEndReason::OpponentWon),
+        "ai_unavailable" => Ok(GameEndReason::AiUnavailable),
+        "ai_move_failed" => Ok(GameEndReason::AiMoveFailed),
+        "board_full_draw" => Ok(GameEndReason::BoardFullDraw),
+        "user_cancel" => Ok(GameEndReason::UserCancel),
+        "window_closed" => Ok(GameEndReason::WindowClosed),
+        "app_shutdown" => Ok(GameEndReason::AppShutdown),
+        "restarted" => Ok(GameEndReason::Restarted),
+        "other" => Ok(GameEndReason::Other),
+        _ => Err(format!("unknown game end reason: {value}")),
+    }
+}
+
+impl GameEndDetails {
+    fn into_core(self, kind: MinigameType) -> GameResultDetails {
+        GameResultDetails {
+            kind,
+            defeated: self.defeated,
+            stolen: self.stolen,
+            max_combo: self.max_combo,
+            guarded_targets: self.guarded_targets,
+            elapsed_ms: self.elapsed_ms,
+            flawless: self.flawless,
+            wave: self.wave,
+            clutch_saves: self.clutch_saves,
+            saved_value: self.saved_value,
+            lost_value: self.lost_value,
+        }
+    }
+}
+
+/// 前端引擎加载完成后创建局级 run；重复握手返回同一 run。
 #[tauri::command]
+pub fn cmd_game_run_start(state: tauri::State<'_, SharedGame>) -> Result<GameRunStart, String> {
+    let def = state
+        .current_def
+        .lock()
+        .map_err(|e| e.to_string())?
+        .clone()
+        .ok_or_else(|| "当前没有活动游戏".to_string())?;
+    let instance_id = state
+        .instance_id
+        .lock()
+        .map_err(|e| e.to_string())?
+        .clone()
+        .ok_or_else(|| "当前游戏实例未初始化".to_string())?;
+    if let Some(run) = state.active_run.lock().map_err(|e| e.to_string())?.clone() {
+        return Ok(GameRunStart {
+            run_id: run.run_id,
+            instance_id,
+            attempt: run.attempt,
+            started_at_ms: run.started_at_ms,
+        });
+    }
+    let attempt = state.next_attempt.fetch_add(1, Ordering::SeqCst) + 1;
+    let run_id = format!("{instance_id}:{attempt}");
+    let started_at_ms = now_ms();
+    *state.active_run.lock().map_err(|e| e.to_string())? = Some(ActiveGameRun {
+        run_id: run_id.clone(),
+        attempt,
+        started_at_ms,
+    });
+    state.starting.store(false, Ordering::SeqCst);
+    state.active.store(true, Ordering::SeqCst);
+    bitcat_core::points::award(
+        bitcat_core::points::PointsEventKind::GamePlayed,
+        Some(&run_id),
+    );
+    if matches!(def.game_type, MinigameType::Invasion) {
+        bitcat_core::points::award(
+            bitcat_core::points::PointsEventKind::InvasionPlayed,
+            Some(&run_id),
+        );
+    }
+    info!(%run_id, attempt, game_type = ?def.game_type, "[game] run started");
+    Ok(GameRunStart {
+        run_id,
+        instance_id,
+        attempt,
+        started_at_ms,
+    })
+}
+
+/// 查询统一每局结果列表。
+#[tauri::command]
+pub fn cmd_get_game_results(
+    query: Option<GameResultQuery>,
+) -> Result<Vec<GameResultRecord>, String> {
+    let data_dir = bitcat_core::storage::data_dir()?;
+    bitcat_core::game_result::query_game_results(&data_dir, &query.unwrap_or_default())
+}
+
+/// 按 run_id 查询单条结果。
+#[tauri::command]
+pub fn cmd_get_game_result(run_id: String) -> Result<Option<GameResultRecord>, String> {
+    let data_dir = bitcat_core::storage::data_dir()?;
+    bitcat_core::game_result::get_game_result(&data_dir, &run_id)
+}
+
+/// Finish the game, append its result once, then restore companion windows.
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub fn cmd_game_end(
     app: AppHandle,
+    run_id: Option<String>,
     result: String,
+    reason: Option<String>,
     score: u32,
     details: Option<GameEndDetails>,
 ) -> Result<(), String> {
-    let normalized = result.trim().to_ascii_lowercase();
-    if !matches!(normalized.as_str(), "win" | "lose" | "cancel") {
-        return Err(format!("unknown game result: {result}"));
+    let result = parse_game_result(&result)?;
+    let reason = parse_game_end_reason(reason.as_deref(), result)?;
+    let requested_run_id = run_id.filter(|value| !value.trim().is_empty());
+    let state: tauri::State<'_, SharedGame> = app.state();
+    let active_run = {
+        let mut active = state.active_run.lock().map_err(|e| e.to_string())?;
+        match requested_run_id.as_deref() {
+            Some(id) => {
+                if active.as_ref().is_some_and(|run| run.run_id == id) {
+                    active.take()
+                } else {
+                    None
+                }
+            }
+            None => active.take(),
+        }
+    };
+
+    let Some(active_run) = active_run else {
+        if let Some(id) = requested_run_id {
+            let data_dir = bitcat_core::storage::data_dir()?;
+            if let Some(existing) = bitcat_core::game_result::get_game_result(&data_dir, &id)? {
+                let existing_details = details.map(|details| details.into_core(existing.game_type));
+                if existing.result == result
+                    && existing.reason == reason
+                    && existing.score == score
+                    && existing.details == existing_details
+                {
+                    return Ok(());
+                }
+                return Err(format!("conflicting game result for run_id {id}"));
+            }
+            return Err(format!("unknown or stale game run_id {id}"));
+        }
+        if state.starting.load(Ordering::SeqCst) {
+            clear_game_instance(&state);
+            finalize_game_ui(&app, result);
+            return Ok(());
+        }
+        return Err("当前没有活动游戏局".into());
+    };
+
+    let current_def = state.current_def.lock().map_err(|e| e.to_string())?.clone();
+    let instance_id = state.instance_id.lock().map_err(|e| e.to_string())?.clone();
+    let (Some(current_def), Some(instance_id)) = (current_def, instance_id) else {
+        *state.active_run.lock().map_err(|e| e.to_string())? = Some(active_run);
+        return Err("游戏局状态不完整，拒绝结算".into());
+    };
+    let finished_at_ms = now_ms();
+    let core_details = details.map(|details| details.into_core(current_def.game_type));
+    let record = GameResultRecord {
+        schema_version: bitcat_core::game_result::GAME_RESULT_SCHEMA_VERSION,
+        run_id: active_run.run_id.clone(),
+        instance_id: instance_id.clone(),
+        attempt: active_run.attempt,
+        game_type: current_def.game_type,
+        started_at_ms: active_run.started_at_ms,
+        finished_at_ms,
+        duration_ms: finished_at_ms.saturating_sub(active_run.started_at_ms),
+        result,
+        reason,
+        score,
+        details: core_details,
+    };
+    let data_dir = bitcat_core::storage::data_dir()?;
+    if let Err(error) = bitcat_core::game_result::append_game_result(&data_dir, &record) {
+        *state.active_run.lock().map_err(|e| e.to_string())? = Some(active_run);
+        return Err(error);
     }
 
-    let state: tauri::State<'_, SharedGame> = app.state();
     state.starting.store(false, Ordering::SeqCst);
     state.active.store(false, Ordering::SeqCst);
-    let current_def = state
-        .current_def
-        .lock()
-        .map(|mut current| current.take())
-        .unwrap_or(None);
-
-    if let Some(w) = app.get_webview_window("game") {
-        configure_game_input_capture(&w, true);
-        let _ = w.hide();
+    if result == GameResult::Win {
+        bitcat_core::points::award(
+            bitcat_core::points::PointsEventKind::GameWon,
+            Some(&record.run_id),
+        );
+        award_invasion_result(
+            current_def.game_type,
+            record.details.as_ref(),
+            &record.run_id,
+        );
     }
-
-    let pet_state = match normalized.as_str() {
-        "win" => {
-            bitcat_core::points::award(bitcat_core::points::PointsEventKind::GameWon, None);
-            award_invasion_result(current_def.as_ref(), details.as_ref());
-            Some(PetStateName::GameWin)
-        }
-        "lose" => Some(PetStateName::GameLose),
-        _ => Some(PetStateName::Idle),
-    };
-    if let Some(pet_state) = pet_state {
-        if let Err(e) = set_pet_state(&app, pet_state) {
-            warn!(error = %e, "[game] set final pet state failed");
-        }
-    }
-    restore_companion_windows(&app);
-
+    finalize_game_ui(&app, result);
     info!(
-        result = %normalized,
+        run_id = %record.run_id,
+        result = ?result,
+        reason = ?reason,
         score,
-        game_type = ?current_def.as_ref().map(|def| def.game_type),
-        details = ?details,
+        game_type = ?current_def.game_type,
         "[game] ended"
     );
     Ok(())
 }
 
-fn award_invasion_result(def: Option<&GameDef>, details: Option<&GameEndDetails>) {
-    if !matches!(def.map(|def| def.game_type), Some(MinigameType::Invasion)) {
+fn clear_game_instance(state: &tauri::State<'_, SharedGame>) {
+    state.starting.store(false, Ordering::SeqCst);
+    state.active.store(false, Ordering::SeqCst);
+    if let Ok(mut current) = state.current_def.lock() {
+        *current = None;
+    }
+    if let Ok(mut instance) = state.instance_id.lock() {
+        *instance = None;
+    }
+    if let Ok(mut run) = state.active_run.lock() {
+        *run = None;
+    }
+}
+
+fn finalize_game_ui(app: &AppHandle, result: GameResult) {
+    if let Some(window) = app.get_webview_window("game") {
+        configure_game_input_capture(&window, true);
+        let _ = window.hide();
+    }
+    let pet_state = match result {
+        GameResult::Win => Some(PetStateName::GameWin),
+        GameResult::Lose => Some(PetStateName::GameLose),
+        GameResult::Cancel => Some(PetStateName::Idle),
+    };
+    if let Some(pet_state) = pet_state {
+        if let Err(e) = set_pet_state(app, pet_state) {
+            warn!(error = %e, "[game] set final pet state failed");
+        }
+    }
+    restore_companion_windows(app);
+}
+
+/// 窗口关闭或应用退出时把未结算局记为 cancel。
+pub fn cancel_active_game(app: &AppHandle, reason: &str) {
+    if let Err(error) = cmd_game_end(
+        app.clone(),
+        None,
+        "cancel".into(),
+        Some(reason.to_string()),
+        0,
+        None,
+    ) {
+        debug!(%error, reason, "[game] active run cancel skipped");
+    }
+}
+
+fn award_invasion_result(
+    game_type: MinigameType,
+    details: Option<&GameResultDetails>,
+    run_id: &str,
+) {
+    if game_type != MinigameType::Invasion {
         return;
     }
-
-    let extra = details.map(invasion_points_extra);
+    let extra = details.map(|details| {
+        format!(
+            "run_id={run_id};defeated={};stolen={};max_combo={};guarded_targets={};elapsed_ms={};flawless={}",
+            details.defeated.unwrap_or(0),
+            details.stolen.unwrap_or(0),
+            details.max_combo.unwrap_or(0),
+            details.guarded_targets.unwrap_or(0),
+            details.elapsed_ms.unwrap_or(0),
+            details.flawless.unwrap_or(false)
+        )
+    });
     bitcat_core::points::award(
         bitcat_core::points::PointsEventKind::InvasionWon,
         extra.as_deref(),
     );
-    if details.and_then(|d| d.flawless).unwrap_or(false) {
+    if details
+        .and_then(|details| details.flawless)
+        .unwrap_or(false)
+    {
         bitcat_core::points::award(
             bitcat_core::points::PointsEventKind::InvasionFlawlessWin,
             extra.as_deref(),
         );
     }
-}
-
-fn invasion_points_extra(details: &GameEndDetails) -> String {
-    format!(
-        "defeated={};stolen={};max_combo={};guarded_targets={};elapsed_ms={};flawless={}",
-        details.defeated.unwrap_or(0),
-        details.stolen.unwrap_or(0),
-        details.max_combo.unwrap_or(0),
-        details.guarded_targets.unwrap_or(0),
-        details.elapsed_ms.unwrap_or(0),
-        details.flawless.unwrap_or(false)
-    )
 }
 
 /// Receive a low-frequency battle event for pet reactions.
@@ -740,6 +1038,9 @@ fn event_source_preview(event: &BattlePetEventPayload) -> String {
 /// Forward frontend game logs into Rust tracing.
 #[tauri::command]
 pub fn cmd_game_log(msg: String) -> Result<(), String> {
+    if !bitcat_core::app_settings::diagnostics_enabled() {
+        return Ok(());
+    }
     if !bitcat_core::logging::frontend_log_allowed("game", std::time::Duration::from_millis(120)) {
         return Ok(());
     }
@@ -807,8 +1108,37 @@ pub fn cmd_gomoku_record_game(record: Value) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{event_source_preview, map_battle_pet_events, BattlePetEventPayload};
+    use super::{
+        event_source_preview, map_battle_pet_events, parse_game_end_reason, parse_game_result,
+        BattlePetEventPayload, GameEndDetails,
+    };
+    use bitcat_core::game_result::{GameEndReason, GameResult};
+    use bitcat_core::minigame::MinigameType;
     use bitcat_core::pet_event::{PetEvent, PetMood};
+
+    #[test]
+    fn game_result_and_reason_parsing_is_strict() {
+        assert_eq!(parse_game_result(" WIN ").unwrap(), GameResult::Win);
+        assert_eq!(parse_game_result("lose").unwrap(), GameResult::Lose);
+        assert_eq!(parse_game_result("cancel").unwrap(), GameResult::Cancel);
+        assert!(parse_game_result("playing").is_err());
+        assert_eq!(
+            parse_game_end_reason(Some("window_closed"), GameResult::Cancel).unwrap(),
+            GameEndReason::WindowClosed
+        );
+        assert!(parse_game_end_reason(Some("free text"), GameResult::Win).is_err());
+    }
+
+    #[test]
+    fn end_details_are_tagged_with_the_current_game_type() {
+        let details = GameEndDetails {
+            defeated: Some(3),
+            ..GameEndDetails::default()
+        }
+        .into_core(MinigameType::Invasion);
+        assert_eq!(details.kind, MinigameType::Invasion);
+        assert_eq!(details.defeated, Some(3));
+    }
 
     #[test]
     fn battle_event_preview_keeps_structured_fields() {
@@ -867,5 +1197,77 @@ mod tests {
                 ttl_ms: Some(1_500),
             }]
         );
+    }
+}
+
+#[cfg(all(test, feature = "ipc-tests"))]
+mod ipc_tests {
+    use super::*;
+    use serde_json::json;
+    use tauri::test::{get_ipc_response, mock_builder, mock_context, noop_assets};
+    use tauri::{ipc::CallbackFn, ipc::InvokeBody, webview::InvokeRequest, WebviewWindowBuilder};
+
+    #[test]
+    fn game_projection_ipc_from_env_redacts_private_bodies() {
+        let temp = tempfile::tempdir().unwrap();
+        let old_appdata = std::env::var_os("APPDATA");
+        let old_profile = std::env::var_os("USERPROFILE");
+        std::env::set_var("APPDATA", temp.path().join("appdata"));
+        std::env::set_var("USERPROFILE", temp.path().join("home"));
+        let memory_dir = temp.path().join("home").join(".bitcat").join("memory");
+        std::fs::create_dir_all(&memory_dir).unwrap();
+        let entry = json!({
+            "id": "memory-private",
+            "created_at": "2026-11-29T00:00:00+08:00",
+            "timestamp": "2026-11-29T00:00:00+08:00",
+            "user_msg": "RAW_USER_BODY_MUST_NOT_LEAK",
+            "ai_reply": "RAW_AI_BODY_MUST_NOT_LEAK",
+            "summary": "Safe\nProject Alpha",
+            "importance": 5
+        });
+        std::fs::write(memory_dir.join("long_term.jsonl"), format!("{entry}\n")).unwrap();
+
+        let app = mock_builder()
+            .manage(crate::agent_monitor::SharedAgentMonitor::default())
+            .invoke_handler(tauri::generate_handler![cmd_get_game_projection])
+            .build(mock_context(noop_assets()))
+            .unwrap();
+        let webview = WebviewWindowBuilder::new(
+            &app,
+            "game-test",
+            tauri::WebviewUrl::App("game.html".into()),
+        )
+        .build()
+        .unwrap();
+        let request = InvokeRequest {
+            cmd: "cmd_get_game_projection".into(),
+            callback: CallbackFn(0),
+            error: CallbackFn(1),
+            url: "http://tauri.localhost".parse().unwrap(),
+            body: InvokeBody::from(json!({})),
+            headers: Default::default(),
+            invoke_key: tauri::test::INVOKE_KEY.to_string(),
+        };
+        let response = get_ipc_response(&webview, request).unwrap();
+        let projection: GameProjection = response.deserialize().unwrap();
+        let serialized = serde_json::to_string(&projection).unwrap();
+        assert!(serialized.contains("Safe Project Alpha"));
+        assert!(!serialized.contains("RAW_USER_BODY_MUST_NOT_LEAK"));
+        assert!(!serialized.contains("RAW_AI_BODY_MUST_NOT_LEAK"));
+        assert!(projection
+            .items
+            .iter()
+            .all(|item| item.title.chars().count() <= 24));
+
+        if let Some(value) = old_appdata {
+            std::env::set_var("APPDATA", value);
+        } else {
+            std::env::remove_var("APPDATA");
+        }
+        if let Some(value) = old_profile {
+            std::env::set_var("USERPROFILE", value);
+        } else {
+            std::env::remove_var("USERPROFILE");
+        }
     }
 }

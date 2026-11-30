@@ -106,7 +106,7 @@ cargo run -p xtask -- logs analyze <zip>   # 分析其他设备导出的诊断�
 | 小游戏 / AI 启动游戏 | `app/frontend/game.html`、`app/frontend/js/game_engine.js`、`app/frontend/js/games/`、`app/src/game.rs`、`core/src/minigame.rs`、`core/src/game_request.rs` |
 | Steam / 发布 / 打包 | `docs/roadmap.md`、`app/src/steam.rs`、`app/tauri.conf.json`、`Makefile`、`xtask/src` |
 | 记忆 / 提醒 / 工具权限 | `core/src/memory.rs`、`core/src/reminder.rs`、`core/src/tools.rs`、`core/src/permission_hook.rs`、`app/src/reminder_scheduler.rs` |
-| 产品 / 设置页 / 用户文案 | `docs/product/design-spec.md`（验收标准）、`docs/roadmap.md`（产品视角节）、`app/frontend/settings.html`、`app/src/settings.rs` |
+| 产品 / 设置页 / 用户文案 | `docs/product/design-spec.md`（验收标准与产品原则）、`docs/roadmap.md`（剩余优先级）、`app/frontend/settings.html`、`app/src/settings.rs` |
 
 推荐搜索模板：
 
@@ -253,7 +253,7 @@ AI Agent 通过 `create_reminder` / `list_reminders` / `cancel_reminder` Tool �
 
 ## 产品与用户界面规范
 
-**任何用户可见的改动（窗口界面、设置项、文案、通知、默认值、入口数量）必须先读 [docs/product/design-spec.md](docs/product/design-spec.md)**——那是验收标准；判断基准（为什么）见 [docs/roadmap.md](docs/roadmap.md) 的「产品视角」节。前端 token、组件配方与实现规则见 [docs/DESIGN.md](docs/DESIGN.md)。硬规则摘要：
+**任何用户可见的改动（窗口界面、设置项、文案、通知、默认值、入口数量）必须先读 [docs/product/design-spec.md](docs/product/design-spec.md)**——那里同时包含产品原则与验收标准；未完成事项的优先级见 [docs/roadmap.md](docs/roadmap.md)。前端 token、组件配方与实现规则见 [docs/DESIGN.md](docs/DESIGN.md)。硬规则摘要：
 
 - **三时刻模型**：陪伴(~95%)/互动/照料(<1% 但决定信任与留存)；改动先声明属于哪个时刻。照料时刻围绕四个疑问组织：它在偷看屏幕吗 / 记住了我什么 / 花了多少钱 / 刚才干了什么。
 - **设置页已落地 4+1 信息架构（F1，2026-09-09）**：四个疑问分区 + 折叠专家模式，用户区控件 ≤20 且 zero-sum（加一个必须移除一个）；新设置项一律归入对应疑问分区或专家模式。

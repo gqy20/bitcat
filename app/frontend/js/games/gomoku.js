@@ -26,7 +26,9 @@
       this.aiThinking = false;
       this.message = '你执黑先行，BitCat 执白。';
       this.errorText = '';
-      this.sessionId = `${Date.now()}-${Math.random().toString(16).slice(2)}`;
+      this.sessionId = host && host.runId
+        ? host.runId
+        : `${Date.now()}-${Math.random().toString(16).slice(2)}`;
       this.startedAt = new Date().toISOString();
       this.startedAtMs = Date.now();
       this.lastMoveAtMs = this.startedAtMs;
@@ -268,6 +270,7 @@
     }
 
     finish(result, message) {
+      if (['win', 'lose', 'cancel'].includes(this.state)) return;
       this.state = result;
       this.message = message || this.message;
       this.finishedAt = this.finishedAt || new Date().toISOString();

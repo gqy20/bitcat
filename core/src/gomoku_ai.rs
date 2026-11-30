@@ -1365,6 +1365,19 @@ fn record_gomoku_ai_diagnostic(
     attempt: u64,
     error: Option<&str>,
 ) {
+    if !crate::app_settings::diagnostics_enabled() {
+        let minimal = json!({
+            "timestamp": Local::now().to_rfc3339(),
+            "stage": stage,
+            "model": model,
+            "attempt": attempt,
+            "error": error,
+        });
+        if let Err(e) = append_jsonl("gomoku_ai_errors.jsonl", &minimal) {
+            warn!(error = %e, "[gomoku] failed to write minimal AI error record");
+        }
+        return;
+    }
     let ai_wins = immediate_winning_points(board, AI);
     let human_wins = immediate_winning_points(board, HUMAN);
     let ai_forks = relevant_fork_points(&fork_points(board, AI), MAX_FORK_CANDIDATES_PER_SIDE);
@@ -1392,7 +1405,7 @@ fn record_gomoku_ai_diagnostic(
         prompt_hash: prompt_hash(prompt),
         prompt_preview: log_preview(prompt, 1200),
     };
-    if let Err(e) = append_jsonl("gomoku_ai_errors.jsonl", &record) {
+    if let Err(e) = crate::logging::append_diagnostic_jsonl("gomoku_ai_errors.jsonl", &record) {
         warn!(error = %e, "[gomoku] failed to write AI diagnostic record");
     }
 }
@@ -1449,7 +1462,7 @@ fn record_gomoku_ai_raw_event(
         "completed_text": visible_text_from_move(completed_move),
         "response_meta": raw_response.map(raw_response_meta),
     });
-    if let Err(e) = append_jsonl("gomoku_ai_raw.jsonl", &record) {
+    if let Err(e) = crate::logging::append_diagnostic_jsonl("gomoku_ai_raw.jsonl", &record) {
         warn!(error = %e, "[gomoku] failed to write raw AI response record");
     }
 }
@@ -1496,7 +1509,8 @@ fn record_gomoku_commentary_raw_event(
         "completed_recommendation_ids": completed_commentary.map(commentary_recommendation_ids),
         "response_meta": raw_response.map(raw_response_meta),
     });
-    if let Err(e) = append_jsonl("gomoku_commentary_raw.jsonl", &record) {
+    if let Err(e) = crate::logging::append_diagnostic_jsonl("gomoku_commentary_raw.jsonl", &record)
+    {
         warn!(error = %e, "[gomoku] failed to write raw commentary response record");
     }
 }

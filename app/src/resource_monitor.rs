@@ -40,6 +40,9 @@ pub fn spawn_resource_monitor(app: AppHandle) {
 }
 
 fn sample_once(app: &AppHandle) -> Result<(), String> {
+    if !bitcat_core::app_settings::diagnostics_enabled() {
+        return Ok(());
+    }
     let (memory_mb, cpu_percent, sys_used, sys_total, sys_percent) = collect_platform_stats()?;
     let sample = ResourceSample {
         timestamp: chrono::Local::now().to_rfc3339(),
@@ -50,7 +53,7 @@ fn sample_once(app: &AppHandle) -> Result<(), String> {
         system_memory_percent: sys_percent,
         webview_windows: app.webview_windows().len(),
     };
-    bitcat_core::logging::append_jsonl("resource_usage.jsonl", &sample).map(|_| ())
+    bitcat_core::logging::append_diagnostic_jsonl("resource_usage.jsonl", &sample).map(|_| ())
 }
 
 #[cfg(windows)]

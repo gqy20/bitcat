@@ -120,6 +120,8 @@ pub struct SettingsSnapshot {
     pub appearance: AppearanceSettings,
     pub agent_watch: AgentWatchSettings,
     pub permissions: PermissionSettings,
+    /// Build-pinned Steam Demo status, read-only in the settings UI.
+    pub steam_demo_mode: bool,
     pub storage: StorageView,
     pub about: AboutInfo,
     /// Complete configurable button catalog, ordered by button index.
@@ -355,8 +357,6 @@ pub struct PermissionInput {
     #[serde(default)]
     pub onboarding_completed: bool,
     #[serde(default)]
-    pub steam_demo_mode: bool,
-    #[serde(default = "default_true")]
     pub allow_screenshot_observation: bool,
     #[serde(default)]
     pub allow_camera_observation: bool,
@@ -461,6 +461,9 @@ pub async fn cmd_settings_close(app: AppHandle) -> Result<(), String> {
 /// Frontend debug logging bridge.
 #[tauri::command]
 pub async fn cmd_settings_log(msg: String) -> Result<(), String> {
+    if !bitcat_core::app_settings::diagnostics_enabled() {
+        return Ok(());
+    }
     if !bitcat_core::logging::frontend_log_allowed(
         "settings",
         std::time::Duration::from_millis(120),
@@ -549,6 +552,7 @@ pub async fn cmd_settings_load() -> Result<SettingsSnapshot, String> {
         appearance: overlay.appearance,
         agent_watch: overlay.agent_watch,
         permissions: overlay.permissions,
+        steam_demo_mode: bitcat_core::app_settings::steam_demo_mode_active(),
         storage: StorageView {
             settings: overlay.storage,
             paths: bitcat_core::storage::storage_paths()?,
@@ -1157,11 +1161,13 @@ pub async fn cmd_settings_save_storage(payload: StorageInput) -> Result<(), Stri
 
 /// Save release-facing permission gates.
 #[tauri::command]
-pub async fn cmd_settings_save_permissions(payload: PermissionInput) -> Result<(), String> {
+pub async fn cmd_settings_save_permissions(
+    app: AppHandle,
+    payload: PermissionInput,
+) -> Result<(), String> {
     let mut s = AppSettings::load();
     s.permissions = PermissionSettings {
         onboarding_completed: payload.onboarding_completed,
-        steam_demo_mode: payload.steam_demo_mode,
         allow_screenshot_observation: payload.allow_screenshot_observation,
         allow_camera_observation: payload.allow_camera_observation,
         allow_shell_tool: payload.allow_shell_tool,
@@ -1174,13 +1180,19 @@ pub async fn cmd_settings_save_permissions(payload: PermissionInput) -> Result<(
         diagnostics_enabled: payload.diagnostics_enabled,
     };
     s.save()?;
+    bitcat_core::app_settings::refresh_diagnostics_enabled();
+    crate::agent_monitor::apply_runtime_enabled_state(&app);
+    crate::camera::refresh_camera_window(&app);
     info!(permissions = ?s.permissions, "permission settings saved");
     Ok(())
 }
 
 /// Save Claude Code Agent watch settings.
 #[tauri::command]
-pub async fn cmd_settings_save_agent_watch(payload: AgentWatchInput) -> Result<(), String> {
+pub async fn cmd_settings_save_agent_watch(
+    app: AppHandle,
+    payload: AgentWatchInput,
+) -> Result<(), String> {
     let mut s = AppSettings::load();
     s.agent_watch = AgentWatchSettings {
         enabled: payload.enabled,
@@ -1195,13 +1207,14 @@ pub async fn cmd_settings_save_agent_watch(payload: AgentWatchInput) -> Result<(
         quiet_hours: payload.quiet_hours,
     };
     s.save()?;
+    crate::agent_monitor::apply_runtime_enabled_state(&app);
     info!(agent_watch = ?s.agent_watch, "agent watch settings saved");
     Ok(())
 }
 
 /// Reset one settings category to built-in defaults.
 #[tauri::command]
-pub async fn cmd_settings_reset(category: String) -> Result<(), String> {
+pub async fn cmd_settings_reset(app: AppHandle, category: String) -> Result<(), String> {
     match category.as_str() {
         "actions" => {
             ActionConfig::default_builtin().save("config/actions.yml")?;
@@ -1239,6 +1252,11 @@ pub async fn cmd_settings_reset(category: String) -> Result<(), String> {
         }
         other => return Err(format!("未知重置分类: {other}")),
     }
+    if matches!(category.as_str(), "permissions" | "agent_watch") {
+        bitcat_core::app_settings::refresh_diagnostics_enabled();
+        crate::agent_monitor::apply_runtime_enabled_state(&app);
+        crate::camera::refresh_camera_window(&app);
+    }
     info!(category = %category, "[settings] 已重置为默认");
     Ok(())
 }
@@ -1248,6 +1266,9 @@ pub async fn cmd_settings_reset(category: String) -> Result<(), String> {
 pub async fn cmd_settings_apply(app: AppHandle) -> Result<(), String> {
     let ws: tauri::State<'_, SharedWindowState> = app.state();
     ws.config_reload.store(true, Ordering::SeqCst);
+    bitcat_core::app_settings::refresh_diagnostics_enabled();
+    crate::agent_monitor::apply_runtime_enabled_state(&app);
+    crate::camera::refresh_camera_window(&app);
     info!("settings config reload requested");
     Ok(())
 }
@@ -1299,6 +1320,7 @@ mod tests {
             appearance: AppearanceSettings::default(),
             agent_watch: AgentWatchSettings::default(),
             permissions: PermissionSettings::default(),
+            steam_demo_mode: bitcat_core::app_settings::steam_demo_mode_active(),
             storage: StorageView {
                 settings: StorageSettings::default(),
                 paths: bitcat_core::storage::storage_paths().unwrap(),

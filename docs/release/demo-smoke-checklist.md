@@ -62,8 +62,8 @@ Use this checklist on a clean Windows machine or a clean Windows user profile be
 
 ## Remaining Release Gates
 
-- [ ] Unified view/export/delete for memory, screenshots, camera records, logs, points, and reminders is complete. Per-entry memory/reminder deletion and diagnostic ZIP export do not complete this D3 requirement.
-- [ ] Notification audio defaults satisfy the product spec. Current notification and reminder/Agent Watch sound switches default to enabled; release default-silence work remains pending.
+- [ ] Unified view/export/delete for memory, screenshots, camera records, logs, points, reminders, and Agent Watch data is complete. Per-entry deletion and diagnostic ZIP export do not complete this D3 requirement.
+- [ ] Notification audio stays silent by default after restart; game/fullscreen notifications degrade to a silent count and recover afterward.
 - [ ] Revoking any permission takes at most two clicks. Current `全部收权` requires confirmation plus a separate save action, so this interaction still needs work.
 
 ## Failure Notes

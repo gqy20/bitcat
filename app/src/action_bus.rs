@@ -183,6 +183,17 @@ impl ActionBus {
         source: ActionSource,
     ) -> Result<(), String> {
         debug!(?source, ?action, "action dispatch");
+        if bitcat_core::app_settings::steam_demo_mode_active()
+            && matches!(
+                action,
+                Action::Launch { .. }
+                    | Action::Script(_)
+                    | Action::Hotkey(_)
+                    | Action::ModifierTab(_)
+            )
+        {
+            return Err("Steam Demo 模式已阻止程序启动、脚本和热键操作".to_string());
+        }
         match &action {
             Action::TogglePanel => {
                 info!(?source, action = "TogglePanel", "action dispatch");

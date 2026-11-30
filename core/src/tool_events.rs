@@ -53,6 +53,9 @@ pub fn tool_events_path() -> Result<PathBuf, String> {
 
 /// 记录一条工具事件。失败只写 warn，不影响主对话。
 pub fn record_tool_event(record: &ToolEventRecord) {
+    if !crate::app_settings::diagnostics_enabled() {
+        return;
+    }
     let path = match tool_events_path() {
         Ok(path) => path,
         Err(e) => {

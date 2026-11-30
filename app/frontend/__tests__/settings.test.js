@@ -386,7 +386,7 @@ describe('onboarding wizard', () => {
       <input id="wiz-tools" type="checkbox" />
     </div>
     <input id="perm-onboarding-completed" type="checkbox" />
-    <input id="perm-steam-demo" type="checkbox" />
+    <div id="steam-demo-status" class="hidden"></div>
     <input id="perm-screenshot" type="checkbox" />
     <input id="perm-camera" type="checkbox" />
     <input id="perm-shell" type="checkbox" />
@@ -1195,5 +1195,13 @@ describe('memory relative time', () => {
     const threeDaysAgo = new Date(Date.now() - 3 * 86400000).toISOString();
     expect(helpers.memoryRelativeTime(threeDaysAgo)).toBe('3 天前');
     expect(helpers.memoryRelativeTime('')).toBe('时间未记录');
+  });
+});
+
+describe('Steam Demo build policy', () => {
+  it('does not expose a runtime Demo toggle', () => {
+    const html = fs.readFileSync(resolve(process.cwd(), 'settings.html'), 'utf8');
+    expect(html).not.toContain('perm-steam-demo');
+    expect(html).toContain('id="steam-demo-status"');
   });
 });

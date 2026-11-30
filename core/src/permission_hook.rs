@@ -103,6 +103,7 @@ fn disabled_by_permissions(
     tool_name: &str,
     permissions: &crate::app_settings::PermissionSettings,
 ) -> Option<String> {
+    let permissions = permissions.effective();
     let allowed = match tool_name {
         "shell" => permissions.allow_shell_tool,
         "read_file" => permissions.allow_read_file_tool,

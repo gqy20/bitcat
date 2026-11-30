@@ -455,6 +455,9 @@ impl Default for SharedAgent {
 /// 前端调试日志桥接：将前端的 console 输出转发到 Rust 日志系统。
 #[tauri::command]
 pub async fn cmd_pet_log(msg: String) -> Result<(), String> {
+    if !bitcat_core::app_settings::diagnostics_enabled() {
+        return Ok(());
+    }
     if !bitcat_core::logging::frontend_log_allowed("pet", std::time::Duration::from_millis(120)) {
         return Ok(());
     }
@@ -1515,6 +1518,12 @@ fn execute_action(
     alt_tab: &mut HeldModifier,
     ctrl_tab: &mut HeldModifier,
 ) {
+    if bitcat_core::app_settings::steam_demo_mode_active()
+        && matches!(action.action_type.as_str(), "launch" | "script" | "hotkey")
+    {
+        warn!(action_type = %action.action_type, "legacy action blocked by Steam Demo mode");
+        return;
+    }
     match action.action_type.as_str() {
         "launch" => {
             let program = match &action.program {

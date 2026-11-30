@@ -47,7 +47,8 @@ pub fn precreate_camera_window(app: &AppHandle) -> tauri::Result<()> {
 /// 摄像头观察是否被用户开启（外观开关 + 权限双重门控）。
 pub fn camera_observation_on() -> bool {
     let settings = AppSettings::load();
-    settings.appearance.camera_observation_enabled && settings.permissions.allow_camera_observation
+    settings.appearance.camera_observation_enabled
+        && settings.permissions.effective().allow_camera_observation
 }
 
 /// 确保摄像头窗口存在：观察开启时懒创建（常驻资源审计 A4：
@@ -77,7 +78,7 @@ pub fn refresh_camera_window(app: &AppHandle) {
         match window.emit("camera-observation-refresh", ()) {
             Ok(()) => info!(
                 enabled = settings.appearance.camera_observation_enabled
-                    && settings.permissions.allow_camera_observation,
+                    && settings.permissions.effective().allow_camera_observation,
                 interval_sec = settings.appearance.camera_observation_interval_sec,
                 save_frames = settings.appearance.camera_save_frames,
                 "camera observation refresh emitted"
@@ -100,7 +101,7 @@ pub fn request_camera_capture(app: &AppHandle) {
     }
     let settings = AppSettings::load();
     if !settings.appearance.camera_observation_enabled
-        || !settings.permissions.allow_camera_observation
+        || !settings.permissions.effective().allow_camera_observation
     {
         return;
     }
@@ -130,6 +131,9 @@ pub fn cmd_camera_ready(app: AppHandle) -> Result<(), String> {
 
 #[tauri::command]
 pub fn cmd_camera_log(message: String) {
+    if !bitcat_core::app_settings::diagnostics_enabled() {
+        return;
+    }
     if camera_permission_denied_message(&message) && camera_permission_log_suppressed() {
         debug!(
             message_chars = message.chars().count(),
@@ -137,7 +141,8 @@ pub fn cmd_camera_log(message: String) {
         );
         return;
     }
-    info!(message = %message, "[camera/frontend]");
+    let preview = bitcat_core::logging::log_preview(&message, 120);
+    info!(message_chars = message.chars().count(), message_preview = %preview, "[camera/frontend]");
 }
 
 #[tauri::command]
@@ -156,7 +161,7 @@ pub async fn cmd_camera_frame(
     }
     let settings = AppSettings::load();
     if !settings.appearance.camera_observation_enabled
-        || !settings.permissions.allow_camera_observation
+        || !settings.permissions.effective().allow_camera_observation
     {
         return Ok(());
     }

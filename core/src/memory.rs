@@ -24,7 +24,6 @@ use tracing::{debug, info, warn};
 
 use crate::agent_reaction::MemoryCandidate;
 use crate::ai_config::AiConfig;
-use crate::logging::append_jsonl;
 use crate::token_tracker::{
     TokenCategory, TokenRecord, TokenUsage, new_session_id, record_token_usage,
 };
@@ -1096,7 +1095,7 @@ pub fn record_profile_aggregation_diagnostic(
         evidence_count: evidence.len(),
         patch,
     };
-    if let Err(e) = append_jsonl("profile_aggregation.jsonl", &record) {
+    if let Err(e) = crate::logging::append_diagnostic_jsonl("profile_aggregation.jsonl", &record) {
         warn!(error = %e, "failed to write profile aggregation diagnostic");
     }
 }

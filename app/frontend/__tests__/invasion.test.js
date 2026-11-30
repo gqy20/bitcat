@@ -58,6 +58,25 @@ describe('Desktop Invasion rules', () => {
     expect(engine.stolen).toBe(1);
   });
 
+  it('keeps private target titles out of diagnostic logs', () => {
+    const { InvasionEngine } = loadInvasion();
+    const logs = [];
+    const engine = new InvasionEngine(config, { log: (message) => logs.push(message) });
+    engine.state = 'playing';
+    engine.targets.forEach((target) => { target.title = 'private memory title'; });
+
+    engine.spawnEnemy();
+    const enemy = engine.enemies[0];
+    const target = engine.targets.find((item) => item.id === enemy.targetId);
+    enemy.x = target.x;
+    enemy.y = target.y;
+    enemy.speed = 0.001;
+    engine.updateEnemies(16);
+
+    expect(logs.join('\n')).not.toContain('private memory title');
+    expect(logs.join('\n')).toContain(target.id);
+  });
+
   it('supports pulse skill and cooldown for clustered enemies', () => {
     const { InvasionEngine } = loadInvasion();
     const engine = new InvasionEngine(config, {});

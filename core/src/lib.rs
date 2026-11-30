@@ -52,6 +52,7 @@ pub mod device;
 pub mod earnings;
 pub mod game_projection;
 pub mod game_request;
+pub mod game_result;
 pub mod gomoku_ai;
 pub mod hotkey;
 pub mod logging;

@@ -148,8 +148,53 @@ impl SharedAgentMonitor {
     /// 创建并从状态文件恢复最近会话（应用启动入口）。
     pub fn restore_default() -> Self {
         let monitor = Self::default();
-        monitor.restore_sessions(now_ms());
+        if AppSettings::load().agent_watch_enabled() {
+            monitor.restore_sessions(now_ms());
+        }
         monitor
+    }
+
+    /// Runtime-facing snapshot: disabled Agent Watch never exposes stale sessions.
+    pub fn runtime_snapshot(&self, now_ms: u64) -> Result<AgentSessionsSnapshot, String> {
+        if !AppSettings::load().agent_watch_enabled() {
+            return Ok(snapshot_from_sessions(Vec::new(), now_ms, 0, None));
+        }
+        self.snapshot(now_ms)
+    }
+
+    /// Clear in-memory and persisted runtime state when Agent Watch is disabled.
+    pub fn clear_runtime_state(&self, now_ms: u64) {
+        if let Ok(mut sessions) = self.sessions.lock() {
+            sessions.clear();
+        }
+        if let Ok(mut ack) = self.ack_at_ms.lock() {
+            ack.clear();
+        }
+        if let Ok(mut count) = self.event_count.lock() {
+            *count = 0;
+        }
+        if let Ok(mut last) = self.last_event_at_ms.lock() {
+            *last = None;
+        }
+        let Some(dir) = log_dir() else {
+            return;
+        };
+        let state = AgentWatchPersistedState {
+            schema_version: AGENT_WATCH_STATE_VERSION,
+            saved_at_ms: now_ms,
+            sessions: Vec::new(),
+            ack_at_ms: HashMap::new(),
+        };
+        let Ok(body) = serde_json::to_string(&state) else {
+            return;
+        };
+        let path = dir.join(AGENT_WATCH_STATE_FILE);
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, body).is_ok() {
+            if let Err(e) = std::fs::rename(&tmp, &path) {
+                warn!(error = %e, "clear agent watch state failed");
+            }
+        }
     }
 
     pub fn snapshot(&self, now_ms: u64) -> Result<AgentSessionsSnapshot, String> {
@@ -604,6 +649,18 @@ pub fn spawn_agent_view_server(app: AppHandle) {
 }
 
 fn handle_hook_stream(app: &AppHandle, stream: TcpStream) {
+    let settings = AppSettings::load();
+    if !settings.agent_watch_enabled() {
+        return;
+    }
+    let remote_allowed = settings.permissions.effective().allow_agent_watch_remote;
+    let is_loopback = stream
+        .peer_addr()
+        .map(|addr| addr.ip().is_loopback())
+        .unwrap_or(false);
+    if !is_loopback && !remote_allowed {
+        return;
+    }
     if let Err(e) = stream.set_nonblocking(false) {
         debug!(error = %e, "Claude hook stream set blocking failed");
     }
@@ -730,7 +787,11 @@ fn view_response(app: &AppHandle, method: &str, path: &str, body: &str) -> ViewR
     if let Some(response) = remote_access_forbidden(
         clean_path,
         &app_settings.agent_watch,
-        app_settings.permissions.allow_agent_watch_remote,
+        app_settings.agent_watch_enabled(),
+        app_settings
+            .permissions
+            .effective()
+            .allow_agent_watch_remote,
     ) {
         return response;
     }
@@ -834,6 +895,7 @@ fn view_response(app: &AppHandle, method: &str, path: &str, body: &str) -> ViewR
 fn remote_access_forbidden(
     clean_path: &str,
     settings: &AgentWatchSettings,
+    enabled: bool,
     permission_enabled: bool,
 ) -> Option<ViewResponse> {
     let is_view_path = matches!(
@@ -847,6 +909,13 @@ fn remote_access_forbidden(
             | "/agent-watch-icon-128.png"
             | "/agent-watch-icon-256.png"
     );
+    if !enabled {
+        return Some(ViewResponse::text(
+            "403 Forbidden",
+            "application/json",
+            json_error("Agent Watch is disabled"),
+        ));
+    }
     if (is_view_path || clean_path == "/remote-install.sh") && !permission_enabled {
         return Some(ViewResponse::text(
             "403 Forbidden",
@@ -1247,7 +1316,11 @@ fn watch_page_html() -> String {
     async function refresh() {
       try {
         const response = await fetch('/agent-sessions', { cache: 'no-store' });
-        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        if (!response.ok) {
+          const error = new Error(`HTTP ${response.status}`);
+          error.status = response.status;
+          throw error;
+        }
         const snap = await response.json();
         const now = Date.now();
         if (lastEventCount !== snap.event_count || now - lastRenderedAt > 30000) {
@@ -1256,7 +1329,12 @@ fn watch_page_html() -> String {
           render(snap);
         }
       } catch (e) {
-        status.textContent = 'offline';
+        if (e.status === 403) {
+          render({ primary: null, sessions: [], devices: [], event_count: 0, generated_at_ms: Date.now() });
+          status.textContent = '已关闭';
+        } else {
+          status.textContent = 'offline';
+        }
       }
     }
 
@@ -1371,6 +1449,9 @@ self.addEventListener('fetch', event => {
 }
 
 pub fn handle_hook_payload(app: &AppHandle, raw: &str) -> Result<(), String> {
+    if !AppSettings::load().agent_watch_enabled() {
+        return Ok(());
+    }
     let now_ms = now_ms();
     let Some(event) = parse_agent_hook_payload(raw, now_ms)? else {
         return Ok(());
@@ -1485,13 +1566,34 @@ fn any_session_busy(monitor: &SharedAgentMonitor) -> bool {
         .unwrap_or(false)
 }
 
-/// 同步宠物"背后有 Agent 在跑"的背景模式。
+/// Apply the current Agent Watch master switch to windows, pet mode and snapshots.
 ///
-/// - 进入：仅当宠物当前空闲（不打断 Sleep/GamePlay）；
-/// - 退出：仅当当前模式就是 AgentWork（睡眠/游戏中不误清）；
-/// - Waiting 不算 busy：等待用户时宠物应保持对 nudge 的反应能力。
+/// 关闭时同步清空会话、隐藏浮窗并退出 AgentWork，避免等待下一次事件才生效。
+pub fn apply_runtime_enabled_state(app: &AppHandle) {
+    let enabled = AppSettings::load().agent_watch_enabled();
+    let monitor: tauri::State<SharedAgentMonitor> = app.state();
+    let now = now_ms();
+    if !enabled {
+        monitor.clear_runtime_state(now);
+    }
+    let Ok(snapshot) = monitor.runtime_snapshot(now) else {
+        return;
+    };
+    crate::emit_to_windows(
+        app,
+        &["agent-watch", "pet", "pet-inbox", "settings"],
+        "agent-session-update",
+        &snapshot,
+    );
+    crate::agent_watch_window::show_snapshot(app, &snapshot);
+    sync_pet_agent_mode(app, &monitor);
+}
+
+/// 同步宠物“背后有 Agent 在跑”的背景模式。
+///
+/// 进入时不打断 Sleep/GamePlay；退出时只清理 AgentWork，Waiting 不算 busy。
 pub fn sync_pet_agent_mode(app: &AppHandle, monitor: &SharedAgentMonitor) {
-    let busy = any_session_busy(monitor);
+    let busy = AppSettings::load().agent_watch_enabled() && any_session_busy(monitor);
     let bus: tauri::State<crate::pet_event_bus::SharedPetEventBus> = app.state();
     let current = bus.current_mode();
     let next = match (busy, current) {
@@ -1965,7 +2067,7 @@ fn write_nudge_log(record: AgentNudgeLogRecord) {
 }
 
 pub fn append_jsonl<T: Serialize>(file_name: &str, value: &T) -> Result<(), String> {
-    bitcat_core::logging::append_jsonl(file_name, value).map(|_| ())
+    bitcat_core::logging::append_diagnostic_jsonl(file_name, value)
 }
 
 pub fn log_dir() -> Option<PathBuf> {
@@ -1983,13 +2085,16 @@ pub fn now_ms() -> u64 {
 pub async fn cmd_get_agent_sessions(
     monitor: tauri::State<'_, SharedAgentMonitor>,
 ) -> Result<AgentSessionsSnapshot, String> {
-    monitor.snapshot(now_ms())
+    monitor.runtime_snapshot(now_ms())
 }
 
 #[tauri::command]
 pub async fn cmd_get_remote_install_cmd() -> Result<RemoteInstallInfo, String> {
     let settings = AppSettings::load();
-    if !settings.permissions.allow_agent_watch_remote {
+    if !settings.agent_watch_enabled() {
+        return Err("Agent Watch is disabled".to_string());
+    }
+    if !settings.permissions.effective().allow_agent_watch_remote {
         return Err("remote Agent Watch is disabled in permission settings".to_string());
     }
     if !settings.agent_watch.remote_install_enabled {
@@ -2002,6 +2107,10 @@ pub async fn cmd_get_remote_install_cmd() -> Result<RemoteInstallInfo, String> {
 pub async fn cmd_list_remote_devices(
     monitor: tauri::State<'_, SharedAgentMonitor>,
 ) -> Result<Vec<DeviceSummary>, String> {
+    let settings = AppSettings::load();
+    if !settings.agent_watch_remote_enabled() {
+        return Ok(Vec::new());
+    }
     remote_devices(&monitor, now_ms())
 }
 
@@ -2049,6 +2158,9 @@ pub async fn cmd_dismiss_agent_session(
     monitor: tauri::State<'_, SharedAgentMonitor>,
     session_id: String,
 ) -> Result<AgentSessionsSnapshot, String> {
+    if !AppSettings::load().agent_watch_enabled() {
+        return monitor.runtime_snapshot(now_ms());
+    }
     // 「已查看」而非删除：保留会话以抑制重复提醒，卡片置 quiet 隐藏，
     // 直到新的待处理/失败 episode 才重新浮现。
     monitor.acknowledge(&session_id, now_ms());
@@ -2071,6 +2183,9 @@ pub async fn cmd_open_agent_workspace(
     monitor: tauri::State<'_, SharedAgentMonitor>,
     session_id: String,
 ) -> Result<(), String> {
+    if !AppSettings::load().agent_watch_enabled() {
+        return Err("Agent Watch is disabled".into());
+    }
     use tauri_plugin_opener::OpenerExt;
     let sessions = monitor
         .sessions
@@ -2094,6 +2209,9 @@ pub async fn cmd_focus_agent_terminal(
     monitor: tauri::State<'_, SharedAgentMonitor>,
     session_id: String,
 ) -> Result<(), String> {
+    if !AppSettings::load().agent_watch_enabled() {
+        return Err("Agent Watch is disabled".into());
+    }
     let pid = {
         let sessions = monitor
             .sessions
@@ -3086,31 +3204,43 @@ mod tests {
             ..AgentWatchSettings::default()
         };
         assert_eq!(
-            remote_access_forbidden("/watch", &settings, true).map(|response| response.status),
-            Some("403 Forbidden")
-        );
-        assert_eq!(
-            remote_access_forbidden("/agent-sessions", &settings, true)
+            remote_access_forbidden("/watch", &settings, true, true)
                 .map(|response| response.status),
             Some("403 Forbidden")
         );
         assert_eq!(
-            remote_access_forbidden("/manifest.webmanifest", &settings, true)
+            remote_access_forbidden("/agent-sessions", &settings, true, true)
                 .map(|response| response.status),
             Some("403 Forbidden")
         );
-        assert!(remote_access_forbidden("/health", &settings, true).is_none());
+        assert_eq!(
+            remote_access_forbidden("/devices", &settings, true, true)
+                .map(|response| response.status),
+            Some("403 Forbidden")
+        );
+        assert_eq!(
+            remote_access_forbidden("/manifest.webmanifest", &settings, true, true)
+                .map(|response| response.status),
+            Some("403 Forbidden")
+        );
+        assert!(remote_access_forbidden("/health", &settings, true, true).is_none());
+        assert_eq!(
+            remote_access_forbidden("/devices", &settings, false, true)
+                .map(|response| response.status),
+            Some("403 Forbidden")
+        );
 
         settings.remote_view_enabled = true;
         settings.remote_install_enabled = false;
         assert_eq!(
-            remote_access_forbidden("/remote-install.sh", &settings, true)
+            remote_access_forbidden("/remote-install.sh", &settings, true, true)
                 .map(|response| response.status),
             Some("403 Forbidden")
         );
-        assert!(remote_access_forbidden("/watch", &settings, true).is_none());
+        assert!(remote_access_forbidden("/watch", &settings, true, true).is_none());
         assert_eq!(
-            remote_access_forbidden("/watch", &settings, false).map(|response| response.status),
+            remote_access_forbidden("/watch", &settings, true, false)
+                .map(|response| response.status),
             Some("403 Forbidden")
         );
     }

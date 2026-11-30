@@ -54,6 +54,8 @@ jobs:
       # 本地等价命令（需先 rustup update stable 对齐工具链）：
       #   cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Check Steam Demo feature
+        run: cargo check -p bitcat-app --features steam-demo
 
   # ───── 测试任务 ─────
   test:

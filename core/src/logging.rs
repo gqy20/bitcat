@@ -31,6 +31,17 @@ pub fn append_jsonl(file_name: &str, value: &impl Serialize) -> Result<PathBuf, 
     Ok(path)
 }
 
+/// Append an optional diagnostic record under the canonical log dir.
+///
+/// 积分、提醒、Token、陪伴时长等功能账本不要使用此入口；关闭“保留运行记录”
+/// 只停止诊断明细，不破坏用户功能数据。
+pub fn append_diagnostic_jsonl(file_name: &str, value: &impl Serialize) -> Result<(), String> {
+    if !crate::app_settings::diagnostics_enabled() {
+        return Ok(());
+    }
+    append_jsonl(file_name, value).map(|_| ())
+}
+
 /// Append a serializable record to a JSONL file with size-based rotation.
 pub fn append_jsonl_path(path: &Path, value: &impl Serialize) -> Result<(), String> {
     let _guard = LOG_WRITE_LOCK

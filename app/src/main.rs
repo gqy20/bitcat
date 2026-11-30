@@ -13,6 +13,7 @@ mod native_crash;
 
 /// 二进制入口。按顺序完成：控制台分配/释放 → 日志初始化 → 崩溃诊断 → Tauri 启动。
 fn main() {
+    use tracing_subscriber::filter::FilterExt;
     use tracing_subscriber::fmt;
     use tracing_subscriber::prelude::*;
 
@@ -37,7 +38,8 @@ fn main() {
     // ── 日志双写初始化 ──
     // 文件层：~/.bitcat/logs/app.log.YYYY-MM-DD，按日期滚动。
     // stderr 层：带颜色输出，方便终端实时查看。
-    // 两层共享同一个 EnvFilter，默认级别 bitcat_app=info, bitcat_core=debug。
+    // 文件层额外遵守“保留运行记录”：关闭后只保留 WARN/ERROR，功能账本不受影响。
+    bitcat_core::app_settings::refresh_diagnostics_enabled();
     let log_dir = bitcat_core::logging::log_dir()
         .unwrap_or_else(|_| std::path::PathBuf::from(".bitcat-logs"));
     let _ = std::fs::create_dir_all(&log_dir);
@@ -64,7 +66,15 @@ fn main() {
                 .with_ansi(false)
                 .with_target(true)
                 .with_timer(tracing_subscriber::fmt::time::LocalTime::rfc_3339())
-                .with_filter(filter),
+                .with_filter(
+                    tracing_subscriber::filter::filter_fn(|metadata| {
+                        bitcat_core::app_settings::diagnostic_event_allowed(
+                            *metadata.level(),
+                            bitcat_core::app_settings::diagnostics_enabled(),
+                        )
+                    })
+                    .and(filter),
+                ),
         )
         .init();
 

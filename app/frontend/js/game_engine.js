@@ -21,6 +21,9 @@
   let lastTime = performance.now();
   let reported = false;
   let closing = false;
+  let restarting = false;
+  let currentRunId = null;
+  let terminal = null;
   let lastLoggedState = null;
 
   function log(msg) {
@@ -1692,10 +1695,10 @@
     }
   }
 
-  function createEngine(config) {
+  function createEngine(config, runId = currentRunId) {
     const external = window.BitCatGames && window.BitCatGames[config && config.game_type];
     if (external) {
-      return external(config, { invoke, log, restartGame, closeEndedGame, clamp });
+      return external(config, { invoke, log, restartGame, closeEndedGame, clamp, runId });
     }
     switch (config && config.game_type) {
       case 'battle':
@@ -1710,39 +1713,81 @@
     }
   }
 
-  function restartGame() {
-    if (!currentConfig) return;
-    engine = createEngine(currentConfig);
-    reported = false;
-    closing = false;
-    lastLoggedState = null;
-    lastTime = performance.now();
-    setOverlay('ready');
-    log(`restart game title=${currentConfig.title}`);
+  async function startRun() {
+    if (!invoke) return null;
+    const run = await invoke('cmd_game_run_start');
+    currentRunId = run && run.run_id ? run.run_id : null;
+    log(`run started id=${currentRunId || '<none>'}`);
+    return run;
+  }
+
+  async function restartGame() {
+    if (!currentConfig || restarting) return;
+    restarting = true;
+    try {
+      if (terminal) await closeEndedGame(terminal.result);
+      else if (currentRunId) await closeEndedGame('cancel');
+      await startRun();
+      engine = createEngine(currentConfig);
+      reported = false;
+      closing = false;
+      terminal = null;
+      lastLoggedState = null;
+      lastTime = performance.now();
+      setOverlay('ready');
+      log(`restart game title=${currentConfig.title}`);
+    } catch (e) {
+      log(`restart game failed: ${e}`);
+    } finally {
+      restarting = false;
+    }
   }
 
   async function closeEndedGame(result) {
-    if (closing) return;
+    if (!currentRunId || closing) return;
+    const payload = terminal && terminal.result === result
+      ? terminal
+      : {
+          result,
+          score: engine ? engine.score : 0,
+          details: engine && typeof engine.endDetails === 'function' ? engine.endDetails() : null,
+          reason: result === 'cancel' ? 'user_cancel' : 'other',
+        };
     closing = true;
-    if (invoke) {
-      try {
-        const details = typeof engine.endDetails === 'function' ? engine.endDetails() : null;
-        await invoke('cmd_game_end', { result, score: engine.score, details });
-      } catch (e) {
-        log(`cmd_game_end failed: ${e}`);
-      }
+    try {
+      await invoke('cmd_game_end', {
+        runId: currentRunId,
+        result: payload.result,
+        reason: payload.reason,
+        score: payload.score,
+        details: payload.details,
+      });
+      currentRunId = null;
+      terminal = null;
+      closing = false;
+    } catch (e) {
+      closing = false;
+      log(`cmd_game_end failed: ${e}`);
+      overlayText.textContent = '退出失败，请再按 Esc 或点击退出重试';
+      overlayActions.classList.remove('hidden');
+      throw e;
     }
   }
 
   function reportEnd(result) {
     if (reported) return;
     reported = true;
-    setOverlay(result);
     const details = typeof engine.endDetails === 'function' ? engine.endDetails() : null;
+    terminal = {
+      result,
+      score: engine.score,
+      details,
+      reason: result === 'cancel' ? 'user_cancel' : 'other',
+    };
+    setOverlay(result);
     log(`end screen shown result=${result} score=${engine.score} details=${JSON.stringify(details)}`);
     if (result === 'cancel') {
-      closeEndedGame(result);
-      return;
+      closeEndedGame(result).catch(() => {});
     }
   }
 
@@ -2043,7 +2088,9 @@
     });
     restartBtn.addEventListener('click', restartGame);
     quitBtn.addEventListener('click', () => {
-      if (engine) closeEndedGame(engine.getState());
+      if (!engine) return;
+      const state = engine.getState();
+      closeEndedGame(['win', 'lose', 'cancel'].includes(state) ? state : 'cancel');
     });
     if (listen) {
       await listen('game-input', (event) => {
@@ -2081,6 +2128,7 @@
       dialogue: { start: '喵！看我的！', win: '太厉害了喵~', lose: '呜...再来一次！' },
     };
     currentConfig = config;
+    await startRun();
     engine = createEngine(config);
     await initEvents();
     log(`engine ready title=${config.title}`);

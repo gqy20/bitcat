@@ -210,7 +210,7 @@
               </div>
               <div class="setting-row switch-row">
                 <div class="setting-copy">
-                <label for="perm-diagnostics">保留运行记录</label><span class="row-hint">出问题时用来定位原因</span>
+                <label for="perm-diagnostics">保留运行记录</label><span class="row-hint">关闭后停止新的诊断明细；错误记录和历史数据保留</span>
               </div>
 
                 <input id="perm-diagnostics" type="checkbox" />
@@ -656,7 +656,7 @@
               <div class="settings-card compact embedded">
                 <div class="setting-row switch-row">
                   <div class="setting-copy">
-                <label for="aw-enabled">启用看管</label><span class="row-hint">需要连接脚本；顶部按钮可修复</span>
+                <label for="aw-enabled">启用看管</label><span class="row-hint">关闭后停止接收、展示和提醒；已安装连接脚本保留</span>
               </div>
 
                   <input id="aw-enabled" type="checkbox" />
@@ -871,12 +871,11 @@
 
                   <input id="perm-onboarding-completed" type="checkbox" />
                 </div>
-                <div class="setting-row switch-row">
+                <div id="steam-demo-status" class="setting-row hidden">
                   <div class="setting-copy">
-                <label for="perm-steam-demo">Steam Demo 模式</label><span class="row-hint">按发布版口径收敛高风险能力</span>
-              </div>
-
-                  <input id="perm-steam-demo" type="checkbox" />
+                    <label>Steam Demo 版</label><span class="row-hint">高风险能力由构建版本锁定，普通版不受影响</span>
+                  </div>
+                  <span class="status-line">已锁定</span>
                 </div>
               </div>
             </div>

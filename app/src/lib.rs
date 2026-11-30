@@ -126,6 +126,9 @@ pub fn run() {
             game::cmd_start_game_with_def,
             game::cmd_get_current_game,
             game::cmd_get_game_projection,
+            game::cmd_game_run_start,
+            game::cmd_get_game_results,
+            game::cmd_get_game_result,
             game::cmd_game_end,
             game::cmd_game_cursor_position,
             game::cmd_game_set_input_capture,
@@ -237,6 +240,12 @@ pub fn run() {
             if window.label() == "panel" {
                 if let tauri::WindowEvent::Focused(false) = event {
                     let _ = window.hide();
+                }
+            }
+            if window.label() == "game" {
+                if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                    api.prevent_close();
+                    crate::game::cancel_active_game(window.app_handle(), "window_closed");
                 }
             }
             if window.label() == "settings" {
@@ -546,9 +555,13 @@ pub fn run() {
 
             // ── 后台线程 ──
             chat_reaction::spawn_worker(app.handle().clone());
-            agent_monitor::spawn_agent_monitor(app.handle().clone());
-            agent_monitor::spawn_agent_view_server(app.handle().clone());
-            agent_monitor::spawn_session_sweeper(app.handle().clone());
+            if !bitcat_core::app_settings::steam_demo_mode_active() {
+                agent_monitor::spawn_agent_monitor(app.handle().clone());
+                agent_monitor::spawn_agent_view_server(app.handle().clone());
+                agent_monitor::spawn_session_sweeper(app.handle().clone());
+            } else {
+                info!("Agent Watch network threads skipped in Steam Demo mode");
+            }
 
             // 手柄轮询线程：SDL2 80ms tick，处理按键→命令→AI 对话。
             let handle = app.handle().clone();

@@ -177,6 +177,14 @@
     core: {
       invoke(command, args) {
         if (command === 'cmd_get_current_game') return Promise.resolve(currentConfig());
+        if (command === 'cmd_game_run_start') {
+          return Promise.resolve({
+            run_id: `dev-${Date.now()}-${Math.random().toString(16).slice(2)}`,
+            instance_id: 'dev-instance',
+            attempt: 1,
+            started_at_ms: Date.now(),
+          });
+        }
         if (command === 'cmd_game_log') {
           console.debug('[game-dev]', args && args.msg);
           return Promise.resolve();

@@ -23,6 +23,14 @@ use tracing::{debug, info, warn};
 static SCREENSHOT_PIPELINE_LOCK: Mutex<()> = Mutex::new(());
 static LAST_SCREENSHOT_FINISHED: Mutex<Option<Instant>> = Mutex::new(None);
 
+/// 定时与手动截图共用的有效权限检查；Steam Demo 模式下强制关闭。
+pub fn screenshot_observation_allowed() -> bool {
+    bitcat_core::app_settings::AppSettings::load()
+        .permissions
+        .effective()
+        .allow_screenshot_observation
+}
+
 #[derive(Debug)]
 pub struct CapturedMonitorFrame {
     pub label: String,
@@ -585,10 +593,7 @@ pub fn screenshot_loop(app: &tauri::AppHandle) {
         cycle_count += 1;
         trace!(cycle = cycle_count, "[screenshot] sleep end");
 
-        if !bitcat_core::app_settings::AppSettings::load()
-            .permissions
-            .allow_screenshot_observation
-        {
+        if !screenshot_observation_allowed() {
             debug!(
                 cycle = cycle_count,
                 "screenshot observation skipped by permission settings"
@@ -1070,6 +1075,9 @@ fn analyze_and_save_monitor_frame(
 pub fn do_screenshot_now(app: &tauri::AppHandle) -> Result<String, String> {
     use bitcat_core::screenshot::ScreenshotConfig;
 
+    if !screenshot_observation_allowed() {
+        return Ok("screen_observation_paused:permission".to_string());
+    }
     let _pipeline_guard = SCREENSHOT_PIPELINE_LOCK
         .try_lock()
         .map_err(|_| "已有截图分析正在进行中，请稍后再试".to_string())?;
@@ -1147,6 +1155,10 @@ pub fn do_screenshot_now(app: &tauri::AppHandle) -> Result<String, String> {
         &[config.max_width],
         config.jpeg_quality,
     );
+    if !screenshot_observation_allowed() {
+        mark_screenshot_finished();
+        return Ok("screen_observation_paused:permission".to_string());
+    }
     let multi_monitor = analysis_results.len() > 1;
     let parts = bubble_parts_from_results(analysis_results, multi_monitor);
 

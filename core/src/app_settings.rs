@@ -10,10 +10,37 @@
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 static SETTINGS_IO_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static DIAGNOSTICS_ENABLED: AtomicBool = AtomicBool::new(true);
+
+/// Return whether optional diagnostic collection is currently enabled.
+///
+/// 功能账本与错误/崩溃记录不使用此开关；只有诊断明细和普通文件日志受控。
+pub fn diagnostics_enabled() -> bool {
+    DIAGNOSTICS_ENABLED.load(Ordering::Relaxed)
+}
+
+/// Update the process-local diagnostics switch after settings are loaded or saved.
+pub fn refresh_diagnostics_enabled() {
+    set_diagnostics_enabled(AppSettings::load().permissions.diagnostics_enabled);
+}
+
+/// Set the process-local diagnostics switch.
+pub fn set_diagnostics_enabled(enabled: bool) {
+    DIAGNOSTICS_ENABLED.store(enabled, Ordering::Relaxed);
+}
+
+/// Decide whether a tracing event may be written to the diagnostic file log.
+///
+/// WARN/ERROR remain available even when optional diagnostics are disabled so
+/// failures and crashes do not become invisible.
+pub fn diagnostic_event_allowed(level: tracing::Level, enabled: bool) -> bool {
+    enabled || matches!(level, tracing::Level::WARN | tracing::Level::ERROR)
+}
 
 /// 应用级配置覆盖层，包含 AI 服务覆盖和外观/行为设置
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -156,8 +183,6 @@ pub struct StorageSettings {
 pub struct PermissionSettings {
     #[serde(default)]
     pub onboarding_completed: bool,
-    #[serde(default)]
-    pub steam_demo_mode: bool,
     /// 屏幕观察：恐慌测试结论——高权限观察类能力必须由用户第一次亲手开启，
     /// 默认关闭（F3）。历史用户已保存的 true 不受影响（serde default 只对缺失字段生效）。
     #[serde(default)]
@@ -302,7 +327,6 @@ impl Default for PermissionSettings {
     fn default() -> Self {
         Self {
             onboarding_completed: false,
-            steam_demo_mode: false,
             allow_screenshot_observation: false,
             allow_camera_observation: false,
             allow_shell_tool: false,
@@ -314,6 +338,50 @@ impl Default for PermissionSettings {
             allow_agent_watch_remote: false,
             diagnostics_enabled: true,
         }
+    }
+}
+
+/// Return whether this binary was built as a Steam Demo package.
+///
+/// 这是构建期策略，不允许运行时设置覆盖；普通版会忽略旧配置中的
+/// `steam_demo_mode` 字段，避免开发环境意外进入发布版权限。
+pub fn steam_demo_mode_active() -> bool {
+    cfg!(feature = "steam-demo")
+}
+
+impl PermissionSettings {
+    /// Return the permission set that runtime capability checks must use.
+    ///
+    /// Steam Demo 构建只叠加更严格的有效权限，不改写用户原始选择。诊断开关
+    /// 不属于高风险能力，保持独立。
+    pub fn effective(&self) -> Self {
+        let mut effective = self.clone();
+        if steam_demo_mode_active() {
+            effective.allow_screenshot_observation = false;
+            effective.allow_camera_observation = false;
+            effective.allow_shell_tool = false;
+            effective.allow_read_file_tool = false;
+            effective.allow_clipboard_tool = false;
+            effective.allow_foreground_tool = false;
+            effective.allow_launch_program_tool = false;
+            effective.allow_hotkey_tool = false;
+            effective.allow_agent_watch_remote = false;
+        }
+        effective
+    }
+}
+
+impl AppSettings {
+    /// Agent Watch 的总开关：Demo 模式下强制停止本地观察与展示。
+    pub fn agent_watch_enabled(&self) -> bool {
+        self.agent_watch.enabled && !steam_demo_mode_active()
+    }
+
+    /// 远程 Agent Watch 需要同时开启本地看管、远程权限和 viewer 子开关。
+    pub fn agent_watch_remote_enabled(&self) -> bool {
+        self.agent_watch_enabled()
+            && self.permissions.effective().allow_agent_watch_remote
+            && self.agent_watch.remote_view_enabled
     }
 }
 
@@ -530,6 +598,68 @@ mod tests {
     }
 
     #[test]
+    fn effective_permissions_follow_build_feature_and_ignore_legacy_setting() {
+        let raw: PermissionSettings = serde_json::from_str(
+            r#"{
+                "steam_demo_mode": true,
+                "allow_screenshot_observation": true,
+                "allow_camera_observation": true,
+                "allow_shell_tool": true,
+                "allow_read_file_tool": true,
+                "allow_clipboard_tool": true,
+                "allow_foreground_tool": true,
+                "allow_launch_program_tool": true,
+                "allow_hotkey_tool": true,
+                "allow_agent_watch_remote": true
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(steam_demo_mode_active(), cfg!(feature = "steam-demo"));
+
+        let effective = raw.effective();
+        #[cfg(feature = "steam-demo")]
+        {
+            assert!(!effective.allow_screenshot_observation);
+            assert!(!effective.allow_camera_observation);
+            assert!(!effective.allow_shell_tool);
+            assert!(!effective.allow_read_file_tool);
+            assert!(!effective.allow_clipboard_tool);
+            assert!(!effective.allow_foreground_tool);
+            assert!(!effective.allow_launch_program_tool);
+            assert!(!effective.allow_hotkey_tool);
+            assert!(!effective.allow_agent_watch_remote);
+        }
+        #[cfg(not(feature = "steam-demo"))]
+        assert_eq!(effective, raw);
+        assert!(raw.allow_shell_tool);
+        assert!(raw.allow_screenshot_observation);
+    }
+
+    #[test]
+    fn agent_watch_effective_switch_requires_local_enable_and_blocks_demo_build() {
+        let mut settings = AppSettings::default();
+        settings.agent_watch.enabled = true;
+        settings.permissions.allow_agent_watch_remote = true;
+        assert_eq!(
+            settings.agent_watch_enabled(),
+            !cfg!(feature = "steam-demo")
+        );
+        assert_eq!(
+            settings.agent_watch_remote_enabled(),
+            !cfg!(feature = "steam-demo")
+        );
+    }
+
+    #[test]
+    fn diagnostics_filter_keeps_warnings_and_errors_when_disabled() {
+        assert!(diagnostic_event_allowed(tracing::Level::ERROR, false));
+        assert!(diagnostic_event_allowed(tracing::Level::WARN, false));
+        assert!(!diagnostic_event_allowed(tracing::Level::INFO, false));
+        assert!(!diagnostic_event_allowed(tracing::Level::DEBUG, false));
+        assert!(diagnostic_event_allowed(tracing::Level::TRACE, true));
+    }
+
+    #[test]
     fn test_default_appearance_values() {
         let a = AppearanceSettings::default();
         assert!(a.always_on_top);
@@ -609,7 +739,6 @@ mod tests {
             },
             permissions: PermissionSettings {
                 onboarding_completed: true,
-                steam_demo_mode: true,
                 allow_screenshot_observation: true,
                 allow_camera_observation: true,
                 allow_shell_tool: true,
@@ -716,7 +845,6 @@ mod tests {
     fn test_default_permission_values_are_release_safe() {
         let p = PermissionSettings::default();
         assert!(!p.onboarding_completed);
-        assert!(!p.steam_demo_mode);
         // F3 恐慌测试：观察类能力默认关闭，由首次向导亲手开启。
         assert!(!p.allow_screenshot_observation);
         assert!(!p.allow_camera_observation);

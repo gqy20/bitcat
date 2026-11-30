@@ -4,9 +4,9 @@
 > 关联文档：
 > - 产品定位：[gdd/core-gameplay.md](../gdd/core-gameplay.md) §八、Mini-Game 定位
 > - GameDef schema 历史草案：[plan/archive/structured-output-design.md](archive/structured-output-design.md) §3.2
-> - 路线图：[roadmap.md](../roadmap.md) §A2
+> - 路线图：[roadmap.md](../roadmap.md#p2-followups) P2-01（GameDef / `perform_game`）；统一结果账本已落地，见下方当前完成状态
 
-## 当前完成状态（2026-10-02 校准）
+## 当前完成状态（2026-11-29 校准）
 
 已完成的部分：
 
@@ -16,12 +16,14 @@
 - AI 主 Agent 已注册 `start_game(kind)` 工具。该工具只接受内置枚举，不生成代码，不绕过 Rust 校验。
 - `core/src/game_request.rs` 提供与舞蹈请求类似的 app bridge：core 工具发出启动请求，app 层消费后走现有 ActionBus/game window 路径。
 - 积分系统已对游戏启动和胜利分别记录 `GamePlayed` / `GameWon`。
-- Invasion 已有局内反馈、结束 details、专属积分事件和 [真机回归清单](../release/invasion-demo-smoke-checklist.md)。Windows 桌面窗口与手柄 smoke 仍待执行。
+- 统一每局结果账本已落地：`core/src/game_result.rs` 记录 8 个游戏的 win/lose/cancel、run_id、attempt、分数和数值 details；重复结束幂等，冲突载荷拒绝，查询 IPC 为 `cmd_get_game_results` / `cmd_get_game_result`。
+- 前端在引擎 ready 后调用 `cmd_game_run_start`；“再来一次”先结算上一局再创建新 run，结束 IPC 失败保留重试入口。窗口关闭和应用退出会补记 cancel。
+- Invasion 已有局内反馈、结束 details、专属积分事件和 [真机回归清单](../release/invasion-demo-smoke-checklist.md)。生产 IPC、键盘取消、连续三局、窗口关闭和结果账本已真机验证；实体手柄与真实 AI 启动路径仍待验收。
 
 仍未完成的部分：
 
 - AI 生成完整 `GameDef` / `perform_game` 仍是未来扩展，不属于当前 `start_game` 的职责。
-- 游戏配置持久化、用户自定义预设、分数 JSONL 尚未实现。`cmd_game_end` 的分数目前写普通运行日志，胜利积分复用 points 事件；两者不能替代每局分数存储。
+- 游戏配置持久化与用户自定义预设尚未实现；统一分数 JSONL 已由 `games/results.jsonl` 承担，GameDef / `perform_game` 仍属于后续扩展。
 - Memory/Catch/Battle/Gomoku 的长期规则文档、分数口径和测试矩阵还需要补齐。
 
 ## 一、核心设计决策

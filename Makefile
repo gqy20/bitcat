@@ -3,14 +3,16 @@
 # 用法:
 #   make build      开发构建
 #   make release    Release 构建（opt-level=z, LTO, strip）
+#   make demo-build Steam Demo 构建（强制收敛高风险能力）
 #   make dist       打包为 ZIP（含 exe + yml 配置）
+#   make dist-demo  Steam Demo portable ZIP
 #   make dist-upx   打包 + UPX 压缩（体积减 40~60%）
 #   make test       运行测试（nextest → 回退 cargo test）
 #   make run        启动程序
 #
 # 环境要求: cmake, $env:CMAKE_POLICY_VERSION_MINIMUM="3.5"（SDL2 编译）
 
-.PHONY: build release dist dist-upx test test-core test-app test-fast nextest run check clippy clean \
+.PHONY: build release demo-build dist dist-demo dist-upx test test-core test-app test-fast nextest run check clippy clean \
         install-hooks \
         py-test all
 
@@ -18,6 +20,7 @@ export CMAKE_POLICY_VERSION_MINIMUM = 3.5
 
 DEBUG_DIR   = target/debug
 RELEASE_DIR = target/release
+DEMO_DIR    = target/demo
 EXE_NAME    = bitcat.exe
 
 # ══════════════════════════════════════
@@ -36,6 +39,12 @@ release:
 	cargo run -p xtask -- prepare-exe --out-dir "$(RELEASE_DIR)"
 	cargo run -p xtask -- copy-config --out-dir "$(RELEASE_DIR)"
 
+demo-build:
+	cargo run -p xtask -- prepare-frontend
+	cargo build --release -p bitcat-app --features steam-demo
+	cargo run -p xtask -- prepare-exe --out-dir "$(DEMO_DIR)"
+	cargo run -p xtask -- copy-config --out-dir "$(DEMO_DIR)"
+
 # ══════════════════════════════════════
 #  打包：exe + yml → 版本化 ZIP
 # ══════════════════════════════════════
@@ -45,6 +54,9 @@ DIST_NAME = bitcat-$(VERSION)-windows-x64
 
 dist: release
 	cargo run -p xtask -- package-portable --version "$(VERSION)" --release-dir "$(RELEASE_DIR)" --out-dir "."
+
+dist-demo: demo-build
+	cargo run -p xtask -- package-portable --version "$(VERSION)-demo" --release-dir "$(DEMO_DIR)" --out-dir "."
 
 dist-upx:
 	$(MAKE) release

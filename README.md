@@ -175,8 +175,10 @@ cd app/frontend && pnpm install --frozen-lockfile
 cd app/frontend && pnpm vitest run
 ```
 
-- 架构与编码约定：[CLAUDE.md](CLAUDE.md) · [docs/roadmap.md](docs/roadmap.md) · [docs/architecture/design-tradeoffs.md](docs/architecture/design-tradeoffs.md)
-- 产品验收标准：[docs/product/design-spec.md](docs/product/design-spec.md)
+- 架构与编码约定：[CLAUDE.md](CLAUDE.md) · [docs/architecture/design-tradeoffs.md](docs/architecture/design-tradeoffs.md)
+- 产品原则与验收标准：[docs/product/design-spec.md](docs/product/design-spec.md)
+- 未完成事项与发布优先级：[docs/roadmap.md](docs/roadmap.md)
+- 普通构建：`make build` / `make release`；Steam Demo：`make demo-build` / `make dist-demo`（`steam-demo` feature 强制锁定高风险能力）
 - 发布：打 `v*` tag 触发 Release workflow（测试 → Tauri 构建 → 产物 + checksum + 按 tag 从 CHANGELOG 抽取发布说明）
 - 验证安装包：手动运行 Release workflow 并启用 `dry_run`，会生成 MSI、NSIS 和便携 ZIP 产物，跳过创建 GitHub Release。构建步骤会检查两个安装包是否齐全。
 
