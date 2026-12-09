@@ -44,12 +44,19 @@ impl TokenUsage {
 
 impl From<&rig::completion::Usage> for TokenUsage {
     fn from(usage: &rig::completion::Usage) -> Self {
+        let cache_read_tokens = usage.cached_input_tokens.unwrap_or_default();
+        let cache_write_tokens = usage.cache_creation_input_tokens.unwrap_or_default();
+        // Rig includes cache reads and writes in input_tokens. The stored field
+        // counts uncached input so it remains comparable with existing records.
         Self {
-            input_tokens: usage.input_tokens,
-            output_tokens: usage.output_tokens,
-            total_tokens: usage.total_tokens,
-            cache_read_tokens: usage.cached_input_tokens,
-            cache_write_tokens: usage.cache_creation_input_tokens,
+            input_tokens: usage
+                .input_tokens
+                .unwrap_or_default()
+                .saturating_sub(cache_read_tokens.saturating_add(cache_write_tokens)),
+            output_tokens: usage.output_tokens.unwrap_or_default(),
+            total_tokens: usage.total_tokens.unwrap_or_default(),
+            cache_read_tokens,
+            cache_write_tokens,
         }
     }
 }
@@ -377,6 +384,28 @@ pub fn totals_for_date(path: &Path, date: chrono::NaiveDate) -> Result<TokenTota
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rig_usage_keeps_cached_input_separate_in_persisted_totals() {
+        let mut usage = rig::completion::Usage::new();
+        usage.input_tokens = Some(130);
+        usage.cached_input_tokens = Some(80);
+        usage.cache_creation_input_tokens = Some(20);
+        usage.output_tokens = Some(10);
+        usage.total_tokens = Some(140);
+
+        let recorded = TokenUsage::from(usage);
+        assert_eq!(
+            recorded,
+            TokenUsage {
+                input_tokens: 30,
+                output_tokens: 10,
+                total_tokens: 140,
+                cache_read_tokens: 80,
+                cache_write_tokens: 20,
+            }
+        );
+    }
 
     #[test]
     fn token_record_snapshot() {

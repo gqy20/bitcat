@@ -1,10 +1,10 @@
-//! AI Agent 模块：基于 rig 0.42 facade 的多轮流式对话与工具调用。
+//! AI Agent 模块：基于 rig 的多轮流式对话与工具调用。
 //!
 //! 本模块是桌宠的"大脑"，负责与 Anthropic Claude 模型进行流式对话，并注册
 //! 一组内置工具（启动程序、执行命令、读取文件等），让模型可以自主调用以完成
 //! 用户指令。
 //!
-//! 设计上采用 rig 的 Agent + StreamingPrompt 模式：文本 chunk 通过
+//! 设计上采用 rig 的 Agent 流式请求：文本 chunk 通过
 //! [`AgentStreamEvent::Text`] 实时传递给 app 层的 bubble 窗口渲染，工具调用通过
 //! [`AgentStreamEvent::Tool`] 形成独立状态事件，避免混进正文流。
 //!
@@ -31,15 +31,14 @@ use crate::tools::{
 use futures::StreamExt;
 use rig::agent::Agent;
 use rig::agent::MultiTurnStreamItem;
-use rig::client::CompletionClient;
-use rig::completion::Prompt;
 use rig::message::{ToolResult as RigToolResult, ToolResultContent};
-use rig::providers::anthropic;
-use rig::streaming::{StreamedAssistantContent, StreamedUserContent, StreamingPrompt};
-use rig::tool::PortableTool;
+use rig::providers::anthropic::AnthropicConfig;
+use rig::streaming::{Item, StreamEvent};
+use rig::tool::{Tool, ToolContext};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::{HashMap, VecDeque};
 use tracing::{debug, info, instrument, trace, warn};
 
 /// AI Agent 多轮工具调用的最大回合数。
@@ -426,7 +425,6 @@ fn tool_result_preview(result: &RigToolResult) -> Option<String> {
         .map(|content| match content {
             ToolResultContent::Text(text) => truncate_event_preview(&text.text),
             ToolResultContent::Image(_) => "[image]".to_string(),
-            // rig 0.42 起 Serialize 工具输出（如 tools::ToolResult）以显式 JSON 块呈现
             ToolResultContent::Json { value } => truncate_event_preview(&value.to_string()),
         })
         .next()
@@ -446,18 +444,18 @@ fn tool_result_is_failure(preview: Option<&str>, success: Option<bool>) -> bool 
 fn result_tool_event(
     mut planned: ToolRuntimeEvent,
     result: &RigToolResult,
-    internal_call_id: String,
     elapsed_ms: Option<u64>,
 ) -> ToolRuntimeEvent {
     let preview = tool_result_preview(result);
     let blocked = preview
         .as_deref()
         .is_some_and(permission_hook::is_policy_block_reason);
-    let success = preview
-        .as_deref()
-        .and_then(|text| serde_json::from_str::<tools::ToolResult>(text).ok())
+    let success = result
+        .content
+        .first()
+        .and_then(|content| content.deserialize_json::<tools::ToolResult>().ok())
         .map(|result| result.success);
-    let failed = tool_result_is_failure(preview.as_deref(), success);
+    let failed = result.is_error || tool_result_is_failure(preview.as_deref(), success);
 
     planned.phase = if blocked {
         ToolPhase::Blocked
@@ -466,9 +464,6 @@ fn result_tool_event(
     } else {
         ToolPhase::Finished
     };
-    // rig 0.42 的 ToolResult 恒有 rig 关联 id（call），provider 下发过 id 时优先用 wire id
-    planned.call_id = Some(result.wire_call_id().to_string());
-    planned.internal_call_id = internal_call_id;
     planned.result_preview = preview;
     planned.success = if blocked || failed {
         Some(false)
@@ -532,19 +527,11 @@ impl PetAgent {
         let prompts = PromptsConfig::load();
         let preamble = build_agent_preamble(&prompts.agent.preamble);
 
-        let client = anthropic::Client::builder()
-            .api_key(&config.api_key)
-            .base_url(&config.base_url)
-            .build()
-            .map_err(|e| format!("创建 Anthropic Client 失败: {e}"))?;
-
-        // rig 0.42 顺路收益：开启 Anthropic prompt caching。preamble + 16 个工具
-        // schema 是字节稳定的静态前缀，缓存命中直接降 input 计费；效果可在 B2
-        // token 统计的 cache_read_tokens 观测。1h TTL（with_static_prefix_cache_ttl）
-        // 字段较新、第三方 Anthropic 方言网关支持参差，等真实 cache 数据再评估。
-        let model = client
-            .completion_model(config.model.as_str())
-            .with_prompt_caching();
+        let mut model = AnthropicConfig::new(config.api_key.as_str())
+            .with_base_url(&config.base_url)
+            .client()
+            .completion(config.model.as_str());
+        model.wire = model.wire.with_prompt_caching();
 
         let max_tokens = config.max_tokens();
 
@@ -580,6 +567,7 @@ impl PetAgent {
             .prompt(message)
             .max_turns(MAX_AGENT_TURNS)
             .await
+            .map(|response| response.output())
             .map_err(|e| {
                 let raw = e.to_string();
                 classify_stream_error(&raw, 0, 0, 0)
@@ -631,9 +619,9 @@ impl PetAgent {
     {
         let mut stream = self
             .agent
-            .stream_prompt(message.to_string())
+            .prompt(message.to_string())
             .max_turns(MAX_AGENT_TURNS)
-            .await;
+            .stream();
 
         let mut accumulated = String::new();
         let mut chunk_count = 0u32;
@@ -642,48 +630,40 @@ impl PetAgent {
         let mut writing_active = false;
         let mut last_failed_tool: Option<String> = None;
         let mut consecutive_tool_failures = 0usize;
-        let mut tool_events =
-            std::collections::HashMap::<String, (ToolRuntimeEvent, std::time::Instant)>::new();
+        let mut tool_events = HashMap::<_, VecDeque<_>>::new();
         while let Some(item) = stream.next().await {
             match item {
-                Ok(MultiTurnStreamItem::StreamAssistantItem(StreamedAssistantContent::Text(
+                Ok(MultiTurnStreamItem::StreamAssistantItem(Item::Event(StreamEvent::Text {
                     text,
-                ))) => {
+                    ..
+                }))) => {
                     if !writing_active {
                         writing_active = true;
                         on_event(AgentStreamEvent::Status {
                             status: AgentStreamStatus::AiWriting,
                         });
                     }
-                    accumulated.push_str(&text.text);
-                    on_event(AgentStreamEvent::Text {
-                        text: text.text.clone(),
-                    });
+                    accumulated.push_str(&text);
+                    trace!(chunk_chars = text.chars().count(), "text chunk");
+                    on_event(AgentStreamEvent::Text { text });
                     chunk_count += 1;
-                    trace!(chunk_chars = text.text.chars().count(), "text chunk");
                 }
-                Ok(MultiTurnStreamItem::StreamAssistantItem(
-                    StreamedAssistantContent::ToolCall {
-                        tool_call,
-                        internal_call_id,
-                        ..
-                    },
-                )) => {
+                Ok(MultiTurnStreamItem::ToolCall { tool_call }) => {
                     writing_active = false;
                     on_event(AgentStreamEvent::Status {
                         status: AgentStreamStatus::ToolPreparing,
                     });
                     tool_call_count += 1;
                     let event = planned_tool_event(
-                        tool_call.function.name.clone(),
-                        Some(tool_call.id.as_str().to_string()),
-                        internal_call_id,
+                        tool_call.function.name.to_string(),
+                        Some(tool_call.id.to_string()),
+                        format!("{session_id}:{tool_call_count}"),
                     );
                     info!(tool = %event.tool_name, phase = ?event.phase, "tool call planned");
-                    tool_events.insert(
-                        event.internal_call_id.clone(),
-                        (event.clone(), std::time::Instant::now()),
-                    );
+                    tool_events
+                        .entry(tool_call.id)
+                        .or_default()
+                        .push_back((event.clone(), std::time::Instant::now()));
                     on_event(AgentStreamEvent::Tool { event });
                 }
                 Ok(MultiTurnStreamItem::FinalResponse(res)) => {
@@ -702,16 +682,16 @@ impl PetAgent {
                     // 兜底：某些 provider 可能在 FinalResponse 中才暴露完整文本，
                     // 或 multi-turn 末轮的文本仅出现在此处。安全追加（去重）。
                     let final_text = res.output();
-                    if !final_text.is_empty() && !accumulated.ends_with(final_text) {
+                    if !final_text.is_empty() && !accumulated.ends_with(&final_text) {
                         info!(
                             final_text_chars = final_text.len(),
                             "appending final response text"
                         );
-                        accumulated.push_str(final_text);
+                        accumulated.push_str(&final_text);
                     }
 
                     info!(
-                        chars = res.output().len(),
+                        chars = final_text.len(),
                         input_tokens = usage.input_tokens,
                         output_tokens = usage.output_tokens,
                         total_tokens = usage.total_tokens,
@@ -720,15 +700,14 @@ impl PetAgent {
                         "final response"
                     );
                 }
-                Ok(MultiTurnStreamItem::StreamUserItem(StreamedUserContent::ToolResult {
-                    tool_result,
-                    internal_call_id,
-                })) => {
+                Ok(MultiTurnStreamItem::ToolResult { tool_result }) => {
                     writing_active = false;
-                    if let Some((planned, started_at)) = tool_events.remove(&internal_call_id) {
+                    if let Some((planned, started_at)) = tool_events
+                        .get_mut(&tool_result.call)
+                        .and_then(VecDeque::pop_front)
+                    {
                         let elapsed_ms = started_at.elapsed().as_millis().try_into().ok();
-                        let event =
-                            result_tool_event(planned, &tool_result, internal_call_id, elapsed_ms);
+                        let event = result_tool_event(planned, &tool_result, elapsed_ms);
                         info!(
                             tool = %event.tool_name,
                             phase = ?event.phase,
@@ -752,12 +731,10 @@ impl PetAgent {
                             });
                         }
                     } else {
-                        debug!(internal_call_id, "tool result without planned event");
+                        debug!(call_id = %tool_result.call, "tool result without planned event");
                     }
                 }
-                Ok(other) => {
-                    debug!(item = ?other, "其他 stream item");
-                }
+                Ok(_) => {}
                 Err(e) => {
                     let error_str = e.to_string();
                     let acc_chars = accumulated.chars().count();
@@ -1010,12 +987,10 @@ fn build_agent_preamble(base: &str) -> String {
 }
 
 /// 定义一个同步执行的 Tool（execute 函数返回 `ToolResult`）。
-/// rig 0.42 起实现无上下文的 `PortableTool`，facade 会通过 blanket impl
-/// 自动适配带 `ToolContext` 的运行时 `Tool` trait。
 macro_rules! define_tool_sync {
     ($name:ident, $spec:expr, $args_ty:ty, $exec_fn:expr) => {
         struct $name;
-        impl PortableTool for $name {
+        impl Tool for $name {
             const NAME: &'static str = $spec.name;
             type Error = ToolError;
             type Args = $args_ty;
@@ -1029,7 +1004,11 @@ macro_rules! define_tool_sync {
                 tool_schema::<$args_ty>()
             }
 
-            async fn call(&self, args: Self::Args) -> Result<Self::Output, Self::Error> {
+            async fn call(
+                &self,
+                _context: &mut ToolContext,
+                args: Self::Args,
+            ) -> Result<Self::Output, Self::Error> {
                 Ok($exec_fn(&args))
             }
         }
@@ -1040,7 +1019,7 @@ macro_rules! define_tool_sync {
 macro_rules! define_tool_async {
     ($name:ident, $spec:expr, $args_ty:ty, $exec_fn:expr) => {
         struct $name;
-        impl PortableTool for $name {
+        impl Tool for $name {
             const NAME: &'static str = $spec.name;
             type Error = ToolError;
             type Args = $args_ty;
@@ -1054,7 +1033,11 @@ macro_rules! define_tool_async {
                 tool_schema::<$args_ty>()
             }
 
-            async fn call(&self, args: Self::Args) -> Result<Self::Output, Self::Error> {
+            async fn call(
+                &self,
+                _context: &mut ToolContext,
+                args: Self::Args,
+            ) -> Result<Self::Output, Self::Error> {
                 $exec_fn(&args).await
             }
         }
@@ -1175,12 +1158,134 @@ mod tests {
         parameters: serde_json::Value,
     }
 
-    fn tool_def<T: rig::tool::PortableTool>(tool: &T) -> ToolDefView {
+    fn tool_def<T: Tool>(tool: &T) -> ToolDefView {
         ToolDefView {
             name: T::NAME,
             description: tool.description(),
             parameters: tool.parameters(),
         }
+    }
+
+    #[rstest]
+    #[case(true)]
+    #[case(false)]
+    #[tokio::test]
+    async fn streamed_tool_block_reaches_the_model_and_keeps_the_call_identity(
+        #[case] has_initial_input: bool,
+    ) {
+        use serde_json::json;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        define_tool_sync!(
+            NeverRunShellTool,
+            SHELL_TOOL,
+            ShellArgs,
+            |_args: &ShellArgs| {
+                panic!("permission hook let the test shell tool run");
+            }
+        );
+
+        fn reply(block: Value, delta: Value, stop_reason: &str) -> ResponseTemplate {
+            let frames = [
+                json!({"type": "message_start", "message": {
+                    "id": "msg_test", "type": "message", "role": "assistant",
+                    "model": "claude-sonnet-4-6", "content": [], "stop_reason": null,
+                    "usage": {"input_tokens": 10, "output_tokens": 0}
+                }}),
+                json!({"type": "content_block_start", "index": 0, "content_block": block}),
+                json!({"type": "content_block_delta", "index": 0, "delta": delta}),
+                json!({"type": "content_block_stop", "index": 0}),
+                json!({"type": "message_delta", "delta": {"stop_reason": stop_reason},
+                    "usage": {"output_tokens": 4}}),
+                json!({"type": "message_stop"}),
+            ];
+            let body: String = frames
+                .iter()
+                .map(|event| {
+                    format!(
+                        "event: {}\ndata: {event}\n\n",
+                        event["type"].as_str().unwrap()
+                    )
+                })
+                .collect();
+            ResponseTemplate::new(200).set_body_raw(body, "text/event-stream")
+        }
+
+        let server = MockServer::start().await;
+        let mut tool_start = json!({"type": "tool_use", "id": "toolu_test", "name": "shell"});
+        if has_initial_input {
+            tool_start["input"] = json!({});
+        }
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(reply(
+                tool_start,
+                json!({"type": "input_json_delta",
+                    "partial_json": json!({"command": "echo format regression-test"}).to_string()}),
+                "tool_use",
+            ))
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(reply(
+                json!({"type": "text", "text": ""}),
+                json!({"type": "text_delta", "text": "Tool blocked."}),
+                "end_turn",
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let config = AiConfig {
+            api_key: "test-key".into(),
+            base_url: server.uri(),
+            model: "claude-sonnet-4-6".into(),
+        };
+        let http = rig::rig_reqwest::reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap();
+        let client = AnthropicConfig::new(config.api_key.as_str())
+            .with_base_url(&config.base_url)
+            .connect(rig::http_client::ReqwestClient::from(http));
+        let agent = rig::agent::AgentBuilder::new(client.completion(config.model.as_str()))
+            .max_tokens(128)
+            .add_hook(PermissionHook)
+            .tool(NeverRunShellTool)
+            .build();
+        let pet = PetAgent { agent, config };
+        let mut tool_events = Vec::new();
+        let mut text = String::new();
+        let output = pet
+            .chat_stream("verify tool gating", |event| match event {
+                AgentStreamEvent::Tool { event } => tool_events.push(event),
+                AgentStreamEvent::Text { text: delta } => text.push_str(&delta),
+                _ => {}
+            })
+            .await
+            .unwrap();
+        assert_eq!(output, "Tool blocked.");
+        assert_eq!(text, output);
+        let [planned, blocked] = tool_events.as_slice() else {
+            panic!("{tool_events:?}")
+        };
+        assert_eq!(planned.phase, ToolPhase::Planned);
+        assert_eq!(blocked.phase, ToolPhase::Blocked);
+        assert_eq!(blocked.call_id.as_deref(), Some("toolu_test"));
+        assert_eq!(planned.internal_call_id, blocked.internal_call_id);
+        let reason = blocked.result_preview.as_deref().unwrap();
+        assert!(permission_hook::is_policy_block_reason(reason));
+
+        let requests = server.received_requests().await.unwrap();
+        let body: Value = serde_json::from_slice(&requests[1].body).unwrap();
+        let tool_result = &body["messages"].as_array().unwrap().last().unwrap()["content"][0];
+        assert_eq!(tool_result["type"], "tool_result");
+        assert_eq!(tool_result["tool_use_id"], "toolu_test");
+        assert!(tool_result["content"].to_string().contains(reason));
     }
 
     #[test]
@@ -1444,7 +1549,10 @@ data: [DONE]"#;
             workdir: String::new(),
             terminal: false,
         };
-        let result = LaunchTool.call(args).await.unwrap();
+        let result = LaunchTool
+            .call(&mut ToolContext::default(), args)
+            .await
+            .unwrap();
         assert!(result.success);
     }
 
@@ -1455,7 +1563,10 @@ data: [DONE]"#;
         let args = ShellArgs {
             command: "echo hello_test".into(),
         };
-        let result = ShellTool.call(args).await.unwrap();
+        let result = ShellTool
+            .call(&mut ToolContext::default(), args)
+            .await
+            .unwrap();
         assert!(result.success);
         assert!(result.output.contains("hello_test"));
     }
@@ -1465,7 +1576,10 @@ data: [DONE]"#;
         let args = ReadFileArgs {
             path: "Cargo.toml".into(),
         };
-        let result = ReadFileTool.call(args).await.unwrap();
+        let result = ReadFileTool
+            .call(&mut ToolContext::default(), args)
+            .await
+            .unwrap();
         assert!(result.success);
     }
 
@@ -1474,7 +1588,10 @@ data: [DONE]"#;
         let args = GetTimeArgs {
             format: tools::GetTimeFormat::Date,
         };
-        let result = GetTimeTool.call(args).await.unwrap();
+        let result = GetTimeTool
+            .call(&mut ToolContext::default(), args)
+            .await
+            .unwrap();
         assert!(result.success);
         assert!(!result.output.is_empty());
     }
@@ -1482,7 +1599,10 @@ data: [DONE]"#;
     #[tokio::test]
     async fn test_recent_screenshots_tool_call_returns_result() {
         let args = RecentScreenshotsArgs { count: Some(3) };
-        let result = RecentScreenshotsTool.call(args).await.unwrap();
+        let result = RecentScreenshotsTool
+            .call(&mut ToolContext::default(), args)
+            .await
+            .unwrap();
         assert!(result.success);
         assert!(!result.output.is_empty());
     }

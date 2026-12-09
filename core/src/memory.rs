@@ -13,8 +13,8 @@
 //! 与 `agent.rs`（对话后写入）、`bridge.rs`（构建上下文）交互。
 //! 长期记忆的持久化修改在同一进程的短事务内读最新记录并原子保存，避免工具、收尾和人工删除覆盖彼此。
 
-use rig::client::AgentClientExt;
-use rig::providers::anthropic;
+use rig::extractor::ExtractorBuilder;
+use rig::providers::anthropic::AnthropicConfig;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -1336,34 +1336,31 @@ pub async fn aggregate_profile(
         "开始聚合用户画像"
     );
 
-    let http_client = rig::http_client::ReqwestClient::builder()
+    let http_client = rig::rig_reqwest::reqwest::Client::builder()
         .no_proxy()
         .build()
         .map_err(|e| format!("创建 HTTP 客户端失败: {e}"))?;
-    let client = anthropic::Client::builder()
-        .api_key(&ai_config.api_key)
-        .base_url(&ai_config.base_url)
-        .http_client(http_client)
-        .build()
-        .map_err(|e| format!("创建 Anthropic 记忆 Client 失败: {e}"))?;
-    let extractor = client
-        .extractor::<ProfilePatch>(ai_config.model.as_str())
-        .preamble(prompt)
+    let model = AnthropicConfig::new(ai_config.api_key.as_str())
+        .with_base_url(&ai_config.base_url)
+        .connect(rig::http_client::ReqwestClient::from(http_client))
+        .completion(ai_config.model.as_str());
+    let extractor = ExtractorBuilder::<ProfilePatch>::new(model)
+        .append_preamble(prompt)
         .max_tokens(1024)
         .retries(1)
         .build();
 
     let start = std::time::Instant::now();
     let response = extractor
-        .extract_with_usage(user_content)
+        .extract(user_content)
         .await
         .map_err(|e| format!("生成结构化用户画像失败: {e}"))?;
 
     let elapsed = start.elapsed();
     debug!(
         elapsed_ms = elapsed.as_millis(),
-        operations = response.data.operations.len(),
-        no_update = response.data.no_update_reason.is_some(),
+        operations = response.output.operations.len(),
+        no_update = response.output.no_update_reason.is_some(),
         "用户画像 patch 聚合完成"
     );
 
@@ -1377,7 +1374,7 @@ pub async fn aggregate_profile(
         .with_elapsed_ms(elapsed.as_millis() as u64),
     );
 
-    Ok(response.data)
+    Ok(response.output)
 }
 
 // ---- 测试 ----
