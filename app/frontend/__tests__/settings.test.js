@@ -716,7 +716,7 @@ describe('AI connection draft lifecycle', () => {
       key_source: 'magpie', base_url: 'http://127.0.0.1:3425', api_key: null,
     }) }]);
     expect($('ai-model').value).toBe('auto/default[1m]');
-    expect($('ai-model-catalog').querySelector('optgroup').label).toBe('routing');
+    expect($('ai-model-catalog').querySelector('optgroup').label).toBe('自动路由');
     $('ai-model-catalog').value = 'group/fast';
     $('ai-model-catalog').onchange();
     expect(helpers.collectConnectionDraft().model).toBe('group/fast');
@@ -731,6 +731,77 @@ describe('AI connection draft lifecycle', () => {
     $('ai-provider').value = 'magpie';
     await $('ai-provider').onchange();
     expect($('ai-model').value).toBe('group/fast');
+    dom.window.close();
+  });
+
+  it('refreshes a moved Magpie endpoint, highlights aliases and searches metadata', async () => {
+    let requested;
+    const { dom, helpers } = connectionPage(async (command, args) => {
+      if (command === 'cmd_settings_discover_ai_gateways') return [
+        { key_source: 'magpie', base_url: 'http://127.0.0.1:5425' },
+      ];
+      requested = args.payload.base_url;
+      return [
+        { id: 'auto/default', images: true, context_window: 8192, max_output_tokens: 4096 },
+        { id: 'alt/model', channel: 'other' },
+      ];
+    });
+    const $ = id => dom.window.document.getElementById(id);
+    const saved = ai();
+    saved.overlay = { key_source: 'magpie', base_url: 'http://127.0.0.1:3425', model: 'auto/default[1m]' };
+    helpers.setSnapshot({ ai: saved });
+    helpers.renderAi(saved);
+    await $('ai-edit').onclick();
+    expect(requested).toBe('http://127.0.0.1:5425');
+    expect($('ai-model-catalog').value).toBe('auto/default');
+    expect($('ai-model-info').textContent).toContain('支持图片');
+    $('ai-search').value = 'other';
+    $('ai-search').oninput();
+    expect([...$('ai-model-catalog').options].map(o => o.value)).toEqual(['', 'alt/model']);
+    expect(helpers.collectConnectionDraft().model).toBe('auto/default[1m]');
+    dom.window.close();
+  });
+
+  it('switches from following Claude Code to a fixed route and clears stale probe results', async () => {
+    const { dom, helpers } = connectionPage(async command => {
+      if (command === 'cmd_settings_discover_ai_gateways') return [
+        { key_source: 'claude_code', base_url: 'https://relay.example.com', model: 'group/one' },
+      ];
+      if (command === 'cmd_settings_test_ai') return { status: 'verified' };
+      return [{ id: 'group/one' }];
+    });
+    const $ = id => dom.window.document.getElementById(id);
+    await $('ai-edit').onclick();
+    $('ai-provider').value = 'claude_code';
+    await $('ai-provider').onchange();
+    $('ai-follow').checked = true;
+    $('ai-follow').onchange();
+    expect(helpers.collectConnectionDraft().follow_claude).toBe(true);
+    expect($('ai-model').readOnly).toBe(true);
+    $('ai-probe').value = 'stream';
+    await $('ai-probe-run').onclick();
+    expect($('ai-probe-results').textContent).toContain('流式回复');
+    $('ai-follow').checked = false;
+    $('ai-follow').onchange();
+    expect($('ai-probe-results').textContent).toBe('');
+    expect(helpers.collectConnectionDraft().follow_claude).toBe(false);
+    dom.window.close();
+  });
+
+  it('restores an inactive connection without exposing its key in the draft', async () => {
+    const { dom, helpers } = connectionPage(async () => []);
+    const saved = ai();
+    saved.profiles = [{ base_url: 'https://two.example.com', model: 'two',
+      api_key_base_url: 'https://two.example.com/v1/messages', max_tokens: 1024 }];
+    helpers.setSnapshot({ ai: saved });
+    helpers.renderAi(saved);
+    const $ = id => dom.window.document.getElementById(id);
+    $('ai-profiles').value = '0';
+    await $('ai-profiles').onchange();
+    expect(helpers.collectConnectionDraft()).toMatchObject({
+      base_url: 'https://two.example.com', model: 'two', max_tokens: 1024, api_key: null,
+    });
+    expect($('ai-key-current').textContent).toBe('已保存在本机');
     dom.window.close();
   });
 

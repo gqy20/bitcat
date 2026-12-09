@@ -5,7 +5,7 @@
 use crate::ai_config::{
     AiConfig, DEFAULT_MODEL, gateway_owns_key, is_local_magpie_base, is_official_endpoint,
 };
-use crate::app_settings::{AiKeySource, AiOverride};
+use crate::app_settings::{AiKeySource, AiOverride, AppSettings};
 use crate::token_tracker::TokenUsage;
 use rig::http_client::ReqwestClient;
 use rig::providers::anthropic::{AnthropicConfig, Messages};
@@ -24,9 +24,81 @@ pub struct ConnectionDraft {
     pub model: Option<String>,
     pub max_tokens: Option<u64>,
     pub key_source: Option<AiKeySource>,
+    #[serde(default)]
+    pub follow_claude: bool,
+}
+
+fn matches_profile(profile: &AiOverride, source: Option<AiKeySource>, base: &str) -> bool {
+    if gateway_owns_key(source) || gateway_owns_key(profile.key_source) {
+        return source == profile.key_source;
+    }
+    profile
+        .base_url
+        .as_deref()
+        .is_some_and(|url| same_service(url, base))
 }
 
 impl ConnectionDraft {
+    /// Use the selected service's saved key for catalog, checks and persistence alike.
+    pub fn resolve(&self, settings: &AppSettings) -> Result<AiOverride, String> {
+        let base = self.base_url.as_deref().unwrap_or_default();
+        let prior = settings
+            .ai_profiles
+            .iter()
+            .find(|p| matches_profile(p, self.key_source, base))
+            .unwrap_or(&settings.ai);
+        let mut draft = self.apply_to(prior)?;
+        if gateway_owns_key(draft.key_source)
+            || draft
+                .api_key_base_url
+                .as_deref()
+                .is_some_and(|url| !same_service(url, base))
+        {
+            draft.api_key = None;
+            draft.api_key_base_url = None;
+        }
+        Ok(draft)
+    }
+
+    /// Swap the active profile and keep one entry per manual endpoint or managed source.
+    pub fn activate(&self, settings: &mut AppSettings) -> Result<(), String> {
+        let next = self.resolve(settings)?;
+        let base = next.base_url.as_deref().unwrap_or_default();
+        let mut old = settings.ai.clone();
+        if old.base_url.is_none() && old.api_key.is_some() {
+            old.base_url = Some(AiConfig::effective_base_url(&old));
+        }
+        if let Some(binding) = old.api_key_base_url.as_deref()
+            && old.api_key.is_some()
+            && (gateway_owns_key(old.key_source)
+                || !same_service(binding, old.base_url.as_deref().unwrap_or_default()))
+        {
+            old = AiOverride {
+                base_url: Some(binding.to_owned()),
+                api_key: old.api_key.take(),
+                api_key_base_url: Some(binding.to_owned()),
+                ..Default::default()
+            };
+        }
+        settings
+            .ai_profiles
+            .retain(|p| !matches_profile(p, next.key_source, base));
+        if let Some(url) = old.base_url.as_deref()
+            && messages_url(url).is_ok()
+            && !matches_profile(&old, next.key_source, base)
+        {
+            settings
+                .ai_profiles
+                .retain(|p| !matches_profile(p, old.key_source, url));
+            if old.api_key.is_some() && old.api_key_base_url.is_none() {
+                old.api_key_base_url = Some(url.to_string());
+            }
+            settings.ai_profiles.push(old);
+        }
+        settings.ai = next;
+        Ok(())
+    }
+
     /// Validate and merge a draft without modifying storage or exposing a saved key.
     pub fn apply_to(&self, current: &AiOverride) -> Result<AiOverride, String> {
         if self.clear_saved_key && self.api_key.is_some() {
@@ -104,6 +176,7 @@ impl ConnectionDraft {
                 .map(str::to_string),
             max_tokens: self.max_tokens,
             key_source,
+            follow_claude: self.follow_claude && key_source == Some(AiKeySource::ClaudeCode),
         })
     }
 }
@@ -240,19 +313,119 @@ pub(crate) fn completion_model(
         .completion(model))
 }
 
+/// A single user-selected, synthetic capability check. Tools are never executed.
+#[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Probe {
+    Text,
+    Stream,
+    Tool,
+    Image,
+}
+
+fn probe_body(config: &AiConfig, probe: Probe) -> serde_json::Value {
+    use serde_json::json;
+    let mut body = request_body(&config.model, is_official_endpoint(&config.base_url));
+    if probe != Probe::Text {
+        body["max_tokens"] = json!(256);
+    }
+    match probe {
+        Probe::Text => {}
+        Probe::Stream => body["stream"] = json!(true),
+        Probe::Tool => {
+            body["messages"][0]["content"] = json!("Call submit with value OK.");
+            body["tools"] = json!([{"name":"submit","description":"Return a test value",
+                "input_schema":{"type":"object","properties":{"value":{"type":"string"}},"required":["value"]}}]);
+            body["tool_choice"] = json!({"type":"tool","name":"submit"});
+        }
+        Probe::Image => {
+            body["messages"][0]["content"] = json!([
+                {"type":"image","source":{"type":"base64","media_type":"image/png","data":"iVBORw0KGgoAAAANSUhEUgAAAGAAAABgCAIAAABt+uBvAAAAqUlEQVR4nO3QAQnAQBAEsfNv+itjBxqIgtzdS3nvUm4+IkiQIEEh8xFBggQJChEkSJAgQYIECRIUMR8RJEiQoBBBggQJEiRIkCBBEfMRQYIECQoRJEiQIEGCBAkSFDEfESRIkKAQQYIECRIkSJAgQRHzEUGCBAkKESRIkCBBggQJEhQxHxEkSJCgEEGCBAkSJEiQIEER8xFBggQJChEkSJAgQYIECfpr0AfjH80chfuuNQAAAABJRU5ErkJggg=="}},
+                {"type":"text","text":"What colors are the left and right halves? Return only two English color names, left then right, separated by a space."}
+            ]);
+        }
+    }
+    body
+}
+
+fn validate_probe(data: &serde_json::Value, probe: Probe) -> bool {
+    data["type"] == "message"
+        && data["role"] == "assistant"
+        && data["content"].as_array().is_some_and(|items| {
+            items.iter().any(|item| {
+                let text = item["text"].as_str().unwrap_or("").trim();
+                match probe {
+                    Probe::Tool => {
+                        item["type"] == "tool_use"
+                            && item["name"] == "submit"
+                            && item["input"]["value"] == "OK"
+                    }
+                    Probe::Image => {
+                        item["type"] == "text"
+                            && text
+                                .trim_end_matches('.')
+                                .eq_ignore_ascii_case("blue yellow")
+                    }
+                    _ => item["type"] == "text" && !text.is_empty(),
+                }
+            })
+        })
+}
+
+fn stream_message(body: &[u8]) -> Result<serde_json::Value, ConnectionStatus> {
+    let invalid = ConnectionStatus::InvalidResponse;
+    let mut message = serde_json::Value::Null;
+    let mut text = String::new();
+    for line in std::str::from_utf8(body).map_err(|_| invalid)?.lines() {
+        let Some(raw) = line.strip_prefix("data:") else {
+            continue;
+        };
+        let event: serde_json::Value = serde_json::from_str(raw.trim()).map_err(|_| invalid)?;
+        match event["type"].as_str() {
+            Some("message_start") => message = event["message"].clone(),
+            Some("content_block_delta") if event["delta"]["type"] == "text_delta" => {
+                text.push_str(event["delta"]["text"].as_str().unwrap_or_default());
+            }
+            Some("message_delta") if message.is_object() => {
+                message["usage"]["output_tokens"] = event["usage"]["output_tokens"].clone();
+            }
+            Some("message_stop") if message.is_object() => {
+                message["content"] = serde_json::json!([{"type":"text","text":text}]);
+                return Ok(message);
+            }
+            Some("error") => return Err(ConnectionStatus::ServiceError),
+            _ => {}
+        }
+    }
+    Err(invalid)
+}
+
 /// Send a user-triggered basic text probe without saving settings or sending conversation content.
 pub async fn check_connection(config: &AiConfig) -> ConnectionCheck {
+    check_capability(config, Probe::Text).await
+}
+
+/// Check one capability with a minimal request and a bounded response.
+pub async fn check_capability(config: &AiConfig, probe: Probe) -> ConnectionCheck {
     let Ok(client) = http_client(&config.base_url) else {
         return ConnectionCheck::local(ConnectionStatus::NetworkError);
     };
-    check_with_client(config, client).await
+    run_probe(config, client, probe).await
 }
 
+#[cfg(test)]
 async fn check_with_client(config: &AiConfig, client: &reqwest::Client) -> ConnectionCheck {
+    run_probe(config, client, Probe::Text).await
+}
+
+async fn run_probe(config: &AiConfig, client: &reqwest::Client, probe: Probe) -> ConnectionCheck {
     let started = Instant::now();
-    let result = tokio::time::timeout(Duration::from_secs(15), check_response(config, client))
-        .await
-        .unwrap_or(Err(ConnectionStatus::TimedOut));
+    let result = tokio::time::timeout(
+        Duration::from_secs(15),
+        check_response(config, client, probe),
+    )
+    .await
+    .unwrap_or(Err(ConnectionStatus::TimedOut));
     let (status, usage) = match result {
         Ok(usage) => (ConnectionStatus::Verified, Some(usage)),
         Err(status) => (status, None),
@@ -275,6 +448,7 @@ pub(crate) fn network_status(error: reqwest::Error) -> ConnectionStatus {
 async fn check_response(
     config: &AiConfig,
     client: &reqwest::Client,
+    probe: Probe,
 ) -> Result<TokenUsage, ConnectionStatus> {
     if config.api_key.trim().is_empty() {
         return Err(ConnectionStatus::MissingKey);
@@ -287,10 +461,7 @@ async fn check_response(
         .post(endpoint)
         .header("x-api-key", &config.api_key)
         .header("anthropic-version", "2023-06-01")
-        .json(&request_body(
-            &config.model,
-            is_official_endpoint(&config.base_url),
-        ))
+        .json(&probe_body(config, probe))
         .send()
         .await
         .map_err(network_status)?;
@@ -309,16 +480,12 @@ async fn check_response(
         }
         body.extend_from_slice(&chunk);
     }
-    let data: serde_json::Value =
-        serde_json::from_slice(&body).map_err(|_| ConnectionStatus::InvalidResponse)?;
-    if data["type"] != "message"
-        || data["role"] != "assistant"
-        || !data["content"].as_array().is_some_and(|items| {
-            items.iter().any(|item| {
-                item["type"] == "text" && item["text"].as_str().is_some_and(|s| !s.is_empty())
-            })
-        })
-    {
+    let data = if probe == Probe::Stream {
+        stream_message(&body)?
+    } else {
+        serde_json::from_slice(&body).map_err(|_| ConnectionStatus::InvalidResponse)?
+    };
+    if !validate_probe(&data, probe) {
         return Err(ConnectionStatus::InvalidResponse);
     }
     let input = data["usage"]["input_tokens"].as_u64().unwrap_or(0);
@@ -445,6 +612,47 @@ mod tests {
             ..draft
         };
         assert!(local.apply_to(&AiOverride::default()).is_ok());
+    }
+
+    #[test]
+    fn profiles_restore_bound_keys_when_switching_back() {
+        let mut settings = AppSettings::default();
+        let mut draft = ConnectionDraft {
+            base_url: Some("https://one.example.com/anthropic".into()),
+            model: Some("one".into()),
+            api_key: Some("test-one".into()),
+            ..Default::default()
+        };
+        draft.activate(&mut settings).unwrap();
+        draft.base_url = Some("https://two.example.com".into());
+        draft.api_key = Some("test-two".into());
+        draft.activate(&mut settings).unwrap();
+        draft.base_url = Some("https://one.example.com/anthropic/v1".into());
+        draft.api_key = None;
+        assert_eq!(
+            draft.resolve(&settings).unwrap().api_key.as_deref(),
+            Some("test-one")
+        );
+        draft.activate(&mut settings).unwrap();
+        assert_eq!(settings.ai_profiles.len(), 1);
+        assert_eq!(settings.ai_profiles[0].api_key.as_deref(), Some("test-two"));
+        draft.clear_saved_key = true;
+        draft.activate(&mut settings).unwrap();
+        assert!(settings.ai.api_key.is_none());
+    }
+
+    #[test]
+    fn capability_checks_require_matching_content_and_complete_streams() {
+        let stream = br#"data: {"type":"message_start","message":{"type":"message","role":"assistant","usage":{"input_tokens":3}}}
+data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"OK"}}
+data: {"type":"message_delta","usage":{"output_tokens":2}}
+data: {"type":"message_stop"}
+"#;
+        let message = stream_message(stream).unwrap();
+        assert!(validate_probe(&message, Probe::Stream));
+        assert!(!validate_probe(&message, Probe::Image));
+        assert!(!validate_probe(&message, Probe::Tool));
+        assert!(stream_message(br#"data: {"type":"message_start"}"#).is_err());
     }
 
     #[test]

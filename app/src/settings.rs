@@ -151,6 +151,8 @@ pub struct AiView {
     pub has_effective_key: bool,
     /// Whether a removable local key override exists; the key itself is never returned.
     pub has_saved_key: bool,
+    /// Previously selected connections. Credentials stay in the Rust process.
+    pub profiles: Vec<AiOverride>,
 }
 
 impl AiView {
@@ -162,6 +164,7 @@ impl AiView {
             effective,
             has_effective_key,
             has_saved_key,
+            profiles: Vec::new(),
         }
     }
 }
@@ -499,8 +502,12 @@ pub async fn cmd_settings_load() -> Result<SettingsSnapshot, String> {
             }
             Err(_) => (
                 AiEffective {
-                    base_url: bitcat_core::ai_config::DEFAULT_BASE_URL.into(),
-                    model: bitcat_core::ai_config::DEFAULT_MODEL.into(),
+                    base_url: overlay
+                        .ai
+                        .base_url
+                        .clone()
+                        .unwrap_or_else(|| bitcat_core::ai_config::DEFAULT_BASE_URL.into()),
+                    model: overlay.ai.model.clone().unwrap_or_default(),
                     max_tokens: bitcat_core::ai_config::DEFAULT_CHAT_OUTPUT_TOKENS,
                 },
                 false,
@@ -541,7 +548,18 @@ pub async fn cmd_settings_load() -> Result<SettingsSnapshot, String> {
     };
 
     Ok(SettingsSnapshot {
-        ai: AiView::new(overlay.ai, effective, has_key),
+        ai: {
+            let mut view = AiView::new(overlay.ai, effective, has_key);
+            view.profiles = overlay
+                .ai_profiles
+                .into_iter()
+                .map(|mut profile| {
+                    profile.api_key = None;
+                    profile
+                })
+                .collect();
+            view
+        },
         user: UserProfile::load(),
         actions: ActionsView {
             defaults: action_cfg.defaults,
@@ -1015,7 +1033,7 @@ fn pick_cn_label(aliases: &[String]) -> String {
 #[tauri::command]
 pub async fn cmd_settings_save_ai(payload: ConnectionDraft) -> Result<(), String> {
     let mut settings = AppSettings::load();
-    settings.ai = payload.apply_to(&settings.ai)?;
+    payload.activate(&mut settings)?;
     settings.save()?;
     info!("[settings] AI connection saved");
     Ok(())
@@ -1033,7 +1051,7 @@ pub async fn cmd_settings_list_ai_models(
     payload: ConnectionDraft,
 ) -> Result<Vec<CatalogModel>, ConnectionStatus> {
     let draft = payload
-        .apply_to(&AppSettings::load().ai)
+        .resolve(&AppSettings::load())
         .map_err(|_| ConnectionStatus::InvalidConfig)?;
     let config = bitcat_core::ai_config::AiConfig::load_with_override(&draft)
         .map_err(|_| ConnectionStatus::MissingKey)?;
@@ -1042,13 +1060,17 @@ pub async fn cmd_settings_list_ai_models(
 
 /// Check the current draft without saving it or sending any user conversation context.
 #[tauri::command]
-pub async fn cmd_settings_test_ai(payload: ConnectionDraft) -> Result<ConnectionCheck, String> {
-    let draft = payload.apply_to(&AppSettings::load().ai)?;
+pub async fn cmd_settings_test_ai(
+    payload: ConnectionDraft,
+    capability: Option<bitcat_core::ai_connection::Probe>,
+) -> Result<ConnectionCheck, String> {
+    let draft = payload.resolve(&AppSettings::load())?;
     let config = match bitcat_core::ai_config::AiConfig::load_with_override(&draft) {
         Ok(config) => config,
         Err(_) => return Ok(ConnectionCheck::local(ConnectionStatus::MissingKey)),
     };
-    let result = bitcat_core::ai_connection::check_connection(&config).await;
+    use bitcat_core::ai_connection::{check_capability, Probe};
+    let result = check_capability(&config, capability.unwrap_or(Probe::Text)).await;
     info!(status = ?result.status, elapsed_ms = result.elapsed_ms, "[settings] AI connection check");
     if let Some(usage) = result.usage.clone() {
         use bitcat_core::token_tracker::{new_session_id, record_token_usage, TokenCategory};
@@ -1253,6 +1275,7 @@ pub async fn cmd_settings_reset(category: String) -> Result<(), String> {
         "ai" => {
             let mut s = AppSettings::load();
             s.ai = AiOverride::default();
+            s.ai_profiles.clear();
             s.save()?;
         }
         "user" => {
@@ -1310,6 +1333,7 @@ mod tests {
                 },
                 has_effective_key: false,
                 has_saved_key: false,
+                profiles: vec![],
             },
             user: UserProfile::default(),
             actions: ActionsView {

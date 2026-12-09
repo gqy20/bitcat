@@ -240,7 +240,8 @@
             <div id="connection-editor" class="connection-editor hidden">
               <fieldset id="connection-fields">
                 <div class="connection-field">
-                  <label for="ai-provider">连接方式</label>
+                  <select id="ai-profiles" class="hidden" aria-label="切换已保存的连接"></select>
+                  <div class="connection-label"><label for="ai-provider">连接方式</label><button id="ai-rescan" type="button" class="btn small ghost">重新发现</button></div>
                   <select id="ai-provider">
                     <option value="official">Anthropic 官方服务</option>
                     <option value="custom">自定义兼容服务</option>
@@ -259,11 +260,21 @@
                     <label for="ai-model">模型</label>
                     <button id="ai-list-models" class="btn small ghost" type="button">读取可用模型</button>
                   </div>
+                  <label class="connection-help hidden" id="ai-follow-row"><input type="checkbox" id="ai-follow" /> 跟随 Claude Code 的模型和服务地址</label>
                   <input id="ai-model" type="text" placeholder="填写服务商提供的模型 ID" spellcheck="false" />
+                  <input id="ai-search" class="hidden" type="search" aria-label="搜索模型或渠道" placeholder="搜索模型或渠道" />
                   <select id="ai-model-catalog" class="hidden" aria-label="从服务列表选择模型"></select>
+                  <span id="ai-model-info" class="connection-help hidden"></span>
                   <span id="ai-catalog-status" class="connection-help" role="status" aria-live="polite"></span>
                 </div>
-                <details class="connection-advanced"><summary>高级设置</summary><div class="connection-field"><label for="ai-maxtokens">回复长度上限</label><input id="ai-maxtokens" type="number" min="1" placeholder="留空使用默认值" /><span id="ai-maxtokens-current" class="connection-help"></span></div></details>
+                <details class="connection-advanced"><summary>高级设置</summary>
+                  <div class="connection-field">
+                    <label for="ai-probe">单项能力检测</label>
+                    <select id="ai-probe"><option value="text">文字回复</option><option value="stream">流式回复</option><option value="tool">工具调用</option><option value="image">图片理解</option></select>
+                    <button id="ai-probe-run" class="btn small" type="button">检测所选能力</button>
+                    <span class="connection-help">每次发送一个测试请求，可能产生少量用量。图片使用测试色块，工具仅检查返回格式。</span>
+                    <span id="ai-probe-results" role="status" class="connection-help"></span>
+                  </div><div class="connection-field"><label for="ai-maxtokens">回复长度上限</label><input id="ai-maxtokens" type="number" min="1" placeholder="留空使用默认值" /><span id="ai-maxtokens-current" class="connection-help"></span></div></details>
               </fieldset>
               <div class="connection-editor-actions"><button id="ai-cancel" class="btn small ghost" type="button">取消修改</button><button id="ai-save" class="btn small primary" type="button">保存连接</button></div>
             </div>

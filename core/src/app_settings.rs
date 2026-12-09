@@ -20,6 +20,9 @@ static SETTINGS_IO_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 pub struct AppSettings {
     #[serde(default)]
     pub ai: AiOverride,
+    /// Inactive connections, stored locally and redacted before settings IPC.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ai_profiles: Vec<AiOverride>,
     #[serde(default)]
     pub appearance: AppearanceSettings,
     #[serde(default)]
@@ -58,6 +61,8 @@ pub struct AiOverride {
     pub max_tokens: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key_source: Option<AiKeySource>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub follow_claude: bool,
 }
 
 /// Claude Code 看管设置：是否启用 hook 观察、离屏提醒和完成/等待提示。
@@ -582,12 +587,14 @@ mod tests {
     #[test]
     fn test_serde_roundtrip_full() {
         let s = AppSettings {
+            ai_profiles: vec![],
             ai: AiOverride {
                 api_key: Some("sk-xxx".into()),
                 api_key_base_url: None,
                 base_url: Some("https://proxy.example.com".into()),
                 model: Some("glm-5.1".into()),
                 max_tokens: Some(4096),
+                follow_claude: false,
                 key_source: None,
             },
             appearance: AppearanceSettings {
@@ -775,6 +782,7 @@ mod tests {
             base_url: None,
             model: None,
             max_tokens: None,
+            follow_claude: false,
             key_source: None,
         };
         let json = serde_json::to_string(&o).unwrap();

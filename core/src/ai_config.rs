@@ -97,18 +97,36 @@ impl AiConfig {
         let exe = load_exe_env().unwrap_or_default();
         let claude = load_claude_settings().unwrap_or_default();
         let process = EnvSection::from_process();
-        let base_url = effective_base(overlay, &exe, &claude.env, &process);
+        let following =
+            overlay.follow_claude && overlay.key_source == Some(AiKeySource::ClaudeCode);
+        let base_url = if following {
+            non_empty(claude.env.ANTHROPIC_BASE_URL.as_ref())
+                .filter(|base| messages_url(base).is_ok())
+                .ok_or("Claude Code 的中转地址不可用，请重新选择连接。")?
+                .trim()
+                .to_string()
+        } else {
+            effective_base(overlay, &exe, &claude.env, &process)
+        };
         let api_key = saved_key_for(overlay, &base_url)
             .cloned()
             .or_else(|| inherited_key(overlay.key_source, &base_url, &exe, &claude.env, &process))
             .ok_or_else(|| "当前 AI 服务没有可用密钥，请检查连接设置。".to_string())?;
 
-        let model = non_empty(overlay.model.as_ref())
-            .cloned()
-            .or_else(|| non_empty(exe.ANTHROPIC_MODEL.as_ref()).cloned())
-            .or_else(|| claude.gateway_model_for(&base_url))
-            .or_else(|| non_empty(claude.env.ANTHROPIC_MODEL.as_ref()).cloned())
-            .or(process.ANTHROPIC_MODEL);
+        let model = if following {
+            Some(
+                claude
+                    .gateway_model()
+                    .ok_or("Claude Code 没有可用的模型，请选择固定模型。")?,
+            )
+        } else {
+            non_empty(overlay.model.as_ref())
+                .cloned()
+                .or_else(|| non_empty(exe.ANTHROPIC_MODEL.as_ref()).cloned())
+                .or_else(|| claude.gateway_model_for(&base_url))
+                .or_else(|| non_empty(claude.env.ANTHROPIC_MODEL.as_ref()).cloned())
+                .or(process.ANTHROPIC_MODEL)
+        };
         let max_tokens = overlay
             .max_tokens
             .filter(|&budget| budget > 0)

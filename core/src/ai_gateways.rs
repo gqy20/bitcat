@@ -97,6 +97,9 @@ pub struct CatalogModel {
     pub id: String,
     pub label: Option<String>,
     pub channel: Option<String>,
+    pub context_window: Option<u64>,
+    pub max_output_tokens: Option<u64>,
+    pub images: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -129,6 +132,12 @@ fn catalog_model(value: &serde_json::Value) -> Option<CatalogModel> {
         id: field(value, "id")?,
         label: field(value, "display_name").or_else(|| field(value, "name")),
         channel: field(value, "owned_by"),
+        context_window: value["context_window"].as_u64(),
+        max_output_tokens: value["max_output_tokens"].as_u64(),
+        images: value
+            .pointer("/modalities/input")
+            .and_then(|v| v.as_array())
+            .map(|items| items.iter().any(|item| item.as_str() == Some("image"))),
     })
 }
 
