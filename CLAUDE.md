@@ -161,7 +161,7 @@ app 层通过 `SharedPetEventBus` 统一发送 `pet-event`，集中处理去重�
 
 ### AI Agent
 
-AI 连接字段优先级：`~/.bitcat/app_settings.json` 覆盖层 > exe 同目录 `.env` > `~/.claude/settings.json` > 进程环境变量 > 默认值，各字段独立回退。GLM 型号继承的尾部 `[1m]` 只在请求时移除，不改写来源文件或其他模型名。当前通过 rig `AgentBuilder` 注册 16 个内置 Tool：`launch_program` / `shell` / `read_file` / `get_time` / `recent_screenshots` / `search_memory` / `remember` / `create_reminder` / `list_reminders` / `cancel_reminder` / `send_hotkey` / `read_clipboard` / `force_foreground` / `perform_dance` / `play_dance` / `start_game`。`max_tokens` 默认 256K。
+AI 连接字段优先级：`~/.bitcat/app_settings.json` 覆盖层 > exe 同目录 `.env` > `~/.claude/settings.json` > 进程环境变量 > 默认值，各字段独立回退。GLM 型号继承的尾部 `[1m]` 只在请求时移除，不改写来源文件或其他模型名。当前通过 rig `AgentBuilder` 注册 16 个内置 Tool：`launch_program` / `shell` / `read_file` / `get_time` / `recent_screenshots` / `search_memory` / `remember` / `create_reminder` / `list_reminders` / `cancel_reminder` / `send_hotkey` / `read_clipboard` / `force_foreground` / `perform_dance` / `play_dance` / `start_game`。官方服务未配置型号时使用 `claude-sonnet-5-5`，聊天单次输出默认 8192，已有显式模型和兼容服务按原配置解析。已知官方型号的出参按 Rig 模型上限限制。新对话读取最新连接配置。
 
 主对话使用 `prompt(...).max_turns(MAX_AGENT_TURNS).stream()`。`PetAgent::chat_stream()` 将 rig 的 `MultiTurnStreamItem` 拆成三类 app 可消费事件：`Text` 流式写入 bubble；`Tool` 携带 `ToolRuntimeEvent` 表达 planned / blocked / finished / failed；`Status` 从文本 delta 和 tool-call item 派生 `AiWriting` / `ToolPreparing`。`PermissionHook` 同时检查六类操作工具的用户授权与危险 shell 命令，在 rig `AgentHook::on_dispatch` 中通过 `DispatchAction::skip` 把拦截原因返回给模型。
 

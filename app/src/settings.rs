@@ -497,9 +497,9 @@ pub async fn cmd_settings_load() -> Result<SettingsSnapshot, String> {
         }
         Err(_) => (
             AiEffective {
-                base_url: "https://api.anthropic.com".into(),
-                model: "claude-sonnet-4-20250514".into(),
-                max_tokens: 256_000,
+                base_url: bitcat_core::ai_config::DEFAULT_BASE_URL.into(),
+                model: bitcat_core::ai_config::DEFAULT_MODEL.into(),
+                max_tokens: bitcat_core::ai_config::DEFAULT_CHAT_OUTPUT_TOKENS,
             },
             false,
         ),

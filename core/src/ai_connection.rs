@@ -2,10 +2,14 @@
 //! Drafts preserve existing credentials unless replacement or removal is explicit.
 //! Settings IPC resolves drafts through AiConfig, then checks without persisting or sending conversation history.
 
-use crate::ai_config::AiConfig;
+use crate::ai_config::{AiConfig, DEFAULT_MODEL, is_official_endpoint};
 use crate::app_settings::AiOverride;
 use crate::token_tracker::TokenUsage;
+use rig::http_client::ReqwestClient;
+use rig::providers::anthropic::{AnthropicConfig, Messages};
+use rig::rig_reqwest::reqwest;
 use serde::{Deserialize, Serialize};
+use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 /// Settings-only edit payload; absent API keys mean keep the saved credential.
@@ -124,27 +128,80 @@ fn messages_url(base: &str) -> Result<String, ()> {
     Ok(format!("{root}/v1/messages"))
 }
 
-fn request_body(model: &str) -> serde_json::Value {
-    serde_json::json!({"model": model, "max_tokens": 8, "stream": false,
-        "messages": [{"role": "user", "content": "Reply OK."}]})
+fn request_body(model: &str, official: bool) -> serde_json::Value {
+    let mut body = serde_json::json!({"model": model, "max_tokens": 8, "stream": false,
+        "messages": [{"role": "user", "content": "Reply OK."}]});
+    // On the official Sonnet 5.5 route, a text-only probe needs its tiny
+    // budget for the reply rather than up-front adaptive thinking.
+    if official && model == DEFAULT_MODEL {
+        body["thinking"] = serde_json::json!({"type": "between_tools"});
+        body["output_config"] = serde_json::json!({"effort": "low"});
+    }
+    body
 }
 
-/// Send a user-triggered minimal request with a 15-second deadline and no redirects.
-/// No saved settings or user conversation content are mutated or included.
+fn http_client(base_url: &str) -> Result<&'static reqwest::Client, &'static reqwest::Error> {
+    fn build(loopback: bool) -> Result<reqwest::Client, reqwest::Error> {
+        let client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .read_timeout(Duration::from_secs(45))
+            .timeout(Duration::from_secs(120))
+            .redirect(reqwest::redirect::Policy::none())
+            .referer(false);
+        if loopback {
+            client.no_proxy().build()
+        } else {
+            client.build()
+        }
+    }
+
+    static CLIENT: LazyLock<Result<reqwest::Client, reqwest::Error>> =
+        LazyLock::new(|| build(false));
+    static LOOPBACK: LazyLock<Result<reqwest::Client, reqwest::Error>> =
+        LazyLock::new(|| build(true));
+
+    let loopback = reqwest::Url::parse(base_url).is_ok_and(|url| {
+        url.host_str().is_some_and(|host| {
+            host.eq_ignore_ascii_case("localhost")
+                || host
+                    .trim_matches(['[', ']'])
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback())
+        })
+    });
+    if loopback {
+        LOOPBACK.as_ref()
+    } else {
+        CLIENT.as_ref()
+    }
+}
+
+/// Build an Anthropic Messages model with BitCat's shared connection policy.
+pub(crate) fn completion_model(
+    config: &AiConfig,
+    model: &str,
+) -> Result<rig::Model<Messages>, String> {
+    messages_url(&config.base_url).map_err(|_| "AI 服务地址无效，请检查连接设置。".to_string())?;
+    let client = http_client(&config.base_url).map_err(|err| format!("创建 AI 连接失败: {err}"))?;
+    Ok(AnthropicConfig::new(config.api_key.as_str())
+        .with_base_url(&config.base_url)
+        .connect(ReqwestClient::from(client.clone()))
+        .completion(model))
+}
+
+/// Send a user-triggered basic text probe without saving settings or sending conversation content.
 pub async fn check_connection(config: &AiConfig) -> ConnectionCheck {
-    let Ok(client) = reqwest::Client::builder()
-        .timeout(Duration::from_secs(15))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-    else {
+    let Ok(client) = http_client(&config.base_url) else {
         return ConnectionCheck::local(ConnectionStatus::NetworkError);
     };
-    check_with_client(config, &client).await
+    check_with_client(config, client).await
 }
 
 async fn check_with_client(config: &AiConfig, client: &reqwest::Client) -> ConnectionCheck {
     let started = Instant::now();
-    let result = check_response(config, client).await;
+    let result = tokio::time::timeout(Duration::from_secs(15), check_response(config, client))
+        .await
+        .unwrap_or(Err(ConnectionStatus::TimedOut));
     let (status, usage) = match result {
         Ok(usage) => (ConnectionStatus::Verified, Some(usage)),
         Err(status) => (status, None),
@@ -179,7 +236,10 @@ async fn check_response(
         .post(endpoint)
         .header("x-api-key", &config.api_key)
         .header("anthropic-version", "2023-06-01")
-        .json(&request_body(&config.model))
+        .json(&request_body(
+            &config.model,
+            is_official_endpoint(&config.base_url),
+        ))
         .send()
         .await
         .map_err(network_status)?;
@@ -292,8 +352,16 @@ mod tests {
 
     #[test]
     fn request_and_result_contract() {
-        insta::assert_yaml_snapshot!(request_body("test-model"));
+        insta::assert_yaml_snapshot!(request_body("test-model", false));
         insta::assert_yaml_snapshot!(ConnectionCheck::local(ConnectionStatus::MissingKey));
+    }
+
+    #[test]
+    fn official_sonnet_probe_spends_its_budget_on_text() {
+        let body = request_body(DEFAULT_MODEL, true);
+        assert_eq!(body["thinking"]["type"], "between_tools");
+        assert_eq!(body["output_config"]["effort"], "low");
+        assert!(request_body(DEFAULT_MODEL, false).get("thinking").is_none());
     }
 
     #[rstest]
@@ -313,11 +381,7 @@ mod tests {
             .respond_with(ResponseTemplate::new(status).set_body_string("secret provider error"))
             .mount(&server)
             .await;
-        let cfg = AiConfig {
-            api_key: "key".into(),
-            base_url: server.uri(),
-            model: "model".into(),
-        };
+        let cfg = AiConfig::new("key", server.uri(), Some("model".into()), None);
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         assert_eq!(check_with_client(&cfg, &client).await.status, expected);
     }
@@ -336,11 +400,7 @@ mod tests {
             .mount(&server)
             .await;
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
-        let cfg = AiConfig {
-            api_key: "key".into(),
-            base_url: server.uri(),
-            model: "model".into(),
-        };
+        let cfg = AiConfig::new("key", server.uri(), Some("model".into()), None);
         let result = check_with_client(&cfg, &client).await;
         assert_eq!(result.status, ConnectionStatus::Verified);
         assert_eq!(result.usage.unwrap().total_tokens, 5);
@@ -351,34 +411,43 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn redirects_do_not_forward_credentials() {
-        let redirect = MockServer::start().await;
-        let target = MockServer::start().await;
-        Mock::given(method("POST"))
+    async fn redirects_are_rejected_by_both_probe_and_rig_transport() {
+        let source = MockServer::start().await;
+        let destination = MockServer::start().await;
+        Mock::given(wiremock::matchers::any())
             .respond_with(ResponseTemplate::new(200))
             .expect(0)
-            .mount(&target)
+            .mount(&destination)
             .await;
         Mock::given(method("POST"))
+            .and(path("/gateway/v1/messages"))
             .respond_with(
                 ResponseTemplate::new(307)
-                    .insert_header("Location", format!("{}/v1/messages", target.uri())),
+                    .insert_header("Location", format!("{}/v1/messages", destination.uri())),
             )
-            .mount(&redirect)
+            .expect(2)
+            .mount(&source)
             .await;
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .unwrap();
-        let cfg = AiConfig {
-            api_key: "key".into(),
-            base_url: redirect.uri(),
-            model: "model".into(),
-        };
+        let config = AiConfig::new(
+            "test-key",
+            format!("{}/gateway/v1", source.uri()),
+            Some("model".into()),
+            None,
+        );
         assert_eq!(
-            check_with_client(&cfg, &client).await.status,
+            check_connection(&config).await.status,
             ConnectionStatus::ServiceError
+        );
+        let model = completion_model(&config, &config.model).unwrap();
+        let error = model
+            .call(rig::completion::CompletionRequest::new("test").max_tokens(8))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error
+                .provider_response_status()
+                .map(|status| status.as_u16()),
+            Some(307)
         );
     }
 
@@ -394,11 +463,7 @@ mod tests {
             .timeout(Duration::from_millis(30))
             .build()
             .unwrap();
-        let cfg = AiConfig {
-            api_key: "key".into(),
-            base_url: server.uri(),
-            model: "model".into(),
-        };
+        let cfg = AiConfig::new("key", server.uri(), Some("model".into()), None);
         assert_eq!(
             check_with_client(&cfg, &client).await.status,
             ConnectionStatus::TimedOut

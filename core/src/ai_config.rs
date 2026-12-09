@@ -7,20 +7,78 @@
 //! built-in defaults.
 //! Known GLM context hints inherited from a CLI are removed from the wire model id.
 
+use rig::providers::anthropic::AnthropicConfig;
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 
-/// AI provider configuration used by the agent client.
-#[derive(Debug, Clone)]
+/// Default endpoint for the official Anthropic Messages API.
+pub const DEFAULT_BASE_URL: &str = "https://api.anthropic.com";
+/// Official fallback when the user and inherited configuration omit a model.
+pub const DEFAULT_MODEL: &str = "claude-sonnet-5-5";
+/// BitCat's default per-call output budget, below the provider's model limit.
+pub const DEFAULT_CHAT_OUTPUT_TOKENS: u64 = 8_192;
+const LEGACY_GATEWAY_MODEL: &str = "claude-sonnet-4-20250514";
+
+/// Effective AI connection and output budget captured for one configuration.
+#[derive(Clone, PartialEq, Eq)]
 pub struct AiConfig {
     pub api_key: String,
     pub base_url: String,
     pub model: String,
+    max_output_tokens: u64,
+}
+
+impl std::fmt::Debug for AiConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AiConfig")
+            .field("model", &self.model)
+            .field("max_output_tokens", &self.max_output_tokens)
+            .finish_non_exhaustive()
+    }
 }
 
 impl AiConfig {
+    /// Construct a snapshot from connection values and an optional per-call output budget.
+    pub fn new(
+        api_key: impl Into<String>,
+        base_url: impl Into<String>,
+        model: Option<String>,
+        max_tokens: Option<u64>,
+    ) -> Self {
+        let base_url = base_url.into();
+        let official = is_official_endpoint(&base_url);
+        let model = model
+            .as_deref()
+            .map(normalize_model_name)
+            .filter(|model| !model.is_empty())
+            .unwrap_or_else(|| {
+                if official {
+                    DEFAULT_MODEL
+                } else {
+                    LEGACY_GATEWAY_MODEL
+                }
+                .into()
+            });
+        let mut max_output_tokens = max_tokens
+            .filter(|&budget| budget > 0)
+            .unwrap_or(DEFAULT_CHAT_OUTPUT_TOKENS);
+        if official
+            && let Some(limit) = AnthropicConfig::new("")
+                .completion(&model)
+                .default_max_tokens
+        {
+            max_output_tokens = max_output_tokens.min(limit);
+        }
+        Self {
+            api_key: api_key.into(),
+            base_url,
+            model,
+            max_output_tokens,
+        }
+    }
+
     /// Resolve each field with this precedence:
     /// settings UI > exe `.env` > Claude settings > system environment > default.
     ///
@@ -59,7 +117,7 @@ impl AiConfig {
             .or_else(|| exe_env.ANTHROPIC_BASE_URL.clone())
             .or_else(|| claude.ANTHROPIC_BASE_URL.clone())
             .or_else(|| non_empty_env("ANTHROPIC_BASE_URL"))
-            .unwrap_or_else(|| String::from("https://api.anthropic.com"));
+            .unwrap_or_else(|| DEFAULT_BASE_URL.into());
 
         let model = overlay
             .model
@@ -67,40 +125,35 @@ impl AiConfig {
             .filter(|s| !s.is_empty())
             .or_else(|| exe_env.ANTHROPIC_MODEL.clone())
             .or_else(|| claude.ANTHROPIC_MODEL.clone())
-            .or_else(|| non_empty_env("ANTHROPIC_MODEL"))
-            .unwrap_or_else(|| String::from("claude-sonnet-4-20250514"));
+            .or_else(|| non_empty_env("ANTHROPIC_MODEL"));
 
-        Ok(Self {
-            api_key,
-            base_url,
-            model: normalize_model_name(&model),
-        })
+        let max_tokens = overlay
+            .max_tokens
+            .filter(|&budget| budget > 0)
+            .or_else(|| parse_output_budget(exe_env.ANTHROPIC_MAX_TOKENS.as_deref()))
+            .or_else(|| parse_output_budget(claude.ANTHROPIC_MAX_TOKENS.as_deref()))
+            .or_else(|| parse_output_budget(non_empty_env("ANTHROPIC_MAX_TOKENS").as_deref()));
+
+        Ok(Self::new(api_key, base_url, model, max_tokens))
     }
 
-    /// Resolve the max output token setting with the same source precedence.
+    /// The resolved output budget used for each completion in this chat configuration.
     pub fn max_tokens(&self) -> u64 {
-        if let Some(n) = crate::app_settings::AppSettings::load().ai.max_tokens {
-            return n;
-        }
-        if let Some(n) = load_exe_env()
-            .and_then(|env| env.ANTHROPIC_MAX_TOKENS)
-            .and_then(|v| v.parse().ok())
-        {
-            return n;
-        }
-        if let Some(n) = load_claude_env()
-            .and_then(|env| env.ANTHROPIC_MAX_TOKENS)
-            .and_then(|v| v.parse().ok())
-        {
-            return n;
-        }
-        if let Ok(v) = std::env::var("ANTHROPIC_MAX_TOKENS")
-            && let Ok(n) = v.parse()
-        {
-            return n;
-        }
-        model_max_tokens(&self.model)
+        self.max_output_tokens
     }
+}
+
+/// Whether this endpoint is the official Anthropic API.
+pub(crate) fn is_official_endpoint(base_url: &str) -> bool {
+    reqwest::Url::parse(base_url).is_ok_and(|url| {
+        url.scheme() == "https"
+            && url.host_str() == Some("api.anthropic.com")
+            && url.port_or_known_default() == Some(443)
+    })
+}
+
+fn parse_output_budget(value: Option<&str>) -> Option<u64> {
+    value?.trim().parse().ok().filter(|&budget| budget > 0)
 }
 
 /// GLM 的 `[1m]` 是 CLI 上下文提示，不属于已验证的 Anthropic 兼容接口模型名。
@@ -112,19 +165,6 @@ fn normalize_model_name(model: &str) -> String {
     } else {
         model.to_string()
     }
-}
-
-/// Model max output token mapping.
-///
-/// Keep this as a provider-safe upper bound. Some Anthropic-compatible
-/// providers reject requests before generation starts when `max_tokens` is
-/// above their advertised range.
-fn model_max_tokens(model: &str) -> u64 {
-    let normalized = model.to_ascii_lowercase();
-    if normalized.starts_with("glm-") {
-        return 131_072;
-    }
-    256_000
 }
 
 #[derive(Deserialize, Default, Clone)]
@@ -293,14 +333,14 @@ mod tests {
         let url = cfg
             .env
             .ANTHROPIC_BASE_URL
-            .unwrap_or_else(|| String::from("https://api.anthropic.com"));
+            .unwrap_or_else(|| DEFAULT_BASE_URL.into());
         let model = cfg
             .env
             .ANTHROPIC_MODEL
-            .unwrap_or_else(|| String::from("claude-sonnet-4-20250514"));
+            .unwrap_or_else(|| DEFAULT_MODEL.into());
 
         assert_eq!(url, "https://api.anthropic.com");
-        assert_eq!(model, "claude-sonnet-4-20250514");
+        assert_eq!(model, DEFAULT_MODEL);
     }
 
     #[test]
@@ -309,15 +349,46 @@ mod tests {
         assert!(path.to_str().unwrap().ends_with(".claude/settings.json"));
     }
 
-    #[test]
-    fn test_model_max_tokens_caps_glm_models() {
-        assert_eq!(model_max_tokens("claude-sonnet-4-20250514"), 256_000);
-        assert_eq!(model_max_tokens("glm-5v-turbo"), 131_072);
-        assert_eq!(model_max_tokens("glm-5.1"), 131_072);
-        assert_eq!(model_max_tokens("GLM-5V-TURBO"), 131_072);
-        assert_eq!(model_max_tokens("deepseek-chat"), 256_000);
-        assert_eq!(model_max_tokens("qwen-max"), 256_000);
-        assert_eq!(model_max_tokens("some-unknown-model"), 256_000);
+    #[rstest::rstest]
+    #[case(
+        DEFAULT_BASE_URL,
+        None,
+        None,
+        DEFAULT_MODEL,
+        DEFAULT_CHAT_OUTPUT_TOKENS
+    )]
+    #[case(DEFAULT_BASE_URL, None, Some(256_000), DEFAULT_MODEL, 128_000)]
+    #[case(
+        DEFAULT_BASE_URL,
+        Some(LEGACY_GATEWAY_MODEL),
+        Some(256_000),
+        LEGACY_GATEWAY_MODEL,
+        64_000
+    )]
+    #[case(
+        "https://gateway.example.test",
+        None,
+        None,
+        LEGACY_GATEWAY_MODEL,
+        DEFAULT_CHAT_OUTPUT_TOKENS
+    )]
+    #[case(
+        "https://gateway.example.test",
+        Some("glm-5.3[1m]"),
+        Some(200_000),
+        "glm-5.3",
+        200_000
+    )]
+    fn resolves_output_budget_and_model(
+        #[case] endpoint: &str,
+        #[case] explicit_model: Option<&str>,
+        #[case] limit: Option<u64>,
+        #[case] expected_model: &str,
+        #[case] expected_limit: u64,
+    ) {
+        let cfg = AiConfig::new("test", endpoint, explicit_model.map(str::to_owned), limit);
+        assert_eq!(cfg.model, expected_model);
+        assert_eq!(cfg.max_tokens(), expected_limit);
     }
 
     #[rstest::rstest]

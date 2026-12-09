@@ -37,7 +37,7 @@ use bitcat_core::pet_event::{
 use bitcat_core::user_profile::UserProfile;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, Manager, State};
 use tracing::{debug, error, info, instrument, trace, warn};
 
@@ -415,34 +415,33 @@ impl Default for SharedChatCore {
     }
 }
 
-/// 延迟初始化的 AI Agent，基于 `OnceLock` 实现线程安全的一次性创建。
-///
-/// 任何线程首次调用 `get_or_init` 时触发初始化（读取 API key、构建 HTTP client）；
-/// 初始化失败则记录 `None`，后续调用直接返回 `None`（对话不可用）。
+/// 复用同一份连接配置的 Agent。新请求读取最新配置，已开始的请求持有自己的快照。
 pub struct SharedAgent {
-    inner: std::sync::OnceLock<Option<PetAgent>>,
+    inner: Mutex<Option<Arc<PetAgent>>>,
 }
 
 impl SharedAgent {
     pub fn new() -> Self {
         Self {
-            inner: std::sync::OnceLock::new(),
+            inner: Mutex::new(None),
         }
     }
 
-    pub fn get_or_init(&self) -> Option<&PetAgent> {
-        self.inner
-            .get_or_init(|| match PetAgent::new() {
-                Ok(a) => {
-                    info!("AI Agent 初始化成功 (BitCat)");
-                    Some(a)
-                }
-                Err(e) => {
-                    error!(error = %e, "AI Agent 初始化失败，后续对话将不可用");
-                    None
-                }
-            })
-            .as_ref()
+    fn get_or_init(
+        &self,
+        config: bitcat_core::ai_config::AiConfig,
+    ) -> Result<Arc<PetAgent>, String> {
+        let mut cached = self.inner.lock().map_err(|err| err.to_string())?;
+        if let Some(agent) = cached.as_ref().filter(|agent| agent.config == config) {
+            return Ok(Arc::clone(agent));
+        }
+        let agent = Arc::new(PetAgent::from_config(config)?);
+        *cached = Some(Arc::clone(&agent));
+        Ok(agent)
+    }
+
+    pub fn for_request(&self) -> Result<Arc<PetAgent>, String> {
+        self.get_or_init(bitcat_core::ai_config::AiConfig::load()?)
     }
 }
 
@@ -1056,7 +1055,7 @@ pub fn chat_loop(app: &tauri::AppHandle) {
                     generation = request.request_id,
                     "[chat] queued request cancelled before start"
                 );
-            } else if let Some(ag) = agent_state.get_or_init() {
+            } else if let Ok(ag) = agent_state.for_request() {
                 let core: State<SharedChatCore> = app.state();
                 let preview = log_preview(&request.user_text, 60);
                 info!(
@@ -1064,7 +1063,7 @@ pub fn chat_loop(app: &tauri::AppHandle) {
                     msg_preview = %preview,
                     "[chat] bubble input received"
                 );
-                run_ai_chat_request(&rt, ag, app, request, "[chat]", &core);
+                run_ai_chat_request(&rt, &ag, app, request, "[chat]", &core);
             } else {
                 let preview = log_preview(&request.user_text, 60);
                 warn!(
@@ -1445,16 +1444,17 @@ fn run_ai_chat_request(
                 error_reason = %match &e {
                     ChatError::RecoverableStream { reason, .. } | ChatError::Fatal { reason, .. } => reason.as_str(),
                 },
-                error_original = %log_preview(e.original_message(), 300),
                 accumulated = e.accumulated_chars(),
                 "{log_prefix} AI 对话流错误"
             );
 
-            // 工具连续失败走独立分支（结构化错误，优先级高于 ChatError 分类）
-            // 注意：tool_failure_stop 格式是 "tool_failure_stop:name:detail"，不是 ChatError
-            let user_reply = if let Some((tool_name, _detail)) =
-                parse_tool_failure_stop(&e.to_string())
-            {
+            let tool_failure = match &e {
+                ChatError::Fatal {
+                    reason, original, ..
+                } if reason == "tool_failure_stop" => parse_tool_failure_stop(original),
+                _ => None,
+            };
+            let user_reply = if let Some((tool_name, _detail)) = tool_failure {
                 if tool_name == "create_reminder" {
                     "提醒没有创建成功。这次操作没能完成，请检查提醒内容后再试。".to_string()
                 } else {
@@ -1476,6 +1476,13 @@ fn run_ai_chat_request(
                         "rate_limit" => {
                             "AI 服务暂时无法继续回复。请求太频繁，请稍等片刻再试。".to_string()
                         }
+                        "output_limit" => {
+                            "回复到这里达到了长度上限。可以请它接着说，或在设置里调大回复长度上限。"
+                                .to_string()
+                        }
+                        "content_filter" => {
+                            "服务没有继续生成回复。可以换一种问法后再试。".to_string()
+                        }
                         "max_turns" => {
                             "这次没有完成回复。需要处理的步骤太多，请把问题拆小后再试。".to_string()
                         }
@@ -1484,14 +1491,6 @@ fn run_ai_chat_request(
                 }
             };
             finish_chat_feedback(app, chat_generation, &format!("\n\n{user_reply}"));
-            if let Ok(mut memory) = core.memory.lock() {
-                memory.record_conversation(msg, &user_reply, memory_config);
-                if let Err(save_err) = memory.save() {
-                    warn!(error = %save_err, "保存失败对话记忆失败");
-                }
-            } else {
-                warn!("memory 锁中毒，跳过失败对话记忆写入");
-            }
             emit_pet_event(
                 app,
                 PetEvent::Notify {
@@ -1689,6 +1688,34 @@ fn name_to_bit(name: &str) -> Option<u32> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn shared_agent_refreshes_on_connection_changes() {
+        use bitcat_core::ai_config::AiConfig;
+
+        let cache = super::SharedAgent::new();
+        let old = AiConfig::new(
+            "old-key",
+            "https://gateway.example.test",
+            Some("model-a".into()),
+            Some(2048),
+        );
+        let new = AiConfig::new(
+            "new-key",
+            "https://other.example.test",
+            Some("model-b".into()),
+            Some(4096),
+        );
+        let original = cache.get_or_init(old.clone()).unwrap();
+        let current = cache.get_or_init(new.clone()).unwrap();
+        assert_eq!(original.config, old);
+        assert_eq!(current.config, new);
+        assert!(!std::sync::Arc::ptr_eq(&original, &current));
+        assert!(std::sync::Arc::ptr_eq(
+            &current,
+            &cache.get_or_init(new).unwrap()
+        ));
+    }
+
     use super::*;
 
     #[test]

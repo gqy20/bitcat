@@ -16,6 +16,7 @@
 //! 语义事件。最终情绪与长期记忆候选由结构化 `AgentReaction` 接管。
 
 use crate::ai_config::AiConfig;
+use crate::ai_connection::completion_model;
 use crate::permission_hook;
 use crate::permission_hook::PermissionHook;
 use crate::prompts::PromptsConfig;
@@ -31,8 +32,10 @@ use crate::tools::{
 use futures::StreamExt;
 use rig::agent::Agent;
 use rig::agent::MultiTurnStreamItem;
+use rig::completion::{FinishReason, PromptError};
+use rig::error::{ErrorKind, ProviderError};
 use rig::message::{ToolResult as RigToolResult, ToolResultContent};
-use rig::providers::anthropic::AnthropicConfig;
+use rig::run::CompletionCall;
 use rig::streaming::{Item, StreamEvent};
 use rig::tool::{Tool, ToolContext};
 use schemars::JsonSchema;
@@ -153,19 +156,19 @@ impl ChatError {
         }
     }
 
-    /// 是否为可恢复错误（有累积文本时可 fallback 到 Ok）。
+    /// Whether a later request can retry this class of stream failure.
     pub fn is_recoverable(&self) -> bool {
         matches!(self, Self::RecoverableStream { .. })
     }
 
-    /// 原始 rig 错误文本，用于诊断日志（需用 log_preview 截断后再输出）。
+    /// Original error for the gateway fallback and internal diagnostics.
     pub fn original_message(&self) -> &str {
         match self {
             Self::RecoverableStream { original, .. } | Self::Fatal { original, .. } => original,
         }
     }
 
-    /// 已累积的字符数（用于判断是否有足够内容 fallback）。
+    /// Number of text characters already emitted.
     pub fn accumulated_chars(&self) -> usize {
         match self {
             Self::RecoverableStream {
@@ -199,8 +202,7 @@ impl std::fmt::Display for ChatError {
 
 /// 将 rig 原始流错误字符串分类为 [`ChatError`]。
 ///
-/// 分类策略基于错误文本的特征匹配（不依赖 rig 内部错误类型枚举，
-/// 因为 rig 的 `StreamingError` 通过 `format!` 转成字符串后丢失了类型信息）。
+/// Compatibility fallback for gateway errors without a typed status or code.
 ///
 /// # 分类规则
 ///
@@ -332,6 +334,73 @@ fn classify_stream_error(
     }
 }
 
+fn classify_prompt_error(
+    error: &PromptError,
+    accumulated_chars: usize,
+    chunk_count: u32,
+    tool_call_count: u32,
+) -> ChatError {
+    let raw = error.to_string();
+    let transport_reason = |status, code: Option<&str>, kind| match (status, code, kind) {
+        (Some(401 | 403), _, _) | (_, Some("authentication_error" | "permission_error"), _) => {
+            Some("auth")
+        }
+        (Some(429), _, _) | (_, Some("rate_limit_error"), _) => Some("rate_limit"),
+        (Some(400 | 404 | 422), _, _)
+        | (_, Some("invalid_request_error"), _)
+        | (_, _, ErrorKind::Request | ErrorKind::Url) => Some("provider_request"),
+        (Some(500..=599), _, _) | (_, _, ErrorKind::Http | ErrorKind::Timeout) => Some("network"),
+        _ => None,
+    };
+    let reason = match error {
+        PromptError::MaxTurns { .. } => Some("max_turns"),
+        PromptError::Cancelled { .. } => Some("cancelled"),
+        PromptError::OutputSchemaMismatch { .. } => Some("output_schema"),
+        PromptError::Provider(ProviderError::InvalidAuthentication(_)) => Some("auth"),
+        PromptError::Provider(ProviderError::Truncated) => {
+            return ChatError::RecoverableStream {
+                reason: "stream_truncated".into(),
+                original: raw,
+                accumulated_chars,
+                chunk_count,
+                tool_call_count,
+            };
+        }
+        PromptError::Provider(error) => transport_reason(
+            error
+                .provider_response_status()
+                .map(|status| status.as_u16()),
+            error
+                .provider_response()
+                .and_then(|response| response.machine_code())
+                .as_deref(),
+            error.kind(),
+        ),
+        PromptError::Report(report) => {
+            transport_reason(report.http_status, report.code.as_deref(), report.kind)
+        }
+        _ => None,
+    };
+    if let Some(reason) = reason {
+        return ChatError::Fatal {
+            reason: reason.into(),
+            original: raw,
+            accumulated_chars,
+            tool_call_count,
+        };
+    }
+    // Some Messages gateways still return an unstructured SSE error.
+    classify_stream_error(&raw, accumulated_chars, chunk_count, tool_call_count)
+}
+
+fn incomplete_finish_reason(finish: Option<&FinishReason>) -> Option<&'static str> {
+    match finish {
+        Some(FinishReason::Length) => Some("output_limit"),
+        Some(FinishReason::ContentFilter) => Some("content_filter"),
+        _ => None,
+    }
+}
+
 fn is_stepfun_provider(config: &AiConfig) -> bool {
     let base_url = config.base_url.to_ascii_lowercase();
     base_url.contains("stepfun")
@@ -344,8 +413,15 @@ fn is_stepfun_streaming_tool_parse_raw(lower_raw: &str) -> bool {
         && lower_raw.contains("tool_use")
 }
 
-fn should_retry_stepfun_non_streaming(config: &AiConfig, error: &ChatError) -> bool {
-    is_stepfun_provider(config) && error.reason() == "stepfun_stream_tool_parse"
+fn should_retry_stepfun_non_streaming(
+    config: &AiConfig,
+    error: &ChatError,
+    tool_execution_started: bool,
+) -> bool {
+    !tool_execution_started
+        && error.accumulated_chars() == 0
+        && is_stepfun_provider(config)
+        && error.reason() == "stepfun_stream_tool_parse"
 }
 
 const TOOL_FAILURE_STOP_PREFIX: &str = "tool_failure_stop:";
@@ -513,7 +589,7 @@ fn should_stop_after_tool_failure(
 
 /// 桌宠 AI Agent，封装 rig Agent 和运行时配置。
 ///
-/// 通过 `new()` 从 `AiConfig` + `PromptsConfig` 构建，内部注册了全部内置工具，
+/// 通过 `from_config()` 从 `AiConfig` + `PromptsConfig` 构建，内部注册了全部内置工具，
 /// 对外暴露 `chat`（一次性）和 `chat_stream`（流式）两个对话入口。
 pub struct PetAgent {
     pub agent: Agent,
@@ -521,16 +597,12 @@ pub struct PetAgent {
 }
 
 impl PetAgent {
-    /// 从配置文件构建 Agent：加载 AI 密钥、模型、提示词，注册全部工具。
-    pub fn new() -> Result<Self, String> {
-        let config = AiConfig::load()?;
+    /// 用本次请求取得的配置构建 Agent，并注册全部内置工具。
+    pub fn from_config(config: AiConfig) -> Result<Self, String> {
         let prompts = PromptsConfig::load();
         let preamble = build_agent_preamble(&prompts.agent.preamble);
 
-        let mut model = AnthropicConfig::new(config.api_key.as_str())
-            .with_base_url(&config.base_url)
-            .client()
-            .completion(config.model.as_str());
+        let mut model = completion_model(&config, &config.model)?;
         model.wire = model.wire.with_prompt_caching();
 
         let max_tokens = config.max_tokens();
@@ -560,26 +632,57 @@ impl PetAgent {
         Ok(Self { agent, config })
     }
 
-    /// 一次性对话（非流式），等待模型返回完整回复。
-    /// 适用于不需要实时显示中间结果的场景。
-    pub async fn chat(&self, message: &str) -> Result<String, ChatError> {
-        self.agent
+    /// One-shot reply used when a gateway cannot open its streaming response.
+    async fn chat_without_stream(
+        &self,
+        message: &str,
+        session_id: &str,
+    ) -> Result<String, ChatError> {
+        let response = self
+            .agent
             .prompt(message)
             .max_turns(MAX_AGENT_TURNS)
             .await
-            .map(|response| response.output())
-            .map_err(|e| {
-                let raw = e.to_string();
-                classify_stream_error(&raw, 0, 0, 0)
-            })
+            .map_err(|error| classify_prompt_error(&error, 0, 0, 0))?;
+        for call in response.completion_calls() {
+            self.record_completion_call(session_id, call, true);
+        }
+        if let Some(reason) = response
+            .completion_calls()
+            .last()
+            .and_then(|call| incomplete_finish_reason(call.finish_reason.as_ref()))
+        {
+            return Err(ChatError::Fatal {
+                reason: reason.into(),
+                original: reason.into(),
+                accumulated_chars: 0,
+                tool_call_count: 0,
+            });
+        }
+        Ok(response.output())
     }
 
-    /// 流式对话：文本和工具调用都通过结构化事件发出，返回累积的完整回复。
-    ///
-    /// 错误处理策略：
-    /// - 可恢复错误（如 SSE `[DONE]`）+ 已有累积文本 → 返回 `Ok(accumulated)` 而非报错
-    /// - 致命错误（网络、认证等）→ 返回 `Err(ChatError::Fatal)` 供调用方生成友好消息
-    /// - 每条错误都输出结构化诊断日志（session_id / error_kind / accumulated_chars 等）
+    fn record_completion_call(&self, session_id: &str, call: &CompletionCall, fallback: bool) {
+        // The completion event precedes later rounds, cancellation and finalization.
+        let usage = TokenUsage::from(&call.usage);
+        let accounting = if !call.usage.is_reported() {
+            "unknown"
+        } else if !call.usage.tokens_complete() {
+            "partial"
+        } else {
+            "reported"
+        };
+        let turn = if fallback { "fallback_turn" } else { "turn" };
+        debug!(%session_id, call_index = call.call_index, finish = ?call.finish_reason,
+            usage = accounting, "model completion");
+        record_token_usage(
+            &TokenRecord::new(session_id, TokenCategory::Chat, &self.config.model, usage)
+                .with_extra(format!("{turn}={};usage={accounting}", call.call_index + 1)),
+        );
+    }
+
+    /// Emit text and tool events as they arrive and return the final reply on a complete run.
+    /// An interrupted stream may already have emitted text for the UI to retain.
     #[instrument(skip(self, message, on_event), fields(msg_chars = message.chars().count()))]
     pub async fn chat_stream<F>(&self, message: &str, mut on_event: F) -> Result<String, ChatError>
     where
@@ -603,7 +706,9 @@ impl PetAgent {
                 response_chars = text.chars().count(),
                 "chat stream finished"
             ),
-            Err(error) => warn!(chat_id = %session_id, error = ?error, "chat stream failed"),
+            Err(error) => {
+                warn!(chat_id = %session_id, reason = error.reason(), "chat stream failed")
+            }
         }
         result
     }
@@ -626,7 +731,10 @@ impl PetAgent {
         let mut accumulated = String::new();
         let mut chunk_count = 0u32;
         let mut tool_call_count = 0u32;
-        let mut final_response_count = 0u32;
+        let started = std::time::Instant::now();
+        let mut saw_final_response = false;
+        let mut last_finish_reason = None;
+        let mut tool_execution_started = false;
         let mut writing_active = false;
         let mut last_failed_tool: Option<String> = None;
         let mut consecutive_tool_failures = 0usize;
@@ -642,6 +750,12 @@ impl PetAgent {
                         on_event(AgentStreamEvent::Status {
                             status: AgentStreamStatus::AiWriting,
                         });
+                    }
+                    if chunk_count == 0 {
+                        info!(
+                            first_text_ms = started.elapsed().as_millis() as u64,
+                            "first chat text"
+                        );
                     }
                     accumulated.push_str(&text);
                     trace!(chunk_chars = text.chars().count(), "text chunk");
@@ -666,39 +780,21 @@ impl PetAgent {
                         .push_back((event.clone(), std::time::Instant::now()));
                     on_event(AgentStreamEvent::Tool { event });
                 }
+                Ok(MultiTurnStreamItem::ToolExecutionStarted { .. }) => {
+                    tool_execution_started = true;
+                }
+                Ok(MultiTurnStreamItem::CompletionCall(call)) => {
+                    self.record_completion_call(&session_id, &call, false);
+                    last_finish_reason = call.finish_reason;
+                }
                 Ok(MultiTurnStreamItem::FinalResponse(res)) => {
-                    final_response_count += 1;
-                    let usage = TokenUsage::from(res.usage());
-                    record_token_usage(
-                        &TokenRecord::new(
-                            session_id.clone(),
-                            TokenCategory::Chat,
-                            self.config.model.clone(),
-                            usage.clone(),
-                        )
-                        .with_extra(format!("turn={final_response_count}")),
-                    );
-
-                    // 兜底：某些 provider 可能在 FinalResponse 中才暴露完整文本，
-                    // 或 multi-turn 末轮的文本仅出现在此处。安全追加（去重）。
+                    saw_final_response = true;
+                    // Some providers emit text only in the final response.
                     let final_text = res.output();
                     if !final_text.is_empty() && !accumulated.ends_with(&final_text) {
-                        info!(
-                            final_text_chars = final_text.len(),
-                            "appending final response text"
-                        );
                         accumulated.push_str(&final_text);
+                        on_event(AgentStreamEvent::Text { text: final_text });
                     }
-
-                    info!(
-                        chars = final_text.len(),
-                        input_tokens = usage.input_tokens,
-                        output_tokens = usage.output_tokens,
-                        total_tokens = usage.total_tokens,
-                        cache_read_tokens = usage.cache_read_tokens,
-                        cache_write_tokens = usage.cache_write_tokens,
-                        "final response"
-                    );
                 }
                 Ok(MultiTurnStreamItem::ToolResult { tool_result }) => {
                     writing_active = false;
@@ -736,54 +832,36 @@ impl PetAgent {
                 }
                 Ok(_) => {}
                 Err(e) => {
-                    let error_str = e.to_string();
                     let acc_chars = accumulated.chars().count();
-
-                    // 分类错误
                     let classified =
-                        classify_stream_error(&error_str, acc_chars, chunk_count, tool_call_count);
+                        classify_prompt_error(&e, acc_chars, chunk_count, tool_call_count);
 
                     // 结构化诊断日志（每条错误都记录，方便后续复盘）
                     warn!(
                         session_id = %session_id,
                         model = %self.config.model,
-                        base_url = %self.config.base_url,
                         max_tokens = self.config.max_tokens(),
                         error_kind = %classified.short_kind(),
                         error_reason = %match &classified {
                             ChatError::RecoverableStream { reason, .. } | ChatError::Fatal { reason, .. } => reason.as_str(),
                         },
-                        error_original = %crate::logging::log_preview(&error_str, 1000),
                         accumulated_chars = acc_chars,
                         chunk_count,
                         tool_call_count,
-                        final_response_count,
                         "chat stream error"
                     );
 
-                    // 可恢复错误 + 有累积文本 → 返回已有内容而非报错
-                    if classified.is_recoverable() && !accumulated.is_empty() {
-                        info!(
-                            recovered_chars = acc_chars,
-                            reason = %match &classified {
-                                ChatError::RecoverableStream { reason, .. } => reason.as_str(),
-                                _ => unreachable!(),
-                            },
-                            "recovering from stream error, returning accumulated text"
-                        );
-                        return Ok(accumulated);
-                    }
-
-                    // 致命错误或无累积文本 → 返回分类后的结构化错误
-                    if accumulated.is_empty()
-                        && should_retry_stepfun_non_streaming(&self.config, &classified)
-                    {
+                    if should_retry_stepfun_non_streaming(
+                        &self.config,
+                        &classified,
+                        tool_execution_started,
+                    ) {
                         info!(
                             session_id = %session_id,
                             reason = %classified.reason(),
                             "retrying StepFun chat without streaming"
                         );
-                        match self.chat(message).await {
+                        match self.chat_without_stream(message, &session_id).await {
                             Ok(reply) => {
                                 if !reply.is_empty() {
                                     on_event(AgentStreamEvent::Status {
@@ -817,11 +895,27 @@ impl PetAgent {
                 }
             }
         }
+        let accumulated_chars = accumulated.chars().count();
+        if let Some(reason) = incomplete_finish_reason(last_finish_reason.as_ref()) {
+            return Err(ChatError::Fatal {
+                reason: reason.into(),
+                original: reason.into(),
+                accumulated_chars,
+                tool_call_count,
+            });
+        }
+        if !saw_final_response {
+            return Err(ChatError::RecoverableStream {
+                reason: "stream_truncated".into(),
+                original: "stream ended without a final response".into(),
+                accumulated_chars,
+                chunk_count,
+                tool_call_count,
+            });
+        }
         info!(
             chunk_count,
-            tool_call_count,
-            chars = accumulated.chars().count(),
-            "stream complete"
+            tool_call_count, accumulated_chars, "stream complete"
         );
         Ok(accumulated)
     }
@@ -1240,19 +1334,14 @@ mod tests {
             .mount(&server)
             .await;
 
-        let config = AiConfig {
-            api_key: "test-key".into(),
-            base_url: server.uri(),
-            model: "claude-sonnet-4-6".into(),
-        };
-        let http = rig::rig_reqwest::reqwest::Client::builder()
-            .no_proxy()
-            .build()
-            .unwrap();
-        let client = AnthropicConfig::new(config.api_key.as_str())
-            .with_base_url(&config.base_url)
-            .connect(rig::http_client::ReqwestClient::from(http));
-        let agent = rig::agent::AgentBuilder::new(client.completion(config.model.as_str()))
+        let config = AiConfig::new(
+            "test-key",
+            server.uri(),
+            Some("claude-sonnet-4-6".into()),
+            None,
+        );
+        let model = completion_model(&config, &config.model).unwrap();
+        let agent = rig::agent::AgentBuilder::new(model)
             .max_tokens(128)
             .add_hook(PermissionHook)
             .tool(NeverRunShellTool)
@@ -1286,6 +1375,55 @@ mod tests {
         assert_eq!(tool_result["type"], "tool_result");
         assert_eq!(tool_result["tool_use_id"], "toolu_test");
         assert!(tool_result["content"].to_string().contains(reason));
+    }
+
+    #[tokio::test]
+    async fn output_limit_preserves_streamed_text_and_reports_incomplete() {
+        use serde_json::json;
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let frames = [
+            json!({"type": "message_start", "message": {
+                "id": "msg_limited", "type": "message", "role": "assistant",
+                "model": "test-model", "content": [], "stop_reason": null,
+                "usage": {"input_tokens": 9, "output_tokens": 0}
+            }}),
+            json!({"type": "content_block_start", "index": 0, "content_block": {"type":"text","text":""}}),
+            json!({"type": "content_block_delta", "index": 0, "delta": {"type":"text_delta","text":"Partial reply"}}),
+            json!({"type": "content_block_stop", "index": 0}),
+            json!({"type": "message_delta", "delta": {"stop_reason":"max_tokens"}, "usage":{"output_tokens":3}}),
+            json!({"type": "message_stop"}),
+        ];
+        let stream: String = frames
+            .iter()
+            .map(|event| {
+                format!(
+                    "event: {}\ndata: {event}\n\n",
+                    event["type"].as_str().unwrap()
+                )
+            })
+            .collect();
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(stream, "text/event-stream"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let config = AiConfig::new("test-key", server.uri(), Some("test-model".into()), Some(3));
+        let pet = PetAgent::from_config(config).unwrap();
+        let mut text = String::new();
+        let error = pet
+            .chat_stream("verify truncation", |event| {
+                if let AgentStreamEvent::Text { text: delta } = event {
+                    text.push_str(&delta);
+                }
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(error.reason(), "output_limit");
+        assert_eq!(error.accumulated_chars(), "Partial reply".len());
+        assert_eq!(text, "Partial reply");
     }
 
     #[test]
@@ -1361,11 +1499,7 @@ mod tests {
     }
 
     fn test_config(base_url: &str, model: &str) -> AiConfig {
-        AiConfig {
-            api_key: "sk-test".into(),
-            base_url: base_url.into(),
-            model: model.into(),
-        }
+        AiConfig::new("sk-test", base_url, Some(model.into()), None)
     }
 
     fn stepfun_streaming_tool_error() -> &'static str {
@@ -1387,8 +1521,11 @@ mod tests {
         let stepfun = test_config("https://api.stepfun.com/step_plan", "step-3.7-flash");
         let anthropic = test_config("https://api.anthropic.com", "claude-sonnet-4-20250514");
 
-        assert!(should_retry_stepfun_non_streaming(&stepfun, &error));
-        assert!(!should_retry_stepfun_non_streaming(&anthropic, &error));
+        assert!(should_retry_stepfun_non_streaming(&stepfun, &error, false));
+        assert!(!should_retry_stepfun_non_streaming(&stepfun, &error, true));
+        assert!(!should_retry_stepfun_non_streaming(
+            &anthropic, &error, false
+        ));
     }
 
     #[test]
@@ -1397,7 +1534,7 @@ mod tests {
         let stepfun = test_config("https://api.stepfun.com/step_plan", "step-3.7-flash");
 
         assert_eq!(error.reason(), "sse_parse");
-        assert!(!should_retry_stepfun_non_streaming(&stepfun, &error));
+        assert!(!should_retry_stepfun_non_streaming(&stepfun, &error, false));
     }
 
     #[test]
@@ -1629,6 +1766,24 @@ data: [DONE]"#;
             }
             other => panic!("expected RecoverableStream, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn typed_max_turns_and_status_errors_keep_the_correct_category() {
+        let error = PromptError::MaxTurns {
+            max_turns: MAX_AGENT_TURNS,
+            chat_history: Vec::new(),
+            prompt: rig::message::Message::user("test"),
+        };
+        assert_eq!(classify_prompt_error(&error, 0, 0, 0).reason(), "max_turns");
+
+        let mut report =
+            rig::error::ErrorReport::new(ErrorKind::ProviderResponse, "unstructured details");
+        report.http_status = Some(429);
+        assert_eq!(
+            classify_prompt_error(&PromptError::Report(report), 0, 0, 0).reason(),
+            "rate_limit"
+        );
     }
 
     #[test]

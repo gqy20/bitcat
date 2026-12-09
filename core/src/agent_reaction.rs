@@ -5,12 +5,12 @@
 //! The model owns semantic judgment; Rust only validates fields, truncates lengths, and falls back deterministically.
 
 use crate::ai_config::AiConfig;
+use crate::ai_connection::completion_model;
 use crate::pet_event::PetMood;
 use crate::token_tracker::{
     TokenCategory, TokenRecord, TokenUsage, new_session_id, record_token_usage,
 };
 use rig::extractor::ExtractorBuilder;
-use rig::providers::anthropic::AnthropicConfig;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use tracing::{debug, warn};
@@ -192,14 +192,7 @@ pub async fn extract_agent_reaction(
     ai_reply: &str,
     tool_events: &[String],
 ) -> Result<AgentReaction, String> {
-    let http_client = rig::rig_reqwest::reqwest::Client::builder()
-        .no_proxy()
-        .build()
-        .map_err(|e| format!("failed to create HTTP client: {e}"))?;
-    let model = AnthropicConfig::new(ai_config.api_key.as_str())
-        .with_base_url(&ai_config.base_url)
-        .connect(rig::http_client::ReqwestClient::from(http_client))
-        .completion(ai_config.model.as_str());
+    let model = completion_model(ai_config, ai_config.model.as_str())?;
     let extractor = ExtractorBuilder::<AgentReaction>::new(model)
         .append_preamble(REACTION_PREAMBLE)
         .max_tokens(1024)
