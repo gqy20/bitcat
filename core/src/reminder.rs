@@ -18,6 +18,9 @@ const MAX_TITLE_CHARS: usize = 80;
 const MAX_MESSAGE_CHARS: usize = 280;
 const MIN_INTERVAL_MINUTES: u32 = 1;
 const MAX_INTERVAL_MINUTES: u32 = 60 * 24 * 365;
+/// How far a one-shot clock time may lie in the past when it is created.
+/// A model reads the clock, answers, and calls the tool within the same minute.
+const PAST_TIME_TOLERANCE: ChronoDuration = ChronoDuration::minutes(1);
 /// How long a one-shot reminder waits before it re-notifies the user.
 const PENDING_ACK_RETRY_MINUTES: i64 = 1;
 
@@ -674,7 +677,18 @@ fn compute_next_fire_at(
     now: DateTime<Local>,
 ) -> Result<DateTime<Local>, String> {
     match schedule {
-        ReminderSchedule::Once { at } => parse_local_datetime(at),
+        ReminderSchedule::Once { at } => {
+            let fire_at = parse_local_datetime(at)?;
+            // A time that already passed would fire on the next scheduler scan,
+            // so the model has to confirm the intended day with the user instead.
+            if fire_at + PAST_TIME_TOLERANCE < now {
+                return Err(format!(
+                    "the time \"{at}\" is already in the past; it is now {}. Ask the user whether they mean a later time today or another day",
+                    now.format("%Y-%m-%d %H:%M")
+                ));
+            }
+            Ok(fire_at)
+        }
         ReminderSchedule::Interval { every_minutes } => {
             Ok(now + ChronoDuration::minutes(*every_minutes as i64))
         }
@@ -966,6 +980,32 @@ mod tests {
 
         assert!(matches!(reminder.schedule, ReminderSchedule::Once { .. }));
         assert!(reminder.next_fire_at.contains("10:03:00"));
+    }
+
+    #[test]
+    fn once_reminder_rejects_a_clock_time_that_already_passed() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("reminders.json");
+        let create = |at: &str| CreateReminderArgs {
+            title: "喝水".into(),
+            message: None,
+            schedule_kind: CreateReminderKind::Once,
+            at: Some(at.into()),
+            delay_minutes: None,
+            interval_minutes: None,
+            daily_time: None,
+        };
+
+        let error =
+            create_reminder_in_path(&path, &create("2026-05-21 09:30"), fixed_now()).unwrap_err();
+        assert!(error.contains("already in the past"), "{error}");
+        assert!(error.contains("it is now 2026-05-21 10:00"), "{error}");
+        assert!(!path.exists());
+
+        // Inside the tolerance the user may still mean "now".
+        create_reminder_in_path(&path, &create("2026-05-21 09:59:30"), fixed_now()).unwrap();
+        create_reminder_in_path(&path, &create("2026-05-21 10:05"), fixed_now()).unwrap();
+        assert_eq!(load_reminders_from_path(&path).unwrap().len(), 2);
     }
 
     #[test]

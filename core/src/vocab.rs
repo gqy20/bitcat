@@ -45,10 +45,17 @@ pub struct VocabEntry {
 }
 
 /// Snake-specific payload embedded in `GameDef`.
+///
+/// The scalar fields keep the same defaults as [`VocabPack`]: the agent policy
+/// tells the model that `answer_count` defaults to 4, so the schema must not
+/// require what the policy calls optional.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct SnakeVocabConfig {
+    #[serde(default = "default_mode")]
     pub mode: String,
+    #[serde(default = "default_answer_count")]
     pub answer_count: u32,
+    #[serde(default = "default_target_correct")]
     pub target_correct: u32,
     pub entries: Vec<VocabEntry>,
 }
@@ -190,6 +197,15 @@ mod tests {
         assert!(pack.entries.len() >= 12);
         assert_eq!(pack.mode, "meaning_choice");
         assert_eq!(pack.answer_count, 4);
+    }
+
+    #[test]
+    fn snake_vocab_config_defaults_match_the_policy() {
+        let config: SnakeVocabConfig =
+            serde_json::from_value(serde_json::json!({"entries": []})).unwrap();
+        assert_eq!(config.mode, "meaning_choice");
+        assert_eq!(config.answer_count, 4);
+        assert_eq!(config.target_correct, default_target_correct());
     }
 
     #[test]

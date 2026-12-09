@@ -80,13 +80,9 @@ pub struct LaunchArgs {
     /// 工作目录。
     #[serde(default)]
     pub workdir: String,
-    /// 是否在新终端窗口中打开。
-    #[serde(default = "default_terminal")]
+    /// 是否在新终端窗口中打开。带界面的程序保持 false；只有命令行程序才设为 true。
+    #[serde(default)]
     pub terminal: bool,
-}
-
-fn default_terminal() -> bool {
-    true
 }
 
 /// `shell` 工具参数：要执行的 PowerShell 命令。
@@ -248,7 +244,27 @@ pub fn execute_launch(args: &LaunchArgs) -> ToolResult {
         &terminal_name,
     ) {
         Ok(()) => ToolResult::ok(format!("已启动: {} {}", args.program, args.args)),
-        Err(e) => ToolResult::err(e),
+        Err(e) => {
+            debug!(error = %e, "AI 启动程序失败");
+            ToolResult::err(format!(
+                "The program was NOT started: {}. Tell the user, in their language, that it could not be started and why; never say it was opened.",
+                launch_failure_reason(&e)
+            ))
+        }
+    }
+}
+
+/// Why a launch failed, phrased for the model; the raw text may carry an OS error code.
+fn launch_failure_reason(error: &str) -> &'static str {
+    let lower = error.to_ascii_lowercase();
+    if lower.contains("os error 2") || lower.contains("os error 3") {
+        "the program was not found under that name or path"
+    } else if lower.contains("os error 5") {
+        "the system denied starting it"
+    } else if lower.contains("os error 193") || lower.contains("os error 1260") {
+        "it is not an app that can be started directly"
+    } else {
+        "the system could not start it"
     }
 }
 
@@ -307,7 +323,23 @@ pub fn execute_read_file(args: &ReadFileArgs) -> ToolResult {
                 ToolResult::ok(content)
             }
         }
-        Err(e) => ToolResult::err(format!("读取文件失败: {e}")),
+        Err(e) => {
+            debug!(path = %args.path, error = %e, "read_file failed");
+            ToolResult::err(format!(
+                "The file was NOT read because {}. Tell the user, in their language, that the file could not be read and why; do not describe, summarize, or invent its content.",
+                file_read_failure_reason(&e)
+            ))
+        }
+    }
+}
+
+/// Why a file could not be read, phrased for the model without the OS error code.
+fn file_read_failure_reason(error: &std::io::Error) -> &'static str {
+    match error.kind() {
+        std::io::ErrorKind::NotFound => "it does not exist",
+        std::io::ErrorKind::PermissionDenied => "access to it is denied",
+        std::io::ErrorKind::InvalidData => "it is not a text file",
+        _ => "the system refused to read it",
     }
 }
 
@@ -338,13 +370,20 @@ pub fn execute_recent_screenshots(
         Some(d) => d.to_path_buf(),
         None => match ensure_today_dir() {
             Ok(d) => d,
-            Err(e) => return ToolResult::err(format!("获取截图目录失败: {e}")),
+            Err(e) => {
+                debug!(error = %e, "recent_screenshots directory failed");
+                return ToolResult::err(
+                    "Screen records could NOT be read. Tell the user, in their language, that you cannot see recent screen activity right now; do not guess what they were doing.",
+                );
+            }
         },
     };
 
     let records = list_recent_analyses(&dir, count);
     if records.is_empty() {
-        return ToolResult::ok("暂无截图分析记录");
+        return ToolResult::ok(
+            "暂无截图分析记录。 Tell the user, in their language, that you have no screen records; do not guess what they were doing.",
+        );
     }
 
     let mut lines = Vec::with_capacity(records.len() + 1);
@@ -403,7 +442,12 @@ pub fn execute_search_memory(args: &SearchMemoryArgs, store: &LongTermMemory) ->
 pub fn execute_search_memory_live(args: &SearchMemoryArgs) -> ToolResult {
     match LongTermMemory::load_checked() {
         Ok(store) => execute_search_memory(args, &store),
-        Err(e) => ToolResult::err(format!("failed to load long-term memory: {e}")),
+        Err(e) => {
+            debug!(error = %e, "search_memory could not load the store");
+            ToolResult::err(
+                "Saved memories could NOT be searched because the local memory file cannot be read right now. Tell the user, in their language, that you cannot check saved memories at the moment; do not guess what was remembered.",
+            )
+        }
     }
 }
 
@@ -453,7 +497,12 @@ pub fn execute_remember(args: &RememberArgs) -> ToolResult {
         }
     }) {
         Ok((_, result)) => result,
-        Err(e) => ToolResult::err(format!("failed to remember long-term memory: {e}")),
+        Err(e) => {
+            debug!(error = %e, "remember could not update the store");
+            ToolResult::err(
+                "The note was NOT saved because the local memory file cannot be updated right now. Tell the user, in their language, that it was not saved; never claim you will remember it.",
+            )
+        }
     }
 }
 
@@ -616,7 +665,9 @@ pub fn execute_hotkey(args: &HotkeyArgs) -> ToolResult {
     let key_refs: Vec<&str> = args.keys.iter().map(|s| s.as_str()).collect();
     match crate::hotkey::trigger_hotkey(&key_refs, args.hold) {
         Ok(()) => ToolResult::ok(format!("已发送快捷键: {}", args.keys.join("+"))),
-        Err(e) => ToolResult::err(e),
+        Err(e) => ToolResult::err(format!(
+            "The shortcut was NOT sent: {e}. Tell the user, in their language, that the keys were not pressed; never say they were."
+        )),
     }
 }
 
@@ -632,7 +683,9 @@ pub fn execute_clipboard(_args: &ClipboardArgs) -> ToolResult {
             let truncated = truncate_chars(&text, MAX_OUTPUT_CHARS);
             ToolResult::ok(truncated)
         }
-        None => ToolResult::err("剪贴板无内容或无法读取"),
+        None => ToolResult::err(
+            "The clipboard has no text to read. Tell the user, in their language, that nothing could be read; do not guess its content.",
+        ),
     }
 }
 
@@ -648,7 +701,9 @@ pub fn execute_foreground(args: &ForegroundArgs) -> ToolResult {
     info!(hwnd = args.hwnd, "tool: force_foreground");
     match crate::hotkey::force_foreground(args.hwnd) {
         Ok(()) => ToolResult::ok("窗口已置顶"),
-        Err(e) => ToolResult::err(e),
+        Err(e) => ToolResult::err(format!(
+            "The window was NOT brought to the front: {e}. Tell the user, in their language, that the window did not switch; never say it did."
+        )),
     }
 }
 
@@ -686,20 +741,25 @@ pub fn execute_perform_dance(args: &PerformDanceArgs) -> ToolResult {
         "AI 编排并播放舞蹈"
     );
 
-    let def = DanceDef {
-        name: args.name.clone(),
-        loop_: args.loop_,
-        steps: args.steps.clone(),
+    let def = match dance_def_from_args(args) {
+        Ok(def) => def,
+        Err(e) => {
+            return ToolResult::err(format!(
+                "The dance was NOT performed because its definition is invalid: {e}. Correct the arguments and retry. Tell the user, in their language, only that the dance did not start."
+            ));
+        }
     };
-
-    if let Err(e) = crate::dance::validate_dance_def(&def) {
-        return ToolResult::err(format!("舞蹈定义无效: {e}"));
-    }
 
     let path = match crate::dance::save_dance(&def) {
         Ok(path) => path,
-        Err(e) => return ToolResult::err(format!("保存舞蹈失败: {e}")),
+        Err(e) => {
+            debug!(error = %e, "perform_dance could not save the definition");
+            return ToolResult::err(
+                "The dance was NOT performed because it could not be saved on this device. Tell the user, in their language, that the dance did not start.",
+            );
+        }
     };
+    debug!(path = %path.display(), "perform_dance saved the definition");
 
     let req = crate::dance::PlayDanceRequest {
         name: def.name.clone(),
@@ -709,17 +769,28 @@ pub fn execute_perform_dance(args: &PerformDanceArgs) -> ToolResult {
 
     match crate::dance::request_play_dance(req) {
         Ok(()) => ToolResult::ok(format!(
-            "已编排并播放舞蹈「{}」({} 步, {}ms)，保存在 {}",
+            "已编排并播放舞蹈「{}」({} 步, {}ms)",
             def.name,
             def.steps.len(),
-            def.total_duration_ms(),
-            path.display()
+            def.total_duration_ms()
         )),
-        Err(e) => ToolResult::err(format!(
-            "舞蹈已保存但触发播放失败: {e}。文件位置: {}",
-            path.display()
-        )),
+        Err(e) => {
+            debug!(error = %e, "perform_dance could not start playback");
+            ToolResult::err(
+                "The dance was saved but NOT played because the pet did not accept it. Tell the user, in their language, that the dance did not play.",
+            )
+        }
     }
+}
+
+/// The dance an agent request describes, checked by the rules every saved dance follows.
+pub(crate) fn dance_def_from_args(args: &PerformDanceArgs) -> Result<DanceDef, String> {
+    let def = DanceDef {
+        name: args.name.clone(),
+        loop_: args.loop_,
+        steps: args.steps.clone(),
+    };
+    crate::dance::validate_dance_def(&def).map(|_| def)
 }
 
 // ---- play_dance 工具 ----
@@ -761,7 +832,11 @@ pub fn execute_play_dance(args: &PlayDanceArgs) -> ToolResult {
 
     // 先确认舞蹈文件存在且能反序列化，避免发了事件前端却拿不到定义
     if let Err(e) = crate::dance::load_dance(&args.name) {
-        return ToolResult::err(format!("舞蹈「{}」不存在或无法加载: {}", args.name, e));
+        debug!(name = %args.name, error = %e, "play_dance could not load the dance");
+        return ToolResult::err(format!(
+            "The dance was NOT played because no saved dance is named \"{}\". Tell the user, in their language, that it did not play; you may offer to perform a new dance instead.",
+            args.name
+        ));
     }
 
     let req = crate::dance::PlayDanceRequest {
@@ -780,7 +855,12 @@ pub fn execute_play_dance(args: &PlayDanceArgs) -> ToolResult {
             };
             ToolResult::ok(format!("已触发播放舞蹈「{}」（{}）", args.name, hint))
         }
-        Err(e) => ToolResult::err(format!("触发播放失败: {e}")),
+        Err(e) => {
+            debug!(error = %e, "play_dance request failed");
+            ToolResult::err(
+                "The dance was NOT played because the pet did not accept the request. Tell the user, in their language, that it did not play.",
+            )
+        }
     }
 }
 
@@ -790,7 +870,11 @@ pub fn execute_start_game(args: &StartGameArgs) -> ToolResult {
 
     let game_def = match build_start_game_def(args) {
         Ok(def) => def,
-        Err(e) => return ToolResult::err(e),
+        Err(e) => {
+            return ToolResult::err(format!(
+                "The game was NOT started because {e}. Correct the arguments and retry only when the user's request already gives the answer; otherwise ask the user. Tell them, in their language, that the game did not start; never say it is running."
+            ));
+        }
     };
     let req = StartGameRequest {
         kind: args.kind,
@@ -801,11 +885,17 @@ pub fn execute_start_game(args: &StartGameArgs) -> ToolResult {
             "已请求启动游戏: {}",
             start_game_kind_label(args.kind)
         )),
-        Err(e) => ToolResult::err(format!("启动游戏失败: {e}")),
+        Err(e) => {
+            debug!(error = %e, "start_game request failed");
+            ToolResult::err(
+                "The game was NOT started because the game window did not accept the request. Tell the user, in their language, that it did not start; never say it is running.",
+            )
+        }
     }
 }
 
-fn build_start_game_def(args: &StartGameArgs) -> Result<Option<GameDef>, String> {
+/// The game definition an agent request describes, validated like a saved one.
+pub(crate) fn build_start_game_def(args: &StartGameArgs) -> Result<Option<GameDef>, String> {
     let Some(vocab) = args.vocab_pack.clone() else {
         if args
             .title
@@ -879,7 +969,10 @@ mod tests {
         assert_eq!(args.program, "calc");
         assert!(args.args.is_empty());
         assert!(args.workdir.is_empty());
-        assert!(args.terminal); // default is true
+        assert!(
+            !args.terminal,
+            "apps with a window start directly by default"
+        );
     }
 
     #[test]
@@ -960,6 +1053,36 @@ mod tests {
         };
         let result = execute_read_file(&args);
         assert!(!result.success);
+        assert!(result.output.contains("it does not exist"));
+        assert!(
+            result
+                .output
+                .contains("do not describe, summarize, or invent")
+        );
+    }
+
+    #[test]
+    fn failure_reasons_name_the_cause_without_system_details() {
+        assert_eq!(
+            launch_failure_reason("启动失败: 系统找不到指定的文件。 (os error 2)"),
+            "the program was not found under that name or path"
+        );
+        assert_eq!(
+            launch_failure_reason("启动失败: 拒绝访问。 (os error 5)"),
+            "the system denied starting it"
+        );
+        assert_eq!(
+            launch_failure_reason("启动失败: 其它 (os error 999)"),
+            "the system could not start it"
+        );
+        assert_eq!(
+            file_read_failure_reason(&std::io::Error::from(std::io::ErrorKind::NotFound)),
+            "it does not exist"
+        );
+        assert_eq!(
+            file_read_failure_reason(&std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
+            "access to it is denied"
+        );
     }
 
     #[test]
@@ -1320,7 +1443,7 @@ mod tests {
         };
         let result = execute_perform_dance(&args);
         assert!(!result.success);
-        assert!(result.output.contains("无效"));
+        assert!(result.output.contains("NOT performed"));
     }
 
     // ---- play_dance 工具测试 ----
@@ -1404,6 +1527,6 @@ mod tests {
         };
         let result = execute_play_dance(&args);
         assert!(!result.success);
-        assert!(result.output.contains("不存在"));
+        assert!(result.output.contains("NOT played"));
     }
 }

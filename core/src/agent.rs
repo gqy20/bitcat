@@ -1089,8 +1089,8 @@ impl ToolSpec {
 
 const LAUNCH_TOOL: ToolSpec = ToolSpec {
     name: "launch_program",
-    description: "启动一个程序或应用",
-    guidance: &[],
+    description: "启动一个程序或应用。带界面的程序（记事本、浏览器、计算器等）直接启动，不要传 terminal=true；只有需要在终端窗口里运行的命令行程序才设 terminal=true。",
+    guidance: &["带界面的程序直接启动，terminal 保持 false；只有命令行程序才在终端里打开"],
 };
 const SHELL_TOOL: ToolSpec = ToolSpec {
     name: "shell",
@@ -2886,6 +2886,55 @@ data: [DONE]"#;
         assert!(required.iter().any(|v| v == "kind"));
     }
 
+    #[test]
+    fn vocab_pack_defaults_match_the_policy() {
+        use serde_json::json;
+
+        let entries: Vec<Value> = (0..4)
+            .map(|n| {
+                json!({
+                    "id": format!("word{n}"),
+                    "term": format!("word{n}"),
+                    "meaning": format!("释义{n}"),
+                    "distractors": ["其它释义"]
+                })
+            })
+            .collect();
+        let args: tools::StartGameArgs = serde_json::from_value(json!({
+            "kind": "snake",
+            "vocab_pack": {"entries": entries}
+        }))
+        .unwrap();
+        tools::build_start_game_def(&args).unwrap();
+        let vocab = args.vocab_pack.as_ref().unwrap();
+        assert_eq!(vocab.answer_count, 4);
+        assert_eq!(vocab.target_correct, 12);
+        assert!(build_tool_guide_prompt().contains("answer_count 默认 4"));
+
+        // The schema must not require what the policy calls optional.
+        fn requires(field: &str, value: &Value) -> bool {
+            match value {
+                Value::Object(map) => {
+                    map.get("required").is_some_and(|required| {
+                        required
+                            .as_array()
+                            .is_some_and(|items| items.iter().any(|item| item == field))
+                    }) || map.values().any(|child| requires(field, child))
+                }
+                Value::Array(items) => items.iter().any(|child| requires(field, child)),
+                _ => false,
+            }
+        }
+        let schema = tool_schema::<tools::StartGameArgs>();
+        assert!(!requires(
+            "answer_count",
+            &schema["properties"]["vocab_pack"]
+        ));
+        assert!(!requires(
+            "target_correct",
+            &schema["properties"]["vocab_pack"]
+        ));
+    }
     #[tokio::test]
     async fn test_tool_call_launch() {
         let (program, args) = if cfg!(windows) {
