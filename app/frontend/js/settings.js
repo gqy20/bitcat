@@ -75,7 +75,7 @@ async function mockInvoke(command, args = {}) {
     const previous = mockConnectionAi || { has_effective_key: true, has_saved_key: false };
     mockConnectionAi = {
       overlay: { base_url: draft.base_url, model: draft.model, max_tokens: draft.max_tokens },
-      effective: { base_url: draft.base_url, model: draft.model, max_tokens: draft.max_tokens || 256000 },
+      effective: { base_url: draft.base_url, model: draft.model, max_tokens: draft.max_tokens || 8192 },
       has_effective_key: draft.api_key ? true : draft.clear_saved_key ? !previous.has_saved_key : previous.has_effective_key,
       has_saved_key: draft.clear_saved_key ? false : !!draft.api_key || previous.has_saved_key,
     };
@@ -87,8 +87,8 @@ async function mockInvoke(command, args = {}) {
         overlay: {},
         effective: {
           base_url: "https://api.anthropic.com",
-          model: "claude-sonnet-4-20250514",
-          max_tokens: 256000,
+          model: "claude-sonnet-5-5",
+          max_tokens: 8192,
         },
         has_effective_key: true,
       },

@@ -9,11 +9,11 @@
 //! 存储模式为全量追加，上下文构建时按 [`ScreenSummaryConfig`] 截取最近条目。
 
 use crate::ai_config::AiConfig;
+use crate::ai_connection::completion_model;
 use crate::token_tracker::{
     TokenCategory, TokenRecord, TokenUsage, new_session_id, record_token_usage,
 };
 use rig::extractor::ExtractorBuilder;
-use rig::providers::anthropic::AnthropicConfig;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -311,14 +311,7 @@ pub async fn generate_summary(
         "开始生成屏幕摘要"
     );
 
-    let http_client = rig::rig_reqwest::reqwest::Client::builder()
-        .no_proxy()
-        .build()
-        .map_err(|e| format!("创建摘要 HTTP 客户端失败: {e}"))?;
-    let model = AnthropicConfig::new(ai_config.api_key.as_str())
-        .with_base_url(&ai_config.base_url)
-        .connect(rig::http_client::ReqwestClient::from(http_client))
-        .completion(ai_config.model.as_str());
+    let model = completion_model(ai_config, ai_config.model.as_str())?;
     let extractor = ExtractorBuilder::<StructuredSummary>::new(model)
         .append_preamble(&config.prompt)
         .max_tokens(1024)
@@ -558,11 +551,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let ai_config = AiConfig {
-            api_key: "test-key".into(),
-            base_url: server.uri(),
-            model: "test-model".into(),
-        };
+        let ai_config = AiConfig::new("test-key", server.uri(), Some("test-model".into()), None);
 
         let config = ScreenSummaryConfig::default();
         let descriptions = vec![
@@ -581,11 +570,12 @@ mod tests {
 
     #[tokio::test]
     async fn test_generate_summary_empty_descriptions() {
-        let ai_config = AiConfig {
-            api_key: "test".into(),
-            base_url: "https://api.anthropic.com".into(),
-            model: "test".into(),
-        };
+        let ai_config = AiConfig::new(
+            "test",
+            "https://api.anthropic.com",
+            Some("test".into()),
+            None,
+        );
         let config = ScreenSummaryConfig::default();
         let result = generate_summary(&[], &config, &ai_config).await;
         assert!(result.is_err());
@@ -602,11 +592,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let ai_config = AiConfig {
-            api_key: "test-key".into(),
-            base_url: server.uri(),
-            model: "test-model".into(),
-        };
+        let ai_config = AiConfig::new("test-key", server.uri(), Some("test-model".into()), None);
 
         let config = ScreenSummaryConfig::default();
         let descriptions = vec!["some description".to_string()];

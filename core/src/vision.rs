@@ -8,10 +8,10 @@
 //! 并调用本模块的 [`analyze_screenshot`] 完成 API 交互，结果经
 //! [`screen_summary`](crate::screen_summary) 聚合后注入 AI prompt 上下文。
 
+use crate::ai_connection::completion_model;
 use rig::completion::Message;
 use rig::extractor::ExtractorBuilder;
 use rig::message::{ImageDetail, ImageMediaType, UserContent};
-use rig::providers::anthropic::AnthropicConfig;
 use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize};
 
@@ -274,14 +274,7 @@ pub async fn analyze_screenshot(
         "视觉分析请求"
     );
 
-    let http_client = rig::rig_reqwest::reqwest::Client::builder()
-        .no_proxy()
-        .build()
-        .map_err(|e| format!("创建视觉 HTTP 客户端失败: {e}"))?;
-    let completion = AnthropicConfig::new(config.api_key.as_str())
-        .with_base_url(&config.base_url)
-        .connect(rig::http_client::ReqwestClient::from(http_client))
-        .completion(model);
+    let completion = completion_model(config, model)?;
     let extractor = ExtractorBuilder::<VisionAnalysis>::new(completion)
         .append_preamble(&prompt)
         .max_tokens(vision_config.vision_max_tokens.unwrap_or(1024) as u64)
@@ -429,54 +422,69 @@ mod wiremock_tests {
     use wiremock::matchers::method;
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
+    #[rstest::rstest]
+    #[case("test-model", false)]
+    #[case(crate::ai_config::DEFAULT_MODEL, true)]
     #[tokio::test]
-    async fn test_vision_api_success() {
+    async fn test_vision_api_success(#[case] model: &str, #[case] native: bool) {
         let server = MockServer::start().await;
+        let analysis = json!({
+            "description": "VS Code 编辑器",
+            "apps": ["VS Code"],
+            "state": {"kind":"working","app":"VS Code"},
+            "text_readable": true,
+            "confidence": 0.9,
+            "confirmed_text": ["VS Code"],
+            "uncertain_text": [],
+            "inferred_activity": ["写代码"],
+            "risk_flags": []
+        });
+        let (stop_reason, content) = if native {
+            (
+                "end_turn",
+                json!({"type": "text", "text": analysis.to_string()}),
+            )
+        } else {
+            (
+                "tool_use",
+                json!({"type": "tool_use", "id": "toolu_test", "name": "submit", "input": analysis}),
+            )
+        };
         Mock::given(method("POST"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "type": "message",
-                "id": "msg_test",
-                "model": "test-model",
-                "role": "assistant",
-                "stop_reason": "tool_use",
-                "stop_sequence": null,
-                "usage": {
-                    "input_tokens": 21,
-                    "output_tokens": 9
-                },
-                "content": [{
-                    "type": "tool_use",
-                    "id": "toolu_test",
-                    "name": "submit",
-                    "input": {
-                        "description":"VS Code 编辑器",
-                        "apps":["VS Code"],
-                        "state":{"kind":"working","app":"VS Code"},
-                        "text_readable":true,
-                        "confidence":0.9,
-                        "confirmed_text":["VS Code"],
-                        "uncertain_text":[],
-                        "inferred_activity":["写代码"],
-                        "risk_flags":[]
-                    }
-                }]
+                "type": "message", "id": "msg_test", "model": model, "role": "assistant",
+                "stop_reason": stop_reason, "stop_sequence": null,
+                "usage": {"input_tokens": 21, "output_tokens": 9},
+                "content": [content]
             })))
+            .expect(1)
             .mount(&server)
             .await;
 
-        let ai_config = AiConfig {
-            api_key: "test-key".into(),
-            base_url: server.uri(),
-            model: "test-model".into(),
-        };
-        let vision_config = VisionConfig::default();
-        let prompt_config = VisionPromptConfig::default();
-        let result =
-            analyze_screenshot(&ai_config, &vision_config, &prompt_config, "AA==", 1).await;
-        let analysis = result.unwrap();
-        assert_eq!(analysis.description, "VS Code 编辑器");
-        assert_eq!(analysis.apps, vec!["VS Code"]);
-        assert_eq!(analysis.confirmed_text, vec!["VS Code"]);
+        let ai_config = AiConfig::new("test-key", server.uri(), Some(model.into()), None);
+        let result = analyze_screenshot(
+            &ai_config,
+            &VisionConfig::default(),
+            &VisionPromptConfig::default(),
+            "AA==",
+            1,
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.description, "VS Code 编辑器");
+        assert_eq!(result.confirmed_text, vec!["VS Code"]);
+
+        let requests = server.received_requests().await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
+        assert_eq!(body["model"], model);
+        assert_eq!(body["max_tokens"], 1024);
+        assert_eq!(body["messages"][0]["content"][1]["type"], "image");
+        if native {
+            assert!(body.get("tool_choice").is_none());
+            assert_eq!(body["output_config"]["format"]["type"], "json_schema");
+        } else {
+            assert_eq!(body["tool_choice"]["type"], "any");
+        }
     }
 
     #[tokio::test]
@@ -489,11 +497,7 @@ mod wiremock_tests {
             .mount(&server)
             .await;
 
-        let ai_config = AiConfig {
-            api_key: "key".into(),
-            base_url: server.uri(),
-            model: "test-model".into(),
-        };
+        let ai_config = AiConfig::new("key", server.uri(), Some("test-model".into()), None);
         let vision_config = VisionConfig::default();
         let prompt_config = VisionPromptConfig::default();
         let result =

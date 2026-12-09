@@ -514,11 +514,7 @@ mod tests {
                 source: ChatSource::Text,
             },
             reply: "当前回复".into(),
-            config: AiConfig {
-                api_key: "test".into(),
-                base_url: "http://localhost".into(),
-                model: "test".into(),
-            },
+            config: AiConfig::new("test", "http://localhost", Some("test".into()), None),
             tool_summaries: Vec::new(),
             max_entries: 0,
             completed_at: Instant::now(),
