@@ -11,7 +11,7 @@
 # 环境要求: cmake, $env:CMAKE_POLICY_VERSION_MINIMUM="3.5"（SDL2 编译）
 
 .PHONY: build release dist dist-upx test test-core test-app test-fast nextest run check clippy clean \
-        install-hooks test-live-reminders \
+        install-hooks test-live-reminders test-live-tools \
         py-test all
 
 export CMAKE_POLICY_VERSION_MINIMUM = 3.5
@@ -78,6 +78,10 @@ test-fast:
 # BITCAT_LIVE_MODELS 逗号分隔模型，BITCAT_LIVE_REPEATS 每个模型跑几轮。
 test-live-reminders:
 	cargo run -p xtask -- test-live-reminders
+
+# 真实模型选工具验收：桌面类工具用记录型替身，不碰桌面。
+test-live-tools:
+	cargo run -p xtask -- test-live-tools
 
 nextest: test
 

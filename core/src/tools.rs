@@ -813,7 +813,7 @@ pub struct PlayDanceArgs {
 pub struct StartGameArgs {
     /// 内置游戏类型。
     pub kind: StartGameKind,
-    /// Optional title override. For AI-built snake vocabulary rounds, keep it short.
+    /// Optional title for the game window. Keep it short.
     #[serde(default)]
     pub title: Option<String>,
     /// Optional AI-built vocabulary pack. Only valid when `kind` is `snake`.
@@ -897,14 +897,19 @@ pub fn execute_start_game(args: &StartGameArgs) -> ToolResult {
 /// The game definition an agent request describes, validated like a saved one.
 pub(crate) fn build_start_game_def(args: &StartGameArgs) -> Result<Option<GameDef>, String> {
     let Some(vocab) = args.vocab_pack.clone() else {
-        if args
+        // A title alone renames the built-in game; without one the app starts its default.
+        let Some(title) = args
             .title
-            .as_ref()
-            .is_some_and(|title| !title.trim().is_empty())
-        {
-            return Err("title override requires vocab_pack for snake games".into());
-        }
-        return Ok(None);
+            .as_deref()
+            .map(trim_title)
+            .filter(|title| !title.is_empty())
+        else {
+            return Ok(None);
+        };
+        let mut def = default_game_def(args.kind);
+        def.title = title;
+        validate_game_def(&def)?;
+        return Ok(Some(def));
     };
     if args.kind != StartGameKind::Snake {
         return Err("vocab_pack is only supported for snake".into());
@@ -928,6 +933,20 @@ pub(crate) fn build_start_game_def(args: &StartGameArgs) -> Result<Option<GameDe
     def.snake_vocab = Some(vocab);
     validate_game_def(&def)?;
     Ok(Some(def))
+}
+
+/// The built-in definition of a game kind, before any agent customization.
+fn default_game_def(kind: StartGameKind) -> GameDef {
+    match kind {
+        StartGameKind::Snake => GameDef::default_snake(),
+        StartGameKind::Memory => GameDef::default_memory(),
+        StartGameKind::Catch => GameDef::default_catch(),
+        StartGameKind::Battle => GameDef::default_battle(),
+        StartGameKind::Gomoku => GameDef::default_gomoku(),
+        StartGameKind::Arena => GameDef::default_arena(),
+        StartGameKind::Beads => GameDef::default_beads(),
+        StartGameKind::Invasion => GameDef::default_invasion(),
+    }
 }
 
 fn trim_title(title: &str) -> String {
@@ -1501,6 +1520,26 @@ mod tests {
         let def = build_start_game_def(&args).unwrap().unwrap();
         assert_eq!(def.title, "编程词汇");
         assert_eq!(def.snake_vocab.unwrap().target_correct, 3);
+    }
+
+    #[test]
+    fn build_start_game_def_renames_a_builtin_game_from_a_title_alone() {
+        let args = StartGameArgs {
+            kind: StartGameKind::Memory,
+            title: Some(" 记忆挑战 ".into()),
+            vocab_pack: None,
+        };
+        let def = build_start_game_def(&args).unwrap().unwrap();
+        assert_eq!(def.title, "记忆挑战");
+        assert_eq!(def.game_type, crate::minigame::MinigameType::Memory);
+        assert!(def.snake_vocab.is_none());
+
+        let plain = StartGameArgs {
+            kind: StartGameKind::Memory,
+            title: Some("  ".into()),
+            vocab_pack: None,
+        };
+        assert!(build_start_game_def(&plain).unwrap().is_none());
     }
 
     #[test]

@@ -51,6 +51,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tracing::{debug, info, instrument, trace, warn};
 
+#[cfg(test)]
+mod selection_acceptance;
+
 /// AI Agent 多轮工具调用的最大回合数。
 ///
 /// rig 0.40 起 `max_turns` 计的是**总模型调用数**（含首轮、工具续轮和重试），
@@ -1115,7 +1118,10 @@ const RECENT_SCREENSHOTS_TOOL: ToolSpec = ToolSpec {
 const SEARCH_MEMORY_TOOL: ToolSpec = ToolSpec {
     name: "search_memory",
     description: "Search grep-first long-term memory with text, tags, source, and importance filters.",
-    guidance: &[],
+    guidance: &[
+        "用户问你记不记得、喜欢什么或说过什么时先检索再回答，没查过不要说没有记录",
+        "没有匹配时用 source=\"remember_tool\" 不带 query 再查一次，列出用户明确让你记住的事",
+    ],
 };
 const REMEMBER_TOOL: ToolSpec = ToolSpec {
     name: "remember",
@@ -1133,8 +1139,10 @@ const CREATE_REMINDER_TOOL: ToolSpec = ToolSpec {
     name: "create_reminder",
     description: CREATE_REMINDER_DESC,
     guidance: &[
+        "只有用户明确要求提醒时才创建；用户只是提到某个时间或安排时，先问一句要不要提醒",
         "几分钟/几小时后提醒我：schedule_kind=once，delay_minutes 用数字",
         "相对时间的提醒不必先调用 get_time，直接用 delay_minutes 创建",
+        "“今天/明天/周几”这类日期先调用 get_time 核对，不要自己推算",
         "今天/明天/十点/晚上十点提醒我：schedule_kind=once，at=\"YYYY-MM-DD HH:MM\"",
         "每天十点提醒我：schedule_kind=daily，daily_time=\"HH:MM\"",
         "每隔 N 分钟提醒我：schedule_kind=interval，interval_minutes 用数字",
@@ -1641,7 +1649,7 @@ mod tests {
     }
 
     /// `BITCAT_LIVE_MODELS` is a comma-separated list; without it the configured model runs.
-    fn live_models(default_model: &str) -> Vec<String> {
+    pub(super) fn live_models(default_model: &str) -> Vec<String> {
         let listed = std::env::var("BITCAT_LIVE_MODELS")
             .unwrap_or_default()
             .split(',')
@@ -1656,7 +1664,7 @@ mod tests {
     }
 
     /// `BITCAT_LIVE_REPEATS` runs every model several times; defaults to one round.
-    fn live_repeats() -> usize {
+    pub(super) fn live_repeats() -> usize {
         std::env::var("BITCAT_LIVE_REPEATS")
             .ok()
             .and_then(|value| value.parse().ok())
