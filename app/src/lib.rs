@@ -218,6 +218,8 @@ pub fn run() {
             settings::cmd_snooze_reminder,
             settings::cmd_settings_save_ai,
             settings::cmd_settings_test_ai,
+            settings::cmd_settings_discover_ai_gateways,
+            settings::cmd_settings_list_ai_models,
             settings::cmd_settings_save_actions,
             settings::cmd_settings_save_prompts,
             settings::cmd_settings_save_user,

@@ -15,6 +15,7 @@
 use crate::commands::SharedWindowState;
 use bitcat_core::action::{ActionConfig, ActionDef, Defaults};
 use bitcat_core::ai_connection::{ConnectionCheck, ConnectionDraft, ConnectionStatus};
+use bitcat_core::ai_gateways::{self, CatalogModel, GatewayChoice};
 use bitcat_core::app_settings::{
     AgentWatchSettings, AiOverride, AppSettings, AppearanceSettings, PermissionSettings,
     QuietHours, StorageSettings,
@@ -482,28 +483,29 @@ pub async fn cmd_settings_load() -> Result<SettingsSnapshot, String> {
     let overlay = AppSettings::load();
 
     // AI effective：尝试加载，失败则用默认占位
-    let (effective, has_key) = match bitcat_core::ai_config::AiConfig::load() {
-        Ok(cfg) => {
-            let mt = cfg.max_tokens();
-            let has_key = !cfg.api_key.is_empty();
-            (
+    let (effective, has_key) =
+        match bitcat_core::ai_config::AiConfig::load_with_override(&overlay.ai) {
+            Ok(cfg) => {
+                let mt = cfg.max_tokens();
+                let has_key = !cfg.api_key.is_empty();
+                (
+                    AiEffective {
+                        base_url: cfg.base_url,
+                        model: cfg.model,
+                        max_tokens: mt,
+                    },
+                    has_key,
+                )
+            }
+            Err(_) => (
                 AiEffective {
-                    base_url: cfg.base_url,
-                    model: cfg.model,
-                    max_tokens: mt,
+                    base_url: bitcat_core::ai_config::DEFAULT_BASE_URL.into(),
+                    model: bitcat_core::ai_config::DEFAULT_MODEL.into(),
+                    max_tokens: bitcat_core::ai_config::DEFAULT_CHAT_OUTPUT_TOKENS,
                 },
-                has_key,
-            )
-        }
-        Err(_) => (
-            AiEffective {
-                base_url: bitcat_core::ai_config::DEFAULT_BASE_URL.into(),
-                model: bitcat_core::ai_config::DEFAULT_MODEL.into(),
-                max_tokens: bitcat_core::ai_config::DEFAULT_CHAT_OUTPUT_TOKENS,
-            },
-            false,
-        ),
-    };
+                false,
+            ),
+        };
 
     // actions / prompts: fall back to built-in defaults when local config is invalid.
     let action_cfg = ActionConfig::load("config/actions.yml").unwrap_or_else(|e| {
@@ -1017,6 +1019,25 @@ pub async fn cmd_settings_save_ai(payload: ConnectionDraft) -> Result<(), String
     settings.save()?;
     info!("[settings] AI connection saved");
     Ok(())
+}
+
+/// Discover connection choices without exposing any credential to the frontend.
+#[tauri::command]
+pub async fn cmd_settings_discover_ai_gateways() -> Vec<GatewayChoice> {
+    ai_gateways::discover_gateways().await
+}
+
+/// Read the selected service's public model metadata using the draft connection.
+#[tauri::command]
+pub async fn cmd_settings_list_ai_models(
+    payload: ConnectionDraft,
+) -> Result<Vec<CatalogModel>, ConnectionStatus> {
+    let draft = payload
+        .apply_to(&AppSettings::load().ai)
+        .map_err(|_| ConnectionStatus::InvalidConfig)?;
+    let config = bitcat_core::ai_config::AiConfig::load_with_override(&draft)
+        .map_err(|_| ConnectionStatus::MissingKey)?;
+    ai_gateways::list_models(&config).await
 }
 
 /// Check the current draft without saving it or sending any user conversation context.

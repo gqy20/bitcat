@@ -42,6 +42,7 @@ pub mod agent_reaction;
 pub mod agent_session;
 pub mod ai_config;
 pub mod ai_connection;
+pub mod ai_gateways;
 pub mod app_settings;
 pub mod bridge;
 pub mod camera_observation;

@@ -694,6 +694,80 @@ describe('AI connection draft lifecycle', () => {
     dom.window.close();
   });
 
+  it('discovers Magpie, lists its routes, and applies the chosen model to the draft', async () => {
+    const calls = [];
+    const { dom, helpers } = connectionPage(async (command, args) => {
+      calls.push([command, args]);
+      if (command === 'cmd_settings_discover_ai_gateways') return [
+        { key_source: 'magpie', base_url: 'http://127.0.0.1:3425', model: 'auto/default[1m]' },
+        { key_source: 'claude_code', base_url: 'https://relay.example.com/anthropic', model: 'route/default' },
+      ];
+      return [{ id: 'group/fast', label: 'Fast', channel: 'routing' }];
+    });
+    const $ = id => dom.window.document.getElementById(id);
+    await $('ai-edit').onclick();
+    expect([...$('ai-provider').options].map(option => option.value))
+      .toEqual(['official', 'custom', 'magpie', 'claude_code']);
+    expect(helpers.getDirty().ai).toBe(false);
+    $('ai-key').value = 'unsaved-official-key';
+    $('ai-provider').value = 'magpie';
+    await $('ai-provider').onchange();
+    expect(calls[1]).toEqual(['cmd_settings_list_ai_models', { payload: expect.objectContaining({
+      key_source: 'magpie', base_url: 'http://127.0.0.1:3425', api_key: null,
+    }) }]);
+    expect($('ai-model').value).toBe('auto/default[1m]');
+    expect($('ai-model-catalog').querySelector('optgroup').label).toBe('routing');
+    $('ai-model-catalog').value = 'group/fast';
+    $('ai-model-catalog').onchange();
+    expect(helpers.collectConnectionDraft().model).toBe('group/fast');
+    expect(helpers.getDirty().ai).toBe(true);
+
+    const saved = ai();
+    saved.overlay = { ...helpers.collectConnectionDraft() };
+    helpers.setSnapshot({ ai: saved });
+    helpers.renderAi(saved);
+    $('ai-provider').value = 'official';
+    $('ai-provider').onchange();
+    $('ai-provider').value = 'magpie';
+    await $('ai-provider').onchange();
+    expect($('ai-model').value).toBe('group/fast');
+    dom.window.close();
+  });
+
+  it('discards a stale catalog response after switching to a new service address', async () => {
+    let resolveCatalog;
+    const { dom } = connectionPage(command => {
+      if (command === 'cmd_settings_list_ai_models') {
+        return new Promise(resolve => { resolveCatalog = resolve; });
+      }
+      return Promise.resolve([]);
+    });
+    const $ = id => dom.window.document.getElementById(id);
+    $('ai-provider').value = 'custom';
+    $('ai-provider').onchange();
+    $('ai-baseurl').value = 'https://old.example.com';
+    const pending = $('ai-list-models').onclick();
+    $('ai-baseurl').value = 'https://new.example.com';
+    $('ai-baseurl').oninput();
+    $('ai-model').value = 'new/custom-model';
+    $('ai-model').oninput();
+    resolveCatalog([{ id: 'old/model' }]);
+    await pending;
+    expect($('ai-model').value).toBe('new/custom-model');
+    expect($('ai-model-catalog').classList.contains('hidden')).toBe(true);
+    expect($('ai-list-models').disabled).toBe(false);
+    dom.window.close();
+  });
+
+  it('keeps manual input when the service does not list models', async () => {
+    const { dom, helpers } = connectionPage(async () => { throw 'model_unavailable'; });
+    const $ = id => dom.window.document.getElementById(id);
+    await $('ai-list-models').onclick();
+    expect($('ai-catalog-status').textContent).toContain('可以直接填写模型名称');
+    expect(helpers.collectConnectionDraft().model).toBe('saved-model');
+    dom.window.close();
+  });
+
   it('saves only the connection and retains another section’s unsaved edits', async () => {
     const calls = [];
     const { dom, helpers } = connectionPage(async (command, args) => {

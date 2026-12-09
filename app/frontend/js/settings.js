@@ -47,6 +47,11 @@ let SNAPSHOT = null;
 let connectionRevision = 0;
 let connectionBusy = false;
 let clearSavedKey = false;
+const AI_OFFICIAL_URL = "https://api.anthropic.com";
+const GATEWAY_LABELS = new Map([["magpie", "本机 Magpie"], ["claude_code", "Claude Code 的中转服务"]]);
+const discoveredGateways = new Map();
+let discoveryPending = false;
+let catalogRevision = 0;
 let mockConnectionAi = null;
 // 浏览器预览用的连接器安装状态；ZCode 和 pi 初始未接入，便于预览「修复」按钮。
 const mockConnectorInstalled = { claude_code: true, codex: true, zcode: false, pi: false, opencode: true };
@@ -70,11 +75,13 @@ async function mockInvoke(command, args = {}) {
   if (command === "cmd_settings_test_ai") {
     return { status: "preview_only", elapsed_ms: 0 };
   }
+  if (command === "cmd_settings_discover_ai_gateways") return [];
+  if (command === "cmd_settings_list_ai_models") throw "preview_only";
   if (command === "cmd_settings_save_ai") {
     const draft = args.payload;
     const previous = mockConnectionAi || { has_effective_key: true, has_saved_key: false };
     mockConnectionAi = {
-      overlay: { base_url: draft.base_url, model: draft.model, max_tokens: draft.max_tokens },
+      overlay: { base_url: draft.base_url, model: draft.model, max_tokens: draft.max_tokens, key_source: draft.key_source },
       effective: { base_url: draft.base_url, model: draft.model, max_tokens: draft.max_tokens || 8192 },
       has_effective_key: draft.api_key ? true : draft.clear_saved_key ? !previous.has_saved_key : previous.has_effective_key,
       has_saved_key: draft.clear_saved_key ? false : !!draft.api_key || previous.has_saved_key,
@@ -558,6 +565,9 @@ function switchTab(name) {
     loadMemoryReview();
   } else if (name === "cost") {
     loadTokenStats();
+    if ($("connection-editor") && !$("connection-editor").classList.contains("hidden")) {
+      discoverAiGateways();
+    }
   } else if (name === "companion") {
     loadReminders();
     loadPointsState();
@@ -637,12 +647,127 @@ function setConnectionStatus(state, text, detail = "") {
   $("ai-test-result").dataset.state = state;
 }
 
+function savedConnectionMode(ai) {
+  const source = ai.overlay.key_source;
+  if (GATEWAY_LABELS.has(source)) return source;
+  const base = ai.overlay.base_url || ai.effective.base_url;
+  return /^https:\/\/api\.anthropic\.com(?:\/v1(?:\/messages)?)?\/?$/.test(base) ? "official" : "custom";
+}
+
+function draftServiceUrl() {
+  return $("ai-provider").value === "official" ? AI_OFFICIAL_URL : $("ai-baseurl").value.trim();
+}
+
+function refreshGatewayOptions(mode) {
+  const select = $("ai-provider");
+  for (const [value, label] of GATEWAY_LABELS) {
+    const existing = Array.from(select.options).find(option => option.value === value);
+    const choice = discoveredGateways.get(value);
+    if (choice || value === mode || value === SNAPSHOT?.ai?.overlay?.key_source) {
+      if (!existing) select.add(new Option(label, value));
+    } else if (existing) {
+      existing.remove();
+    }
+  }
+  select.value = mode;
+}
+
+async function discoverAiGateways() {
+  if (discoveryPending) return;
+  discoveryPending = true;
+  try {
+    const choices = await invoke("cmd_settings_discover_ai_gateways");
+    discoveredGateways.clear();
+    for (const choice of choices || []) {
+      if (GATEWAY_LABELS.has(choice.key_source)) discoveredGateways.set(choice.key_source, choice);
+    }
+    refreshGatewayOptions($("ai-provider").value);
+  } catch {
+    // The manual connection editor remains usable when discovery fails.
+  } finally {
+    discoveryPending = false;
+  }
+}
+
+function clearModelCatalog() {
+  catalogRevision += 1;
+  const catalog = $("ai-model-catalog");
+  catalog.replaceChildren();
+  catalog.classList.add("hidden");
+  $("ai-list-models").disabled = false;
+  $("ai-catalog-status").textContent = "";
+}
+
+function renderModelCatalog(models) {
+  const catalog = $("ai-model-catalog");
+  catalog.replaceChildren(new Option("从服务列表选择模型", ""));
+  const groups = new Map();
+  for (const model of models) {
+    let container = catalog;
+    if (model.channel) {
+      if (!groups.has(model.channel)) {
+        const group = document.createElement("optgroup");
+        group.label = model.channel;
+        groups.set(model.channel, group);
+        catalog.append(group);
+      }
+      container = groups.get(model.channel);
+    }
+    const label = model.label && model.label !== model.id ? model.label + " · " + model.id : model.id;
+    container.append(new Option(label, model.id));
+  }
+  catalog.value = $("ai-model").value;
+  if (catalog.selectedIndex < 0) catalog.selectedIndex = 0;
+  catalog.classList.toggle("hidden", models.length === 0);
+}
+
+async function loadAiModels() {
+  if (connectionBusy) return;
+  clearModelCatalog();
+  let payload;
+  const status = $("ai-catalog-status");
+  try { payload = collectConnectionDraft(false); }
+  catch (error) { status.textContent = error.message; return; }
+  const revision = catalogRevision;
+  $("ai-list-models").disabled = true;
+  status.textContent = "正在读取可用模型…";
+  try {
+    const models = await invoke("cmd_settings_list_ai_models", { payload });
+    if (revision !== catalogRevision) return;
+    renderModelCatalog(models);
+    status.textContent = models.length ? "选择列表里的模型，或直接填写模型名称。" : "服务没有列出可用模型，可以直接填写名称。";
+  } catch (error) {
+    if (revision !== catalogRevision) return;
+    const unavailable = error === "model_unavailable" || error === "invalid_response";
+    status.textContent = unavailable
+      ? "这个服务没有提供可用的模型列表，可以直接填写模型名称。"
+      : (CONNECTION_RESULTS[error] || CONNECTION_RESULTS.service_error)[2];
+  } finally {
+    if (revision === catalogRevision) $("ai-list-models").disabled = false;
+  }
+}
+
+function sameService(first, second) {
+  const root = base => new URL(base).href.replace(/\/+$/, "").replace(/(?:\/v1\/messages|\/messages|\/v1)$/, "");
+  try { return root(first) === root(second); }
+  catch { return false; }
+}
+
 function updateConnectionKeyState() {
-  const saved = !!SNAPSHOT?.ai?.has_saved_key;
+  const current = SNAPSHOT?.ai;
+  const mode = $("ai-provider").value;
+  const gateway = GATEWAY_LABELS.has(mode);
+  const savedBase = current?.overlay.api_key_base_url ?? (current?.overlay.base_url || current?.effective.base_url);
+  const saved = !gateway && current?.has_saved_key && sameService(draftServiceUrl(), savedBase);
+  const inherited = !gateway && current && mode === savedConnectionMode(current) && current.has_effective_key
+    && sameService(draftServiceUrl(), current.overlay.base_url || current.effective.base_url);
+  $("ai-manual-key").classList.toggle("hidden", gateway);
+  $("ai-gateway-address").textContent = gateway ? draftServiceUrl() : "";
+  $("ai-gateway-address").classList.toggle("hidden", !gateway);
   $("ai-clear-key").hidden = !saved;
   $("ai-clear-key").textContent = clearSavedKey ? "保留本机密钥" : "移除本机密钥";
   $("ai-clear-note").classList.toggle("hidden", !clearSavedKey);
-  $("ai-key-current").textContent = clearSavedKey ? "待移除" : saved ? "已保存在本机" : SNAPSHOT?.ai?.has_effective_key ? "使用外部配置" : "尚未配置";
+  $("ai-key-current").textContent = clearSavedKey ? "待移除" : saved ? "已保存在本机" : inherited ? "使用外部配置" : "尚未配置";
 }
 
 function invalidateConnection() {
@@ -657,6 +782,7 @@ function invalidateConnection() {
 function renderAi(ai) {
   connectionRevision += 1;
   clearSavedKey = false;
+  clearModelCatalog();
   const eff = ai.effective;
   $("ai-key").value = "";
   $("ai-key").type = "password";
@@ -665,10 +791,10 @@ function renderAi(ai) {
   $("ai-model").value = ai.overlay.model || eff.model || "";
   $("ai-maxtokens").value = ai.overlay.max_tokens ?? "";
   $("ai-maxtokens-current").textContent = `当前上限 ${formatNumber(eff.max_tokens)}`;
-  const official = /^https:\/\/api\.anthropic\.com(?:\/v1(?:\/messages)?)?\/?$/.test($("ai-baseurl").value);
-  $("ai-provider").value = official ? "official" : "custom";
-  $("ai-custom-endpoint").classList.toggle("hidden", official);
-  $("ai-service-name").textContent = official ? "Anthropic" : "自定义兼容服务";
+  const mode = savedConnectionMode(ai);
+  refreshGatewayOptions(mode);
+  $("ai-custom-endpoint").classList.toggle("hidden", mode !== "custom");
+  $("ai-service-name").textContent = GATEWAY_LABELS.get(mode) || (mode === "official" ? "Anthropic" : "自定义兼容服务");
   $("ai-current-model").textContent = eff.model || "尚未选择模型";
   $("ai-current-model").title = eff.model || "";
   updateConnectionKeyState();
@@ -685,28 +811,39 @@ function renderAi(ai) {
 
   ["ai-key", "ai-baseurl", "ai-model", "ai-maxtokens"].forEach(id => {
     $(id).oninput = () => {
-      if (id === "ai-key" && $(id).value) { clearSavedKey = false; updateConnectionKeyState(); }
+      if (id === "ai-key" || id === "ai-baseurl") {
+        if (id === "ai-baseurl" || $(id).value) clearSavedKey = false;
+        updateConnectionKeyState();
+        clearModelCatalog();
+      }
+      if (id === "ai-model") {
+        const catalog = $("ai-model-catalog");
+        catalog.value = $(id).value;
+        if (catalog.selectedIndex < 0) catalog.selectedIndex = 0;
+      }
       invalidateConnection();
     };
   });
 }
 
-function collectConnectionDraft() {
-  const base = $("ai-provider").value === "official" ? "https://api.anthropic.com" : $("ai-baseurl").value.trim();
+function collectConnectionDraft(requireModel = true) {
+  const source = $("ai-provider").value;
+  const base = draftServiceUrl();
   let url;
   try { url = new URL(base); } catch { throw new Error("服务地址不完整，请填写完整的 http 或 https 地址。"); }
   if (!["https:", "http:"].includes(url.protocol) || url.username || url.password || url.search || url.hash) {
     throw new Error("服务地址无效，请去掉密钥、查询参数或其他多余内容。");
   }
   const model = $("ai-model").value.trim();
-  if (!model) throw new Error("还没有选择模型，请填写服务商提供的模型 ID。");
+  if (requireModel && !model) throw new Error("还没有选择模型，请从列表选择或填写模型名称。");
   const key = $("ai-key").value;
   if (key && !key.trim()) throw new Error("密钥不能只含空格，请重新粘贴。");
   const rawLimit = $("ai-maxtokens").value;
   const limit = rawLimit === "" ? null : Number(rawLimit);
   if (limit !== null && (!Number.isSafeInteger(limit) || limit < 1)) throw new Error("回复长度上限必须是正整数，或留空使用默认值。");
   return { api_key: key.trim() || null, clear_saved_key: clearSavedKey,
-    base_url: base, model, max_tokens: limit };
+    base_url: base, model: model || null, max_tokens: limit,
+    key_source: GATEWAY_LABELS.has(source) ? source : null };
 }
 
 const CONNECTION_RESULTS = {
@@ -783,17 +920,47 @@ async function saveAiConnection(apply = true) {
 }
 
 function bindConnection() {
-  $("ai-edit").onclick = () => { setConnectionEditor(true); $("ai-provider").focus(); };
+  $("ai-edit").onclick = async () => {
+    const mode = $("ai-provider").value;
+    setConnectionEditor(true);
+    $("ai-provider").focus();
+    await discoverAiGateways();
+    if (mode === $("ai-provider").value && GATEWAY_LABELS.has(mode)
+      && !$("connection-editor").classList.contains("hidden")) await loadAiModels();
+  };
   $("ai-provider").onchange = () => {
-    const official = $("ai-provider").value === "official";
-    $("ai-custom-endpoint").classList.toggle("hidden", official);
-    if (!official && $("ai-baseurl").value === "https://api.anthropic.com") $("ai-baseurl").value = "";
+    const mode = $("ai-provider").value;
+    const saved = SNAPSHOT.ai;
+    const isSavedMode = mode === savedConnectionMode(saved);
+    const choice = discoveredGateways.get(mode);
+    $("ai-custom-endpoint").classList.toggle("hidden", mode !== "custom");
+    $("ai-key").value = "";
+    clearSavedKey = false;
+    const savedBase = saved.overlay.base_url || saved.effective.base_url;
+    const savedModel = saved.overlay.model || saved.effective.model;
+    const priorKeyBase = saved.overlay.api_key_base_url;
+    const priorCustomBase = priorKeyBase && !sameService(priorKeyBase, AI_OFFICIAL_URL) ? priorKeyBase : "";
+    $("ai-baseurl").value = mode === "official" ? AI_OFFICIAL_URL
+      : choice?.base_url || (isSavedMode ? savedBase : priorCustomBase);
+    $("ai-model").value = isSavedMode ? savedModel : choice?.model || "";
+    $("ai-maxtokens").value = isSavedMode ? saved.overlay.max_tokens ?? "" : "";
+    updateConnectionKeyState();
+    clearModelCatalog();
     invalidateConnection();
+    if (choice) return loadAiModels();
   };
   $("ai-clear-key").onclick = () => {
     clearSavedKey = !clearSavedKey;
     $("ai-key").value = "";
     updateConnectionKeyState();
+    clearModelCatalog();
+    invalidateConnection();
+  };
+  $("ai-list-models").onclick = loadAiModels;
+  $("ai-model-catalog").onchange = () => {
+    const model = $("ai-model-catalog").value;
+    if (!model) return;
+    $("ai-model").value = model;
     invalidateConnection();
   };
   $("ai-cancel").onclick = () => { renderAi(SNAPSHOT.ai); clearDirty("ai"); setConnectionEditor(false); };

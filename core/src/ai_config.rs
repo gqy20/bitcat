@@ -7,6 +7,8 @@
 //! built-in defaults.
 //! Known GLM context hints inherited from a CLI are removed from the wire model id.
 
+use crate::ai_connection::{messages_url, same_service};
+use crate::app_settings::{AiKeySource, AiOverride};
 use rig::providers::anthropic::AnthropicConfig;
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -19,6 +21,7 @@ pub const DEFAULT_BASE_URL: &str = "https://api.anthropic.com";
 pub const DEFAULT_MODEL: &str = "claude-sonnet-5-5";
 /// BitCat's default per-call output budget, below the provider's model limit.
 pub const DEFAULT_CHAT_OUTPUT_TOKENS: u64 = 8_192;
+pub(crate) const MAGPIE_APP_KEY: &str = "magpie-bitcat";
 const LEGACY_GATEWAY_MODEL: &str = "claude-sonnet-4-20250514";
 
 /// Effective AI connection and output budget captured for one configuration.
@@ -90,57 +93,132 @@ impl AiConfig {
     }
 
     /// Resolve a settings draft with the same read-only fallback sources, without saving it.
-    pub fn load_with_override(overlay: &crate::app_settings::AiOverride) -> Result<Self, String> {
-        let exe_env = load_exe_env().unwrap_or_default();
-        let claude = load_claude_env().unwrap_or_default();
+    pub fn load_with_override(overlay: &AiOverride) -> Result<Self, String> {
+        let exe = load_exe_env().unwrap_or_default();
+        let claude = load_claude_settings().unwrap_or_default();
+        let process = EnvSection::from_process();
+        let base_url = effective_base(overlay, &exe, &claude.env, &process);
+        let api_key = saved_key_for(overlay, &base_url)
+            .cloned()
+            .or_else(|| inherited_key(overlay.key_source, &base_url, &exe, &claude.env, &process))
+            .ok_or_else(|| "当前 AI 服务没有可用密钥，请检查连接设置。".to_string())?;
 
-        let api_key = overlay
-            .api_key
-            .clone()
-            .filter(|s| !s.is_empty())
-            .or_else(|| exe_env.ANTHROPIC_AUTH_TOKEN.clone())
-            .or_else(|| exe_env.ANTHROPIC_API_KEY.clone())
-            .or_else(|| claude.ANTHROPIC_AUTH_TOKEN.clone())
-            .or_else(|| claude.ANTHROPIC_API_KEY.clone())
-            .or_else(|| non_empty_env("ANTHROPIC_API_KEY"))
-            .or_else(|| non_empty_env("ANTHROPIC_AUTH_TOKEN"))
-            .ok_or_else(|| {
-                String::from(
-                    "未找到 API key（设置页 / exe .env / ~/.claude/settings.json / 系统环境变量均为空）",
-                )
-            })?;
-
-        let base_url = overlay
-            .base_url
-            .clone()
-            .filter(|s| !s.is_empty())
-            .or_else(|| exe_env.ANTHROPIC_BASE_URL.clone())
-            .or_else(|| claude.ANTHROPIC_BASE_URL.clone())
-            .or_else(|| non_empty_env("ANTHROPIC_BASE_URL"))
-            .unwrap_or_else(|| DEFAULT_BASE_URL.into());
-
-        let model = overlay
-            .model
-            .clone()
-            .filter(|s| !s.is_empty())
-            .or_else(|| exe_env.ANTHROPIC_MODEL.clone())
-            .or_else(|| claude.ANTHROPIC_MODEL.clone())
-            .or_else(|| non_empty_env("ANTHROPIC_MODEL"));
-
+        let model = non_empty(overlay.model.as_ref())
+            .cloned()
+            .or_else(|| non_empty(exe.ANTHROPIC_MODEL.as_ref()).cloned())
+            .or_else(|| claude.gateway_model_for(&base_url))
+            .or_else(|| non_empty(claude.env.ANTHROPIC_MODEL.as_ref()).cloned())
+            .or(process.ANTHROPIC_MODEL);
         let max_tokens = overlay
             .max_tokens
             .filter(|&budget| budget > 0)
-            .or_else(|| parse_output_budget(exe_env.ANTHROPIC_MAX_TOKENS.as_deref()))
-            .or_else(|| parse_output_budget(claude.ANTHROPIC_MAX_TOKENS.as_deref()))
-            .or_else(|| parse_output_budget(non_empty_env("ANTHROPIC_MAX_TOKENS").as_deref()));
+            .or_else(|| parse_output_budget(exe.ANTHROPIC_MAX_TOKENS.as_deref()))
+            .or_else(|| parse_output_budget(claude.env.ANTHROPIC_MAX_TOKENS.as_deref()))
+            .or_else(|| parse_output_budget(process.ANTHROPIC_MAX_TOKENS.as_deref()));
 
         Ok(Self::new(api_key, base_url, model, max_tokens))
+    }
+
+    /// Resolve the connection address even when a key is missing.
+    pub(crate) fn effective_base_url(overlay: &AiOverride) -> String {
+        effective_base(
+            overlay,
+            &load_exe_env().unwrap_or_default(),
+            &load_claude_settings().unwrap_or_default().env,
+            &EnvSection::from_process(),
+        )
     }
 
     /// The resolved output budget used for each completion in this chat configuration.
     pub fn max_tokens(&self) -> u64 {
         self.max_output_tokens
     }
+}
+
+fn effective_base(
+    overlay: &AiOverride,
+    exe: &EnvSection,
+    claude: &EnvSection,
+    process: &EnvSection,
+) -> String {
+    [
+        overlay.base_url.as_ref(),
+        exe.ANTHROPIC_BASE_URL.as_ref(),
+        claude.ANTHROPIC_BASE_URL.as_ref(),
+        process.ANTHROPIC_BASE_URL.as_ref(),
+    ]
+    .into_iter()
+    .find_map(non_empty)
+    .map_or_else(
+        || DEFAULT_BASE_URL.to_string(),
+        |base| base.trim().to_string(),
+    )
+}
+
+fn non_empty(value: Option<&String>) -> Option<&String> {
+    value.filter(|value| !value.trim().is_empty())
+}
+
+pub(crate) fn gateway_owns_key(source: Option<AiKeySource>) -> bool {
+    matches!(source, Some(AiKeySource::Magpie | AiKeySource::ClaudeCode))
+}
+
+pub(crate) fn saved_key_for<'a>(overlay: &'a AiOverride, base: &str) -> Option<&'a String> {
+    if gateway_owns_key(overlay.key_source) {
+        return None;
+    }
+    let saved_base = overlay.api_key_base_url.as_deref();
+    if saved_base.is_some_and(|saved| !same_service(saved, base)) {
+        return None;
+    }
+    non_empty(overlay.api_key.as_ref())
+}
+
+fn inherited_key(
+    source: Option<AiKeySource>,
+    base: &str,
+    exe: &EnvSection,
+    claude: &EnvSection,
+    process: &EnvSection,
+) -> Option<String> {
+    match source {
+        Some(AiKeySource::Magpie) => is_local_magpie_base(base).then(|| MAGPIE_APP_KEY.to_string()),
+        Some(AiKeySource::ClaudeCode) => claude
+            .ANTHROPIC_BASE_URL
+            .as_deref()
+            .filter(|url| same_service(url, base))
+            .and_then(|_| claude.key())
+            .cloned(),
+        Some(AiKeySource::MatchingService) => [exe, claude, process]
+            .into_iter()
+            .filter(|env| {
+                same_service(
+                    env.ANTHROPIC_BASE_URL
+                        .as_deref()
+                        .unwrap_or(DEFAULT_BASE_URL),
+                    base,
+                )
+            })
+            .find_map(EnvSection::key)
+            .cloned(),
+        None => exe
+            .key()
+            .or_else(|| claude.key())
+            .or_else(|| process.key())
+            .cloned(),
+    }
+}
+
+pub(crate) fn is_local_magpie_base(base: &str) -> bool {
+    reqwest::Url::parse(base).is_ok_and(|url| {
+        url.scheme() == "http"
+            && url.host_str() == Some("127.0.0.1")
+            && url.path() == "/"
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none()
+    })
 }
 
 /// Whether this endpoint is the official Anthropic API.
@@ -169,6 +247,7 @@ fn normalize_model_name(model: &str) -> String {
 
 #[derive(Deserialize, Default, Clone)]
 struct SettingsFile {
+    model: Option<serde_json::Value>,
     #[serde(default)]
     env: EnvSection,
 }
@@ -184,8 +263,66 @@ struct EnvSection {
     ANTHROPIC_BASE_URL: Option<String>,
     #[serde(default, alias = "anthropic_model")]
     ANTHROPIC_MODEL: Option<String>,
+    ANTHROPIC_DEFAULT_SONNET_MODEL: Option<String>,
+    ANTHROPIC_DEFAULT_OPUS_MODEL: Option<String>,
+    ANTHROPIC_DEFAULT_HAIKU_MODEL: Option<String>,
     #[serde(default, alias = "anthropic_max_tokens")]
     ANTHROPIC_MAX_TOKENS: Option<String>,
+}
+
+impl EnvSection {
+    fn key(&self) -> Option<&String> {
+        non_empty(self.ANTHROPIC_AUTH_TOKEN.as_ref())
+            .or_else(|| non_empty(self.ANTHROPIC_API_KEY.as_ref()))
+    }
+
+    fn from_process() -> Self {
+        // Preserve the process environment's API key preference over the auth token.
+        Self {
+            ANTHROPIC_AUTH_TOKEN: non_empty_env("ANTHROPIC_API_KEY")
+                .or_else(|| non_empty_env("ANTHROPIC_AUTH_TOKEN")),
+            ANTHROPIC_BASE_URL: non_empty_env("ANTHROPIC_BASE_URL"),
+            ANTHROPIC_MODEL: non_empty_env("ANTHROPIC_MODEL"),
+            ANTHROPIC_MAX_TOKENS: non_empty_env("ANTHROPIC_MAX_TOKENS"),
+            ..Self::default()
+        }
+    }
+}
+
+impl SettingsFile {
+    fn gateway_model(&self) -> Option<String> {
+        let model = non_empty(self.env.ANTHROPIC_MODEL.as_ref())
+            .map(|value| value.as_str())
+            .or_else(|| self.model.as_ref().and_then(|value| value.as_str()))
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let configured = match model {
+            Some("sonnet") | None => &self.env.ANTHROPIC_DEFAULT_SONNET_MODEL,
+            Some("opus") => &self.env.ANTHROPIC_DEFAULT_OPUS_MODEL,
+            Some("haiku") => &self.env.ANTHROPIC_DEFAULT_HAIKU_MODEL,
+            _ => return model.map(str::to_string),
+        };
+        non_empty(configured.as_ref())
+            .cloned()
+            .or_else(|| model.map(str::to_string))
+    }
+
+    fn gateway_model_for(&self, base: &str) -> Option<String> {
+        self.env
+            .ANTHROPIC_BASE_URL
+            .as_deref()
+            .filter(|url| !is_official_endpoint(url) && same_service(url, base))
+            .and_then(|_| self.gateway_model())
+    }
+}
+
+/// Read the address and suggested model of a Claude Code gateway, without exposing its key.
+pub(crate) fn claude_gateway() -> Option<(String, Option<String>)> {
+    let config = load_claude_settings()?;
+    config.env.key()?;
+    let base = non_empty(config.env.ANTHROPIC_BASE_URL.as_ref())?.trim();
+    (!is_official_endpoint(base) && messages_url(base).is_ok())
+        .then(|| (base.to_string(), config.gateway_model()))
 }
 
 fn non_empty_env(name: &str) -> Option<String> {
@@ -196,7 +333,7 @@ fn non_empty_dotenv(env: &HashMap<String, String>, name: &str) -> Option<String>
     env.get(name).cloned().filter(|v| !v.is_empty())
 }
 
-/// Read `.env` next to the executable without mutating process environment.
+/// Read the executable's .env without mutating the process.
 fn load_exe_env() -> Option<EnvSection> {
     let path = exe_env_path()?;
     let env: HashMap<String, String> = dotenvy::from_path_iter(path).ok()?.flatten().collect();
@@ -206,14 +343,14 @@ fn load_exe_env() -> Option<EnvSection> {
         ANTHROPIC_BASE_URL: non_empty_dotenv(&env, "ANTHROPIC_BASE_URL"),
         ANTHROPIC_MODEL: non_empty_dotenv(&env, "ANTHROPIC_MODEL"),
         ANTHROPIC_MAX_TOKENS: non_empty_dotenv(&env, "ANTHROPIC_MAX_TOKENS"),
+        ..EnvSection::default()
     })
 }
 
-/// Read the `env` section from `~/.claude/settings.json`.
-fn load_claude_env() -> Option<EnvSection> {
+/// Read Claude Code settings, including files written with a Windows UTF-8 BOM.
+fn load_claude_settings() -> Option<SettingsFile> {
     let raw = fs::read_to_string(settings_path()).ok()?;
-    let cfg: SettingsFile = serde_json::from_str(&raw).ok()?;
-    Some(cfg.env)
+    serde_json::from_str(raw.trim_start_matches('\u{feff}')).ok()
 }
 
 #[allow(dead_code)]
@@ -295,6 +432,79 @@ mod tests {
         )
         .unwrap();
         assert_eq!(cfg2.env.ANTHROPIC_AUTH_TOKEN, Some("sk-test2".into()));
+    }
+
+    #[rstest::rstest]
+    #[case(None, Some("auto/deepseek[1m]"), Some("auto/deepseek[1m]"))]
+    #[case(
+        Some("explicit/model"),
+        Some("auto/deepseek[1m]"),
+        Some("explicit/model")
+    )]
+    #[case(None, Some("sonnet"), Some("group/sonnet"))]
+    #[case(None, None, Some("group/sonnet"))]
+    fn claude_gateway_model_belongs_to_the_matching_service(
+        #[case] env_model: Option<&str>,
+        #[case] top_level_model: Option<&str>,
+        #[case] expected: Option<&str>,
+    ) {
+        let settings = SettingsFile {
+            model: top_level_model.map(serde_json::Value::from),
+            env: EnvSection {
+                ANTHROPIC_BASE_URL: Some("http://127.0.0.1:3425".into()),
+                ANTHROPIC_MODEL: env_model.map(str::to_string),
+                ANTHROPIC_DEFAULT_SONNET_MODEL: Some("group/sonnet".into()),
+                ..EnvSection::default()
+            },
+        };
+        assert_eq!(
+            settings
+                .gateway_model_for("http://127.0.0.1:3425/v1")
+                .as_deref(),
+            expected
+        );
+        assert!(
+            settings
+                .gateway_model_for("http://127.0.0.1:3426")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn an_imported_claude_key_follows_only_its_configured_endpoint() {
+        let settings = EnvSection {
+            ANTHROPIC_AUTH_TOKEN: Some("claude-test-token".into()),
+            ANTHROPIC_BASE_URL: Some("https://relay.example.com/anthropic".into()),
+            ..EnvSection::default()
+        };
+        let exe = EnvSection {
+            ANTHROPIC_API_KEY: Some("unrelated-test-key".into()),
+            ..EnvSection::default()
+        };
+        let process = EnvSection::default();
+        for source in [AiKeySource::ClaudeCode, AiKeySource::MatchingService] {
+            assert_eq!(
+                inherited_key(
+                    Some(source),
+                    "https://relay.example.com/anthropic/v1/messages",
+                    &exe,
+                    &settings,
+                    &process
+                )
+                .as_deref(),
+                Some("claude-test-token")
+            );
+            assert!(
+                inherited_key(
+                    Some(source),
+                    "https://relay.example.com/other",
+                    &exe,
+                    &settings,
+                    &process
+                )
+                .is_none()
+            );
+        }
     }
 
     #[test]

@@ -2,8 +2,10 @@
 //! Drafts preserve existing credentials unless replacement or removal is explicit.
 //! Settings IPC resolves drafts through AiConfig, then checks without persisting or sending conversation history.
 
-use crate::ai_config::{AiConfig, DEFAULT_MODEL, is_official_endpoint};
-use crate::app_settings::AiOverride;
+use crate::ai_config::{
+    AiConfig, DEFAULT_MODEL, gateway_owns_key, is_local_magpie_base, is_official_endpoint,
+};
+use crate::app_settings::{AiKeySource, AiOverride};
 use crate::token_tracker::TokenUsage;
 use rig::http_client::ReqwestClient;
 use rig::providers::anthropic::{AnthropicConfig, Messages};
@@ -12,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
-/// Settings-only edit payload; absent API keys mean keep the saved credential.
+/// Settings-only edit payload; an absent key leaves the saved key bound to its service.
 #[derive(Clone, Default, Deserialize)]
 pub struct ConnectionDraft {
     pub api_key: Option<String>,
@@ -21,6 +23,7 @@ pub struct ConnectionDraft {
     pub base_url: Option<String>,
     pub model: Option<String>,
     pub max_tokens: Option<u64>,
+    pub key_source: Option<AiKeySource>,
 }
 
 impl ConnectionDraft {
@@ -50,15 +53,48 @@ impl ConnectionDraft {
         if self.max_tokens == Some(0) {
             return Err("回复长度上限必须大于零，或留空使用默认值。".into());
         }
-        Ok(AiOverride {
-            api_key: if self.clear_saved_key {
-                None
+        if self.key_source == Some(AiKeySource::Magpie)
+            && !base_url.is_some_and(is_local_magpie_base)
+        {
+            return Err("本机 Magpie 地址无效，请重新选择服务。".into());
+        }
+        if gateway_owns_key(self.key_source) && (self.api_key.is_some() || self.clear_saved_key) {
+            return Err("该连接使用服务自己的密钥。要手动填写密钥，请选择自定义兼容服务。".into());
+        }
+        let current_base = AiConfig::effective_base_url(current);
+        let same_endpoint = base_url.is_none_or(|base| same_service(base, &current_base));
+        let source_changed = match (self.key_source, current.key_source) {
+            (None, None | Some(AiKeySource::MatchingService)) => false,
+            (draft, saved) => draft != saved,
+        };
+        let key_source = self.key_source.or(if same_endpoint && !source_changed {
+            current.key_source
+        } else {
+            Some(AiKeySource::MatchingService)
+        });
+        let target = base_url.unwrap_or(&current_base);
+        let prior_binding = current.api_key_base_url.as_deref().unwrap_or(&current_base);
+        let (api_key, api_key_base_url) = if let Some(key) = &self.api_key {
+            (
+                Some(key.trim().to_string()),
+                Some(messages_url(target).unwrap_or_default()),
+            )
+        } else if self.clear_saved_key && same_service(target, prior_binding) {
+            (None, None)
+        } else if current.api_key.is_some() {
+            // Keep a manual key when changing connections, but pin it to the service it came from.
+            let binding = if same_endpoint && !source_changed {
+                current.api_key_base_url.clone()
             } else {
-                self.api_key
-                    .as_ref()
-                    .map(|key| key.trim().to_string())
-                    .or_else(|| current.api_key.clone())
-            },
+                Some(messages_url(prior_binding).unwrap_or_default())
+            };
+            (current.api_key.clone(), binding)
+        } else {
+            (None, None)
+        };
+        Ok(AiOverride {
+            api_key,
+            api_key_base_url,
             base_url: base_url.map(str::to_string),
             model: self
                 .model
@@ -67,6 +103,7 @@ impl ConnectionDraft {
                 .filter(|s| !s.is_empty())
                 .map(str::to_string),
             max_tokens: self.max_tokens,
+            key_source,
         })
     }
 }
@@ -108,7 +145,19 @@ impl ConnectionCheck {
     }
 }
 
-fn messages_url(base: &str) -> Result<String, ()> {
+pub(crate) fn messages_url(base: &str) -> Result<String, ()> {
+    api_endpoint(base, "messages")
+}
+
+/// Compare the complete normalized API endpoint before reusing a credential.
+pub(crate) fn same_service(first: &str, second: &str) -> bool {
+    messages_url(first.trim())
+        .ok()
+        .zip(messages_url(second.trim()).ok())
+        .is_some_and(|(a, b)| reqwest::Url::parse(&a).ok() == reqwest::Url::parse(&b).ok())
+}
+
+pub(crate) fn api_endpoint(base: &str, resource: &str) -> Result<String, ()> {
     let url = reqwest::Url::parse(base).map_err(|_| ())?;
     if !matches!(url.scheme(), "https" | "http")
         || url.host_str().is_none()
@@ -125,7 +174,7 @@ fn messages_url(base: &str) -> Result<String, ()> {
         .into_iter()
         .find_map(|suffix| trimmed.strip_suffix(suffix))
         .unwrap_or(trimmed);
-    Ok(format!("{root}/v1/messages"))
+    Ok(format!("{root}/v1/{resource}"))
 }
 
 fn request_body(model: &str, official: bool) -> serde_json::Value {
@@ -140,7 +189,9 @@ fn request_body(model: &str, official: bool) -> serde_json::Value {
     body
 }
 
-fn http_client(base_url: &str) -> Result<&'static reqwest::Client, &'static reqwest::Error> {
+pub(crate) fn http_client(
+    base_url: &str,
+) -> Result<&'static reqwest::Client, &'static reqwest::Error> {
     fn build(loopback: bool) -> Result<reqwest::Client, reqwest::Error> {
         let client = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(10))
@@ -213,7 +264,7 @@ async fn check_with_client(config: &AiConfig, client: &reqwest::Client) -> Conne
     }
 }
 
-fn network_status(error: reqwest::Error) -> ConnectionStatus {
+pub(crate) fn network_status(error: reqwest::Error) -> ConnectionStatus {
     if error.is_timeout() {
         ConnectionStatus::TimedOut
     } else {
@@ -348,6 +399,52 @@ mod tests {
             ..Default::default()
         };
         assert!(draft.apply_to(&AiOverride::default()).is_err());
+    }
+
+    #[test]
+    fn selecting_a_gateway_keeps_the_local_key_bound_to_its_previous_service() {
+        let current = AiOverride {
+            base_url: Some("https://old.example.com/anthropic/v1".into()),
+            api_key: Some("local-test-key".into()),
+            ..Default::default()
+        };
+        let gateway = ConnectionDraft {
+            base_url: Some("http://127.0.0.1:3425".into()),
+            key_source: Some(AiKeySource::Magpie),
+            ..Default::default()
+        }
+        .apply_to(&current)
+        .unwrap();
+        assert_eq!(gateway.api_key.as_deref(), Some("local-test-key"));
+        let loaded = AiConfig::load_with_override(&gateway).unwrap();
+        assert_eq!(loaded.api_key, crate::ai_config::MAGPIE_APP_KEY);
+
+        let manual = ConnectionDraft {
+            base_url: Some("https://old.example.com/anthropic".into()),
+            ..Default::default()
+        }
+        .apply_to(&gateway)
+        .unwrap();
+        let loaded = AiConfig::load_with_override(&manual).unwrap();
+        assert_eq!(loaded.api_key, "local-test-key");
+        assert!(
+            crate::ai_config::saved_key_for(&manual, "https://old.example.com/other").is_none()
+        );
+    }
+
+    #[test]
+    fn magpie_key_mode_requires_a_loopback_endpoint() {
+        let draft = ConnectionDraft {
+            base_url: Some("https://gateway.example.com".into()),
+            key_source: Some(AiKeySource::Magpie),
+            ..Default::default()
+        };
+        assert!(draft.apply_to(&AiOverride::default()).is_err());
+        let local = ConnectionDraft {
+            base_url: Some("http://127.0.0.1:80".into()),
+            ..draft
+        };
+        assert!(local.apply_to(&AiOverride::default()).is_ok());
     }
 
     #[test]

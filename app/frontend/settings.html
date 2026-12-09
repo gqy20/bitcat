@@ -239,15 +239,30 @@
             <p class="connection-test-note">检测只验证基础文字回复，可能产生少量用量。</p>
             <div id="connection-editor" class="connection-editor hidden">
               <fieldset id="connection-fields">
-                <div class="connection-field"><label for="ai-provider">连接方式</label><select id="ai-provider"><option value="official">Anthropic 官方服务</option><option value="custom">自定义兼容服务</option></select></div>
-                <div id="ai-custom-endpoint" class="connection-field hidden"><label for="ai-baseurl">服务地址</label><input id="ai-baseurl" type="url" placeholder="https://你的服务地址" spellcheck="false" /><span class="connection-help">需要兼容 Anthropic Messages 接口。</span></div>
                 <div class="connection-field">
+                  <label for="ai-provider">连接方式</label>
+                  <select id="ai-provider">
+                    <option value="official">Anthropic 官方服务</option>
+                    <option value="custom">自定义兼容服务</option>
+                  </select>
+                  <span id="ai-gateway-address" class="connection-help hidden"></span>
+                </div>
+                <div id="ai-custom-endpoint" class="connection-field hidden"><label for="ai-baseurl">服务地址</label><input id="ai-baseurl" type="url" placeholder="https://你的服务地址" spellcheck="false" /><span class="connection-help">需要兼容 Anthropic Messages 接口。</span></div>
+                <div id="ai-manual-key" class="connection-field">
                   <div class="connection-label"><label for="ai-key">密钥（API Key）</label><span id="ai-key-current" class="connection-help"></span></div>
                   <div class="connection-secret"><input id="ai-key" type="password" placeholder="输入新密钥以替换，留空保持不变" autocomplete="off" spellcheck="false" /><button class="icon-btn" id="ai-key-toggle" type="button" title="显示新输入的密钥" aria-label="显示新输入的密钥"><span class="icon-eye"></span></button></div>
                   <div class="connection-key-actions"><span class="connection-help">密钥只保存在本机，已保存的密钥不回显。</span><button id="ai-clear-key" type="button" class="btn small ghost">移除本机密钥</button></div>
                   <p id="ai-clear-note" class="connection-help hidden">保存后移除本机密钥；如有外部配置，将回到外部配置。</p>
                 </div>
-                <div class="connection-field"><label for="ai-model">模型</label><input id="ai-model" type="text" placeholder="填写服务商提供的模型 ID" spellcheck="false" /><span class="connection-help">使用服务商提供的完整名称，可直接修改。</span></div>
+                <div class="connection-field">
+                  <div class="connection-label">
+                    <label for="ai-model">模型</label>
+                    <button id="ai-list-models" class="btn small ghost" type="button">读取可用模型</button>
+                  </div>
+                  <input id="ai-model" type="text" placeholder="填写服务商提供的模型 ID" spellcheck="false" />
+                  <select id="ai-model-catalog" class="hidden" aria-label="从服务列表选择模型"></select>
+                  <span id="ai-catalog-status" class="connection-help" role="status" aria-live="polite"></span>
+                </div>
                 <details class="connection-advanced"><summary>高级设置</summary><div class="connection-field"><label for="ai-maxtokens">回复长度上限</label><input id="ai-maxtokens" type="number" min="1" placeholder="留空使用默认值" /><span id="ai-maxtokens-current" class="connection-help"></span></div></details>
               </fieldset>
               <div class="connection-editor-actions"><button id="ai-cancel" class="btn small ghost" type="button">取消修改</button><button id="ai-save" class="btn small primary" type="button">保存连接</button></div>

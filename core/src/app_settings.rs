@@ -30,17 +30,34 @@ pub struct AppSettings {
     pub storage: StorageSettings,
 }
 
-/// AI 服务配置覆盖字段（api_key / base_url / model / max_tokens），均为可选
+/// Where the selected connection gets its key when no local override exists.
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AiKeySource {
+    /// Reuse Claude Code's key while its endpoint still matches.
+    ClaudeCode,
+    /// Identify BitCat to the local Magpie gateway.
+    Magpie,
+    /// Inherit only credentials for the selected endpoint.
+    MatchingService,
+}
+
+/// AI 服务配置覆盖字段，均为可选。
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct AiOverride {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_key: Option<String>,
+    /// Service where the local key can be reused after switching connections.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key_base_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_source: Option<AiKeySource>,
 }
 
 /// Claude Code 看管设置：是否启用 hook 观察、离屏提醒和完成/等待提示。
@@ -567,9 +584,11 @@ mod tests {
         let s = AppSettings {
             ai: AiOverride {
                 api_key: Some("sk-xxx".into()),
+                api_key_base_url: None,
                 base_url: Some("https://proxy.example.com".into()),
                 model: Some("glm-5.1".into()),
                 max_tokens: Some(4096),
+                key_source: None,
             },
             appearance: AppearanceSettings {
                 always_on_top: false,
@@ -752,9 +771,11 @@ mod tests {
     fn test_ai_override_omits_none_when_serialize() {
         let o = AiOverride {
             api_key: Some("sk-1".into()),
+            api_key_base_url: None,
             base_url: None,
             model: None,
             max_tokens: None,
+            key_source: None,
         };
         let json = serde_json::to_string(&o).unwrap();
         assert!(json.contains("api_key"));
