@@ -1,3 +1,8 @@
+//! 系统托盘与宠物右键菜单模块。
+//!
+//! 高频陪伴操作保留在顶层，重载、诊断和退出等系统操作收进「系统与帮助」子菜单。
+//! 音乐入口根据 `SharedAudioReactive` 的真实阶段合并为开始、停止或重试，不再依赖全局表演状态。
+
 use crate::commands::SharedWindowState;
 use std::sync::atomic::Ordering;
 use tauri::{
@@ -10,8 +15,8 @@ use tracing::info;
 const MENU_SCREENSHOT: &str = "screenshot";
 const MENU_COLLAPSE: &str = "collapse";
 const MENU_TOP: &str = "top";
-const MENU_STOP_DANCE: &str = "stop-dance";
-const MENU_START_MUSIC: &str = "start-music";
+const MENU_MUSIC: &str = "music-mode";
+const MENU_MORE: &str = "system-help";
 const MENU_RELOAD: &str = "reload";
 const MENU_SETTINGS: &str = "settings";
 const MENU_EXPORT_DIAGNOSTICS: &str = "export-diagnostics";
@@ -20,8 +25,7 @@ const MENU_EXIT: &str = "exit";
 const PET_MENU_CHAT: &str = "pet-context-chat";
 const PET_MENU_SCREENSHOT: &str = "pet-context-screenshot";
 const PET_MENU_PANEL: &str = "pet-context-panel";
-const PET_MENU_STOP_DANCE: &str = "pet-context-stop-dance";
-const PET_MENU_START_MUSIC: &str = "pet-context-start-music";
+const PET_MENU_MUSIC: &str = "pet-context-music-mode";
 const PET_MENU_COLLAPSE: &str = "pet-context-collapse";
 const PET_MENU_TOP: &str = "pet-context-top";
 const PET_MENU_MORE: &str = "pet-context-more";
@@ -32,13 +36,12 @@ const PET_MENU_EXIT: &str = "pet-context-exit";
 pub fn create_tray(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
     let settings_item = MenuItem::with_id(app, MENU_SETTINGS, "设置…", true, None::<&str>)?;
     let screenshot_item =
-        MenuItem::with_id(app, MENU_SCREENSHOT, "分析当前屏幕", true, None::<&str>)?;
+        MenuItem::with_id(app, MENU_SCREENSHOT, "看一眼现在", true, None::<&str>)?;
     let separator_primary = PredefinedMenuItem::separator(app)?;
     let collapse_item = MenuItem::with_id(app, MENU_COLLAPSE, "折叠", true, None::<&str>)?;
     let top_item = MenuItem::with_id(app, MENU_TOP, "取消置顶", true, None::<&str>)?;
-    let stop_dance_item = MenuItem::with_id(app, MENU_STOP_DANCE, "停止舞动", true, None::<&str>)?;
-    let start_music_item =
-        MenuItem::with_id(app, MENU_START_MUSIC, "跟随音乐舞动", true, None::<&str>)?;
+    let music_item = MenuItem::with_id(app, MENU_MUSIC, "音乐舞动", true, None::<&str>)?;
+    update_music_menu_item(app, &music_item);
     let separator_state = PredefinedMenuItem::separator(app)?;
     let reload_item = MenuItem::with_id(app, MENU_RELOAD, "重新载入配置", true, None::<&str>)?;
     let diagnostics_item = MenuItem::with_id(
@@ -49,6 +52,13 @@ pub fn create_tray(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
         None::<&str>,
     )?;
     let exit_item = MenuItem::with_id(app, MENU_EXIT, "退出 BitCat", true, None::<&str>)?;
+    let system_menu = Submenu::with_id_and_items(
+        app,
+        MENU_MORE,
+        "系统与帮助",
+        true,
+        &[&reload_item, &diagnostics_item, &exit_item],
+    )?;
 
     let menu = Menu::with_items(
         app,
@@ -58,34 +68,32 @@ pub fn create_tray(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
             &separator_primary,
             &collapse_item,
             &top_item,
-            &start_music_item,
-            &stop_dance_item,
+            &music_item,
             &separator_state,
-            &reload_item,
-            &diagnostics_item,
-            &exit_item,
+            &system_menu,
         ],
     )?;
 
+    let music_item_for_events = music_item.clone();
     TrayIconBuilder::new()
         .icon(app.default_window_icon().unwrap().clone())
         .menu(&menu)
         .show_menu_on_left_click(false)
-        .on_tray_icon_event(|tray, event| {
-            // 左键单击托盘图标 = 弹出/收起设置；右键仍是菜单。
-            if let TrayIconEvent::Click {
+        .on_tray_icon_event(move |tray, event| match event {
+            TrayIconEvent::Click {
                 button: MouseButton::Left,
                 button_state: MouseButtonState::Up,
                 ..
-            } = event
-            {
-                crate::settings::toggle_settings(tray.app_handle());
-            }
+            } => crate::settings::toggle_settings(tray.app_handle()),
+            TrayIconEvent::Click {
+                button: MouseButton::Right,
+                button_state: MouseButtonState::Up,
+                ..
+            } => update_music_menu_item(tray.app_handle(), &music_item_for_events),
+            _ => {}
         })
         .on_menu_event(move |app, event| match event.id.as_ref() {
-            MENU_SCREENSHOT => {
-                analyze_current_screen(app);
-            }
+            MENU_SCREENSHOT => analyze_current_screen(app),
             MENU_COLLAPSE => {
                 let now_collapsed = toggle_pet_collapse(app);
                 let label = if now_collapsed { "展开" } else { "折叠" };
@@ -96,16 +104,10 @@ pub fn create_tray(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
                 let label = if now_top { "取消置顶" } else { "置顶" };
                 let _ = top_item.set_text(label);
             }
-            MENU_STOP_DANCE => stop_dance(app),
-            MENU_START_MUSIC => start_music_mode(app),
-            MENU_RELOAD => {
-                ws_reload_config(app);
-            }
-            MENU_SETTINGS => {
-                crate::settings::toggle_settings(app);
-            }
+            MENU_MUSIC => toggle_music_mode(app),
+            MENU_RELOAD => ws_reload_config(app),
+            MENU_SETTINGS => crate::settings::toggle_settings(app),
             MENU_EXPORT_DIAGNOSTICS => {
-                // 最近 24h + 默认脱敏，产物在日志目录 diagnostics/ 下。
                 let handle = app.clone();
                 std::thread::spawn(move || {
                     match tauri::async_runtime::block_on(
@@ -124,9 +126,7 @@ pub fn create_tray(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
                     }
                 });
             }
-            MENU_EXIT => {
-                crate::shutdown::request_exit(app, "tray-exit");
-            }
+            MENU_EXIT => crate::shutdown::request_exit(app, "tray-exit"),
             _ => {}
         })
         .build(app)?;
@@ -143,8 +143,7 @@ pub fn handle_pet_context_menu_event(app: &AppHandle, event: MenuEvent) {
                 tracing::warn!(error = %e, "打开快捷面板失败");
             }
         }
-        PET_MENU_STOP_DANCE => stop_dance(app),
-        PET_MENU_START_MUSIC => start_music_mode(app),
+        PET_MENU_MUSIC => toggle_music_mode(app),
         PET_MENU_COLLAPSE => {
             let _ = toggle_pet_collapse(app);
         }
@@ -171,34 +170,15 @@ pub async fn cmd_show_pet_context_menu(
 
     let chat_item = MenuItem::with_id(&app, PET_MENU_CHAT, "和我说话", true, None::<&str>)
         .map_err(|e| e.to_string())?;
-    let screenshot_item = MenuItem::with_id(
-        &app,
-        PET_MENU_SCREENSHOT,
-        "观察当前屏幕",
-        true,
-        None::<&str>,
-    )
-    .map_err(|e| e.to_string())?;
+    let screenshot_item =
+        MenuItem::with_id(&app, PET_MENU_SCREENSHOT, "看一眼现在", true, None::<&str>)
+            .map_err(|e| e.to_string())?;
     let panel_item = MenuItem::with_id(&app, PET_MENU_PANEL, "打开快捷面板", true, None::<&str>)
         .map_err(|e| e.to_string())?;
     let separator_primary = PredefinedMenuItem::separator(&app).map_err(|e| e.to_string())?;
-    let is_performing = bitcat_core::performance::is_performing();
-    let start_music_item = MenuItem::with_id(
-        &app,
-        PET_MENU_START_MUSIC,
-        "跟随音乐舞动",
-        true,
-        None::<&str>,
-    )
-    .map_err(|e| e.to_string())?;
-    let stop_dance_item = MenuItem::with_id(
-        &app,
-        PET_MENU_STOP_DANCE,
-        "停止舞动",
-        is_performing,
-        None::<&str>,
-    )
-    .map_err(|e| e.to_string())?;
+    let music_item = MenuItem::with_id(&app, PET_MENU_MUSIC, "音乐舞动", true, None::<&str>)
+        .map_err(|e| e.to_string())?;
+    update_music_menu_item(&app, &music_item);
     let separator_performance = PredefinedMenuItem::separator(&app).map_err(|e| e.to_string())?;
     let collapse_item = CheckMenuItem::with_id(
         &app,
@@ -223,10 +203,16 @@ pub async fn cmd_show_pet_context_menu(
         .map_err(|e| e.to_string())?;
     let reload_item = MenuItem::with_id(&app, PET_MENU_RELOAD, "重新载入配置", true, None::<&str>)
         .map_err(|e| e.to_string())?;
-    let more_menu = Submenu::with_id_and_items(&app, PET_MENU_MORE, "更多", true, &[&reload_item])
-        .map_err(|e| e.to_string())?;
     let exit_item = MenuItem::with_id(&app, PET_MENU_EXIT, "退出 BitCat", true, None::<&str>)
         .map_err(|e| e.to_string())?;
+    let more_menu = Submenu::with_id_and_items(
+        &app,
+        PET_MENU_MORE,
+        "系统与帮助",
+        true,
+        &[&reload_item, &exit_item],
+    )
+    .map_err(|e| e.to_string())?;
 
     let menu = Menu::with_items(
         &app,
@@ -235,15 +221,13 @@ pub async fn cmd_show_pet_context_menu(
             &screenshot_item,
             &panel_item,
             &separator_primary,
-            &start_music_item,
-            &stop_dance_item,
+            &music_item,
             &separator_performance,
             &collapse_item,
             &top_item,
             &separator_state,
             &settings_item,
             &more_menu,
-            &exit_item,
         ],
     )
     .map_err(|e| e.to_string())?;
@@ -272,23 +256,54 @@ fn analyze_current_screen(app: &AppHandle) {
     });
 }
 
-fn start_music_mode(app: &AppHandle) {
-    crate::action_bus::ActionBus::dispatch(
-        app,
-        crate::action_bus::Action::StartMusicMode,
-        crate::action_bus::ActionSource::Frontend {
-            cmd: "tray:start-music".into(),
-        },
-    );
+fn update_music_menu_item(app: &AppHandle, item: &MenuItem<tauri::Wry>) {
+    let shared: tauri::State<'_, crate::audio_reactive::SharedAudioReactive> = app.state();
+    let status = crate::audio_reactive::music_mode_status(shared.inner());
+    let (label, enabled) = music_menu_presentation(status.enabled, status.phase);
+    let _ = item.set_text(label);
+    let _ = item.set_enabled(enabled);
 }
 
-fn stop_dance(app: &AppHandle) {
+fn music_menu_presentation(
+    enabled: bool,
+    phase: crate::audio_reactive::MusicModePhase,
+) -> (&'static str, bool) {
+    use crate::audio_reactive::MusicModePhase;
+
+    if !enabled {
+        return ("音乐舞动（设置中已关闭）", false);
+    }
+    match phase {
+        MusicModePhase::Off => ("跟随音乐舞动", true),
+        MusicModePhase::Listening | MusicModePhase::Reacting | MusicModePhase::Silent => {
+            ("停止音乐舞动", true)
+        }
+        MusicModePhase::Error => ("重试音乐舞动", true),
+    }
+}
+
+fn toggle_music_mode(app: &AppHandle) {
+    let shared: tauri::State<'_, crate::audio_reactive::SharedAudioReactive> = app.state();
+    let status = crate::audio_reactive::music_mode_status(shared.inner());
+    if !status.enabled {
+        tracing::info!("音乐舞动未开启：设置中已关闭");
+        return;
+    }
+
+    use crate::audio_reactive::MusicModePhase;
+    let (action, cmd) = match status.phase {
+        MusicModePhase::Listening | MusicModePhase::Reacting | MusicModePhase::Silent => {
+            (crate::action_bus::Action::StopMusicMode, "tray:stop-music")
+        }
+        MusicModePhase::Off | MusicModePhase::Error => (
+            crate::action_bus::Action::StartMusicMode,
+            "tray:start-music",
+        ),
+    };
     crate::action_bus::ActionBus::dispatch(
         app,
-        crate::action_bus::Action::StopMusicMode,
-        crate::action_bus::ActionSource::Frontend {
-            cmd: "tray:stop-dance".into(),
-        },
+        action,
+        crate::action_bus::ActionSource::Frontend { cmd: cmd.into() },
     );
 }
 
@@ -381,8 +396,8 @@ mod tests {
             MENU_SCREENSHOT,
             MENU_COLLAPSE,
             MENU_TOP,
-            MENU_STOP_DANCE,
-            MENU_START_MUSIC,
+            MENU_MUSIC,
+            MENU_MORE,
             MENU_RELOAD,
             MENU_SETTINGS,
             MENU_EXPORT_DIAGNOSTICS,
@@ -390,11 +405,10 @@ mod tests {
             PET_MENU_CHAT,
             PET_MENU_SCREENSHOT,
             PET_MENU_PANEL,
-            PET_MENU_STOP_DANCE,
-            PET_MENU_START_MUSIC,
+            PET_MENU_MUSIC,
+            PET_MENU_MORE,
             PET_MENU_COLLAPSE,
             PET_MENU_TOP,
-            PET_MENU_MORE,
             PET_MENU_RELOAD,
             PET_MENU_SETTINGS,
             PET_MENU_EXIT,
@@ -411,9 +425,40 @@ mod tests {
         assert!(!MENU_SCREENSHOT.is_empty());
         assert!(!MENU_COLLAPSE.is_empty());
         assert!(!MENU_TOP.is_empty());
+        assert!(!MENU_MUSIC.is_empty());
+        assert!(!MENU_MORE.is_empty());
         assert!(!MENU_RELOAD.is_empty());
         assert!(!MENU_SETTINGS.is_empty());
         assert!(!MENU_EXIT.is_empty());
+    }
+
+    #[test]
+    fn test_music_menu_presentation_reflects_status() {
+        use crate::audio_reactive::MusicModePhase;
+
+        assert_eq!(
+            music_menu_presentation(false, MusicModePhase::Off),
+            ("音乐舞动（设置中已关闭）", false)
+        );
+        assert_eq!(
+            music_menu_presentation(false, MusicModePhase::Reacting),
+            ("音乐舞动（设置中已关闭）", false)
+        );
+        assert_eq!(
+            music_menu_presentation(true, MusicModePhase::Off),
+            ("跟随音乐舞动", true)
+        );
+        for phase in [
+            MusicModePhase::Listening,
+            MusicModePhase::Reacting,
+            MusicModePhase::Silent,
+        ] {
+            assert_eq!(music_menu_presentation(true, phase), ("停止音乐舞动", true));
+        }
+        assert_eq!(
+            music_menu_presentation(true, MusicModePhase::Error),
+            ("重试音乐舞动", true)
+        );
     }
 
     #[test]

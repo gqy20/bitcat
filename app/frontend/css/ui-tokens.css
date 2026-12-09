@@ -54,9 +54,11 @@
 
   --control-h: 42px;
   --control-h-sm: 36px;
+  --control-h-xs: 28px;
   --control-h-icon: 40px;
   --control-px: 16px;
   --control-px-sm: 12px;
+  --control-px-xs: 10px;
   --control-radius: 7px;
   --control-bg: rgba(255, 255, 255, 0.72);
   --control-bg-hover: rgba(244, 248, 252, 0.96);
@@ -65,7 +67,7 @@
   --control-border-hover: rgba(93, 143, 215, 0.36);
   --control-text: #263444;
 
-  --focus-ring: 0 0 0 3px rgba(var(--accent-green-rgb), 0.105);
+  --focus-ring: 0 0 0 3px rgba(var(--accent-green-rgb), 0.3);
   --motion-fast: 140ms ease;
   --motion-medium: 200ms ease;
   --motion-spring: 220ms cubic-bezier(0.16, 1, 0.3, 1);

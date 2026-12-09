@@ -1,9 +1,9 @@
-//! 面板窗口模块：480×420 玻璃面板，3×3 网格 action 映射与方向键独占导航。
+//! 面板窗口模块：按视图动态调整高度的玻璃面板，主视图保留主推游戏与游戏库。
 //!
 //! 面板是按需创建的 WebView2 窗口，通过手柄方向键和 A/B 按钮进行独占导航
 //! （导航期间手柄事件不传递给宠物状态机）。面板布局与动作从
 //! `config/panel_action.yml` 加载，避免与手柄按键绑定共用 `config/actions.yml`。
-//! 支持内置动作、启动程序和 PowerShell 脚本。
+//! 支持内置动作、启动程序和 PowerShell 脚本；前端切换主视图或游戏库时通知后端调整高度。
 //!
 //! 面板定位在宠物窗口附近（优先右下），超出屏幕时自动翻边。
 //! 通过全局热键或 Home 键触发 `toggle_panel` 切换显示/隐藏。
@@ -12,8 +12,10 @@ use tauri::{AppHandle, LogicalSize, Manager, PhysicalPosition, WebviewUrl, Webvi
 use tracing::{info, warn};
 
 const PANEL_CONFIG_PATH: &str = "config/panel_action.yml";
-const FALLBACK_PANEL_W: f64 = 480.0;
-const FALLBACK_PANEL_H: f64 = 420.0;
+const FALLBACK_PANEL_W: f64 = 420.0;
+const FALLBACK_PANEL_H: f64 = 290.0;
+const MIN_PANEL_H: f64 = 180.0;
+const MAX_PANEL_H: f64 = 900.0;
 const GAP: f64 = 10.0;
 
 /// 获取面板渲染所需的布局和按钮列表。
@@ -50,92 +52,84 @@ pub async fn cmd_execute_panel_action(id: String, app: AppHandle) -> Result<(), 
                 Ok(())
             }
             "game" => {
-                hide_panel(&app)?;
-                crate::action_bus::ActionBus::dispatch(
+                crate::action_bus::ActionBus::dispatch_result(
                     &app,
                     crate::action_bus::Action::PlayGameDefault,
                     crate::action_bus::ActionSource::Frontend {
                         cmd: "cmd_execute_panel_action:game".into(),
                     },
-                );
-                Ok(())
+                )?;
+                hide_panel(&app)
             }
             "memory" => {
-                hide_panel(&app)?;
-                crate::action_bus::ActionBus::dispatch(
+                crate::action_bus::ActionBus::dispatch_result(
                     &app,
                     crate::action_bus::Action::PlayMemoryDefault,
                     crate::action_bus::ActionSource::Frontend {
                         cmd: "cmd_execute_panel_action:memory".into(),
                     },
-                );
-                Ok(())
+                )?;
+                hide_panel(&app)
             }
             "catch" => {
-                hide_panel(&app)?;
-                crate::action_bus::ActionBus::dispatch(
+                crate::action_bus::ActionBus::dispatch_result(
                     &app,
                     crate::action_bus::Action::PlayCatchDefault,
                     crate::action_bus::ActionSource::Frontend {
                         cmd: "cmd_execute_panel_action:catch".into(),
                     },
-                );
-                Ok(())
+                )?;
+                hide_panel(&app)
             }
             "battle" => {
-                hide_panel(&app)?;
-                crate::action_bus::ActionBus::dispatch(
+                crate::action_bus::ActionBus::dispatch_result(
                     &app,
                     crate::action_bus::Action::PlayBattleDefault,
                     crate::action_bus::ActionSource::Frontend {
                         cmd: "cmd_execute_panel_action:battle".into(),
                     },
-                );
-                Ok(())
+                )?;
+                hide_panel(&app)
             }
             "gomoku" => {
-                hide_panel(&app)?;
-                crate::action_bus::ActionBus::dispatch(
+                crate::action_bus::ActionBus::dispatch_result(
                     &app,
                     crate::action_bus::Action::PlayGomokuDefault,
                     crate::action_bus::ActionSource::Frontend {
                         cmd: "cmd_execute_panel_action:gomoku".into(),
                     },
-                );
-                Ok(())
+                )?;
+                hide_panel(&app)
             }
             "arena" => {
-                hide_panel(&app)?;
-                crate::action_bus::ActionBus::dispatch(
+                crate::action_bus::ActionBus::dispatch_result(
                     &app,
                     crate::action_bus::Action::PlayArenaDefault,
                     crate::action_bus::ActionSource::Frontend {
                         cmd: "cmd_execute_panel_action:arena".into(),
                     },
-                );
-                Ok(())
+                )?;
+                hide_panel(&app)
             }
             "beads" => {
-                hide_panel(&app)?;
-                crate::action_bus::ActionBus::dispatch(
+                crate::action_bus::ActionBus::dispatch_result(
                     &app,
                     crate::action_bus::Action::PlayBeadsDefault,
                     crate::action_bus::ActionSource::Frontend {
                         cmd: "cmd_execute_panel_action:beads".into(),
                     },
-                );
-                Ok(())
+                )?;
+                hide_panel(&app)
             }
             "invasion" => {
-                hide_panel(&app)?;
-                crate::action_bus::ActionBus::dispatch(
+                crate::action_bus::ActionBus::dispatch_result(
                     &app,
                     crate::action_bus::Action::PlayInvasionDefault,
                     crate::action_bus::ActionSource::Frontend {
                         cmd: "cmd_execute_panel_action:invasion".into(),
                     },
-                );
-                Ok(())
+                )?;
+                hide_panel(&app)
             }
             "music" => {
                 hide_panel(&app)?;
@@ -242,6 +236,24 @@ pub async fn cmd_hide_panel(app: AppHandle) -> Result<(), String> {
     hide_panel(&app)
 }
 
+/// 按前端当前视图调整面板高度，并重新定位到宠物附近。
+#[tauri::command]
+pub async fn cmd_resize_panel(app: AppHandle, height: f64) -> Result<(), String> {
+    if !height.is_finite() {
+        return Err("面板高度无效".into());
+    }
+    let Some(panel) = app.get_webview_window("panel") else {
+        return Ok(());
+    };
+    let (width, _) = panel_size_from_config();
+    let height = height.clamp(MIN_PANEL_H, MAX_PANEL_H);
+    panel
+        .set_size(LogicalSize::new(width, height))
+        .map_err(|e| e.to_string())?;
+    position_near_pet(&app, &panel);
+    Ok(())
+}
+
 fn hide_panel(app: &AppHandle) -> Result<(), String> {
     if let Some(w) = app.get_webview_window("panel") {
         w.hide().map_err(|e| e.to_string())?;
@@ -278,7 +290,10 @@ fn position_near_pet(app: &AppHandle, panel: &tauri::WebviewWindow) {
     let monitor_pos = monitor.position();
 
     let scale = panel.scale_factor().unwrap_or(1.0);
-    let (panel_w, panel_h) = panel_size_from_config();
+    let (panel_w, panel_h) = panel
+        .inner_size()
+        .map(|size| (size.width as f64 / scale, size.height as f64 / scale))
+        .unwrap_or_else(|_| panel_size_from_config());
     let pw = panel_w * scale;
     let ph = panel_h * scale;
 
@@ -311,6 +326,11 @@ fn position_near_pet(app: &AppHandle, panel: &tauri::WebviewWindow) {
     }
     if px > screen_right {
         px = screen_right;
+    }
+    // 动态变高后也要保持在显示器内；面板本身高于屏幕时不再做反向夹取。
+    let screen_top = monitor_pos.y + 8;
+    if ph <= monitor_size.height as f64 - 16.0 {
+        py = py.clamp(screen_top, screen_bottom);
     }
 
     let _ = panel.set_position(PhysicalPosition::new(px, py));
@@ -374,13 +394,13 @@ mod tests {
     #[test]
     fn test_load_panel_actions_from_yml() {
         let config = bitcat_core::panel_action::PanelActionConfig::load(PANEL_CONFIG_PATH).unwrap();
-        assert_eq!(config.defaults.width, 480);
-        assert_eq!(config.defaults.height, 420);
-        assert_eq!(config.defaults.columns, 3);
-        assert_eq!(config.defaults.rows, 3);
+        assert_eq!(config.defaults.width, 360);
+        assert_eq!(config.defaults.height, 290);
+        assert_eq!(config.defaults.columns, 2);
+        assert_eq!(config.defaults.rows, 4);
 
         for action_id in [
-            "game", "memory", "catch", "battle", "gomoku", "arena", "beads", "invasion", "music",
+            "game", "memory", "catch", "battle", "gomoku", "arena", "beads", "invasion",
         ] {
             assert!(config.actions.contains_key(action_id));
         }
@@ -390,7 +410,7 @@ mod tests {
     fn test_panel_actions_are_builtin_games() {
         let config = bitcat_core::panel_action::PanelActionConfig::load(PANEL_CONFIG_PATH).unwrap();
         for action_id in [
-            "game", "memory", "catch", "battle", "gomoku", "arena", "beads", "invasion", "music",
+            "game", "memory", "catch", "battle", "gomoku", "arena", "beads", "invasion",
         ] {
             let action = config.actions.get(action_id).unwrap();
             assert_eq!(

@@ -267,7 +267,10 @@
     sendBtnEl.classList.toggle('stop', busy);
     var stopText = stopping ? '正在停止' : '已停止';
     if (controlNoteEl && controlNoteEl.textContent !== stopText) controlNoteEl.textContent = stopText;
-    if (inputRowEl) inputRowEl.setAttribute('aria-busy', submitting || stopping ? 'true' : 'false');
+    if (inputRowEl) {
+      inputRowEl.setAttribute('aria-busy', submitting || stopping ? 'true' : 'false');
+      inputRowEl.classList.toggle('has-value', Boolean(inputEl && inputEl.value.trim()));
+    }
     renderHeaderStatus();
   }
 
@@ -360,11 +363,15 @@
     }
   }
 
-  function syncInputLayout() {
+  function resizeComposerInput() {
     if (inputEl && inputEl.tagName === 'TEXTAREA') {
       inputEl.style.height = 'auto';
       inputEl.style.height = Math.max(32, Math.min(74, inputEl.scrollHeight)) + 'px';
     }
+  }
+
+  function syncInputLayout() {
+    resizeComposerInput();
     updateComposer();
     autoResize();
   }
@@ -925,6 +932,11 @@
     if (!inputEl) return;
     inputEl.value = text || '';
     draftRevision += 1;
+    // 快捷提示按钮会在新请求开始后被正文替换，先把焦点交回输入框，
+    // 用户才能立即继续补充下一句，而不必重新点击。
+    inputEl.focus();
+    inputEl.setSelectionRange(inputEl.value.length, inputEl.value.length);
+    updateComposer();
     submitChat();
   }
 
@@ -1098,9 +1110,6 @@
         else setFeedback('猫还在回复，你可以先写下一句。');
       }
       else submitChat();
-    } else if (e.key === 'Escape') {
-      e.preventDefault();
-      hide();
     }
   }
 
@@ -1536,7 +1545,11 @@
                  ' userArmed=' + userResizeArmed +
                  ' programmatic=' + programmaticResize);
           }
-          syncInputLayout();
+          // 原生 resize 可能来自 Rust 的屏幕放置裁切，不能再触发整窗 autoResize，
+          // 否则会形成“内容撑高 → placement 裁短 → onResized 再撑高”的反馈环。
+          // 这里只更新输入框自身高度；内容变化仍由 setText/syncInputLayout 驱动。
+          resizeComposerInput();
+          updateComposer();
         }).catch(function(e) {
           diag('resize read failed: ' + e);
         });
@@ -1616,6 +1629,14 @@
     });
     updateComposer();
   }
+
+  document.addEventListener('keydown', function(e) {
+    if (e.key !== 'Escape' || isComposing || e.isComposing || e.keyCode === 229) return;
+    if (document.body.classList.contains('hidden')) return;
+    e.preventDefault();
+    e.stopPropagation();
+    hide();
+  });
 
   document.addEventListener('DOMContentLoaded', init);
 

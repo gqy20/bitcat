@@ -10,7 +10,7 @@
 
 | 能力 | 状态 |
 |------|------|
-| v2 宠物资源包系统（manifest + spritesheet + 设置页选择） | 已落地；当前打包保留 15 个原版猫包 + 11 个 `cat-pixel-*` 试用包，默认仍为 `cat-tabby`（2026-10-02 源码校准） |
+| v2 宠物资源包系统（manifest + spritesheet + 设置页选择） | 已落地；当前打包保留 15 个原版猫包 + 11 个 `cat-pixel-*` 试用包，默认改为 `cat-pixel-tabby`，设置页只展示像素猫（2026-11-28 校准） |
 | 语义宠物动画（非均匀帧时长 + 瞬态 repeat+fallback + idle variants） | 已有（2026-05-13 增强，2026-05-17 收敛到 v2 pack） |
 | AI 对话（Anthropic Claude via rig 0.42，流式输出） | 已有 |
 | 16 个内置工具（launch/shell/read_file/get_time/recent_screenshots/search_memory/remember/reminder/hotkey/clipboard/foreground/dance/start_game 等） | 已有；工具说明以 rig schema 为主，prompt 只保留高风险政策 |
@@ -114,7 +114,7 @@ BitCat 当前不是 Web 应用套壳，而是 **Windows-first 的 Rust 桌面自
 | App crate | Rust 2021 + Tauri 2 | `app/Cargo.toml`, `app/tauri.conf.json` | 桌面窗口、托盘、全局快捷键、IPC |
 | UI Runtime | WebView2 via Tauri | `tauri.conf.json` `frontendDist: ./frontend-dist` | 多窗口透明桌宠；发行目录由 `xtask prepare-frontend` 和 app build script 准备 |
 | Frontend | Vanilla HTML/CSS/JS + Canvas | `app/frontend/*.html`, `app/frontend/js/*.js` | 无框架和前端打包器；Rust 工具准备发行目录，Node 用于测试及资源生成脚本 |
-| Pet Assets | v2 manifest + 15 个原版猫包 / 11 个像素试用包 | `app/frontend/__fixtures__/pets/*/manifest.json`, `app/frontend/js/sprite-loader.js` | 默认加载 `cat-tabby`，旧非猫资源不打包；设置页展示的 preset 是选择列表，bundled 清单以资源目录与打包流程为准 |
+| Pet Assets | v2 manifest + 15 个原版猫包 / 11 个像素试用包 | `app/frontend/__fixtures__/pets/*/manifest.json`, `app/frontend/js/sprite-loader.js` | 默认加载 `cat-pixel-tabby`，空值和旧默认 `cat-tabby` 自动映射；设置页只展示 11 个像素预设，旧非猫资源不打包 |
 | Frontend Tests | Vitest 3 + jsdom | `app/frontend/package.json`, `vitest.config.ts` | 测试 `bubble/pet/game/sprite` 等纯 JS 逻辑 |
 | AI Agent | `rig` 0.42 facade + Anthropic provider | `core/src/agent.rs`, `core/src/vision.rs` | 流式对话、Tool、Extractor、Vision 结构化输出 |
 | Reminder Personalizer | rig Extractor（no-tool） | `core/src/reminder_personalizer.rs`, `config/prompts.yml` | 到期提醒短文案可选 AI 润色，失败回退原始提醒 |
@@ -200,10 +200,10 @@ panel / AI start_game → ActionBus 内置游戏动作
 
 | 游戏 | 操作 | 复杂度 |
 |------|------|--------|
-| 毛线球大作战（Snake） | 方向键转向，A 加速 | 已落地 |
+| 单词贪吃蛇（Snake） | 方向键转向，A 加速 | 已落地 |
 | 翻牌配对（Memory） | 方向键移动 + A 翻牌 | 已落地 |
 | 接食物（Catch） | 方向键移动篮子 | 已落地 |
-| 飞机守护战（Battle） | 方向键移动，A 射击，X/Y/L1 技能 | 已落地 |
+| 守护召唤战（Battle） | 方向键移动，A 射击，X/Y/L1 技能 | 已落地 |
 | 五子棋（Gomoku） | 棋盘落子 + AI 思路/讲解 | 已落地；结构化 commentary 已稳定 |
 | 猫猫擂台（Arena） | 3D 对战训练 | 已落地 |
 | Pixel Beads（Beads） | 调色/放置/撤销 | 已落地 |
@@ -338,7 +338,7 @@ panel / AI start_game → ActionBus 内置游戏动作
 ### C2. 动画增强
 
 - ~~呼吸微动、眨眼、走路改进~~ ✅ **已完成 (2026-05-13)** — 非均匀帧时长 + 瞬态 repeat+fallback
-- ~~硬编码小猫迁移到资源包~~ ✅ **已完成 (2026-05-17)** — v2-only manifest loader，默认 `cat-tabby`；2026-06-08 收敛为 15 个内置猫咪品种
+- ~~硬编码小猫迁移到资源包~~ ✅ **已完成 (2026-05-17)** — v2-only manifest loader，迁移时默认 `cat-tabby`；2026-06-08 收敛为 15 个内置猫咪品种，2026-11-28 默认改为 `cat-pixel-tabby`
 - ~~语义短动作 overlay~~ ✅ **已完成 (2026-05-17)** — manifest action timeline，`observe/nudge/acknowledge/blocked/dragging` 可用于截图、输入和拖拽反馈
 - ~~宠物资源包发布策略第一轮~~ ✅ **已完成 (2026-06-08)** — 当时收敛为 15 个 `cat-*` 原版猫包并移除旧非猫形象；2026-09-27 后新增 11 个像素试用包，当前打包边界见 [plan/pet-asset-packaging.md](plan/pet-asset-packaging.md)
 - 粒子系统迁移到 Three.js Points
@@ -432,7 +432,7 @@ oc-claw 的状态宠物可以作为参考，但 BitCat 应把状态直接接进�
 - 等待队列：优先显示需要用户确认、测试失败、merge conflict、权限询问的任务。
 - 历史记录：按项目和日期查看最近 Agent 做过什么。
 
-当前 UI 先落在独立 `agent-watch` 浮动任务栈、设置页“Agent 看管”区域和顶部通知窗口，暂未把完整 Agent 管理页塞进主 panel。后续如果要进入手柄工作流，再把浮动窗能力收敛到 panel 页签，并补“已查看”标记，避免 done/waiting 提醒重复打扰。
+当前 UI 先落在独立 `agent-watch` 浮动任务栈、设置页“Agent 看管”区域和顶部通知窗口，暂未把完整 Agent 管理页塞进主 panel。“已查看”标记已落地（2026-11-26）：卡片 × 升级为 ack，置 quiet 隐藏并抑制同一 episode 的重复提醒，直到更新的待处理/失败 episode 才重新浮现；后续如果要进入手柄工作流，再把浮动窗能力收敛到 panel 页签。
 
 手柄映射建议：
 
@@ -450,7 +450,7 @@ oc-claw 的状态宠物可以作为参考，但 BitCat 应把状态直接接进�
 
 1. `open_agent_workspace`：打开会话对应目录或终端。
 2. `copy_agent_prompt`：复制后续提示到剪贴板，让用户自己粘贴。
-3. `run_project_test`：按项目约定执行 `make test-core` / `npx vitest run` 等安全命令。
+3. `run_project_test`：按项目约定执行 `make test-core` / `pnpm vitest run` 等安全命令。
 4. `summarize_agent_session`：读取会话日志，生成短摘要写入记忆。
 5. `nudge_agent`：仅对显式支持 hook/stdin 的工具发送下一步提示，默认需要确认。
 
@@ -478,8 +478,8 @@ pet/bubble/panel ──→ E2 状态呈现与手柄操作
 
 推荐最短路径：
 
-1. E1 已有本地/远程只读 MVP：继续补 JSONL watcher、PID 存活检测和真实 hook 端到端回归。
-2. E2 已有浮动任务栈和顶部通知：下一步收敛到 panel 页签，补已查看/静音/置顶等交互。
+1. E1 已有本地/远程只读 MVP：继续补 JSONL watcher、PID 存活检测和真实 hook 端到端回归。信噪比治理已落地（2026-11-26）：空闲 Notification、PostToolUseFailure、PermissionDenied 不再误报「待处理/遇到异常」；远程失联会话于 2026-11-28 降级为「连接中断·状态待确认」，不再计入运行徽章，终态仍保持完成/失败。游戏 HUD 去重已落地（2026-11-27）：Gomoku/Invasion/Snake 不再 DOM+Canvas 双显，Battle/Arena 专用 HUD 单一来源，初始化不再闪现默认 HUD。
+2. E2 已有浮动任务栈和顶部通知：已查看标记已落地（2026-11-26）；Agent Watch 展开正文、Pet Inbox 元信息、设置页提醒计数等重复展示已于 2026-11-27 清理。下一步收敛到 panel 页签，补静音/置顶等交互。
 3. 复用 B4：把会话控制动作纳入同一套审计和安全提示。
 4. 最后考虑 E3/E4：可控唤醒、多工作区、远程机 sidecar。
 
@@ -608,7 +608,7 @@ Steam 版必须把 AI 能力和高权限能力做成可解释、可关闭、可�
 4. **发布版默认权限收敛**：高风险工具不因“AI 想调用”自动执行。Rust 负责 schema、权限、审计和执行边界，模型只负责建议和生成结构化意图。
 5. **诊断日志分级**：发布版日志继续保留故障复盘字段，但大文本、图片、隐私正文不裸写 INFO；用户可以关闭或清理诊断数据。
 
-2026-10-02 边界核对：单条长期记忆/提醒删除和诊断 ZIP 导出已有实现；六类数据统一查看/导出/删除仍待做。通知提示音总开关及提醒/Agent Watch 来源开关当前默认开启，与发布目标“默认静音”存在偏差；“全部收权”目前需要确认后再保存，尚未满足 ≤2 次点击的收回目标。这些偏差需在 D3 收敛并做首次启动回归。
+2026-10-02 边界核对：单条长期记忆/提醒删除和诊断 ZIP 导出已有实现；六类数据统一查看/导出/删除仍待做。通知提示音总开关及提醒/Agent Watch 来源开关已于 2026-11-26 收敛为默认关闭（默认静音达成），已保存的覆盖层不受默认值变化影响；“全部收权”目前需要确认后再保存，尚未满足 ≤2 次点击的收回目标。这些偏差需在 D3 收敛并做首次启动回归。
 
 ### D4. 核心玩法收束
 
@@ -667,7 +667,7 @@ PetEvent + points + achievements + Steam stats
 发布前每个 build 必须过这些检查：
 
 - `make test-fast`
-- `cd app/frontend && npx vitest run`
+- `cd app/frontend && pnpm vitest run`
 - `make release` 或 `make dist`
 - 干净 Windows 用户目录启动，不依赖开发环境 `.env` 或源码路径
 - 无 Steam 客户端 / 有 Steam 客户端 / Steam AppID 缺失三种模式均有可解释行为
@@ -768,7 +768,7 @@ F3(恐慌测试) ──→ D1(权限向导) 向导即首次信任建立，截图
 | **B2** | Token 追踪 + 设置页统计 | 已完成 MVP | 0 | Done |
 | **B3** | Extractor 改造主链路 | 已完成 | 0 | Done |
 | **B3 cleanup** | 删除旧 raw helper / parser / 惰性配置 | 已完成，净删为主 | 0 | Done |
-| **Pet v2 assets** | 宠物 manifest loader、默认 `cat-tabby`、15 个原版猫包 + 11 个像素试用包、catalog preset | 已完成；用户目录加载、资源诊断和体积预算为 P2 打磨 | 0 | Done/P2 follow-up |
+| **Pet v2 assets** | 宠物 manifest loader、默认 `cat-pixel-tabby`、15 个原版猫包 + 11 个像素试用包、仅像素 catalog preset | 已完成；用户目录加载、资源诊断和体积预算为 P2 打磨 | 0 | Done/P2 follow-up |
 | **B6** | 程序化提醒 + 顶部通知 + 提示音 | create/list/cancel、scheduler、notification island、AI personalizer 已完成；剩余费用/批量/更多动作工具打磨 | 0 | Done/P2 follow-up |
 | **E1** | AI 编码工具会话监听 | 本地 Claude/Codex hook + Remote LAN ingest/viewer MVP 已完成；剩余 JSONL watcher、PID 存活和端到端回归 | 0 | Done/P1 follow-up |
 | **E2** | 桌宠化 Agent 状态管理 | 独立浮动任务栈 + 顶部通知已完成；剩余 panel 收敛、已查看去重和手柄入口 | 0 | Done/P1 follow-up |
@@ -803,7 +803,7 @@ F3(恐慌测试) ──→ D1(权限向导) 向导即首次信任建立，截图
 | B5 记忆 | grep-first 长期记忆主链路已可用 | 减少默认预塞上下文；让 `search_memory` 按需召回后再由模型压缩判断 |
 | B7 积分与成就 | points JSONL、等级、成就和设置页展示已可用 | 接成长上下文、按等级能力 gate、商店、每日任务和心情系统 |
 | D4 Invasion | MVP 可运行，真实投影、结束 details、专属 points/checklist 已接入 | 跑真机窗口/手柄 smoke；继续微调敌人节奏、目标反馈和 Steam achievement 映射 |
-| Pet v2 assets | 15 个原版猫包 + 11 个像素试用包，默认 `cat-tabby`，旧非猫资源不打包 | P2：用户目录加载、资源诊断、体积预算、外部包/DLC 分层 |
+| Pet v2 assets | 15 个原版猫包 + 11 个像素试用包，默认 `cat-pixel-tabby`，选择器只展示像素猫，旧默认自动映射 | P2：用户目录加载、资源诊断、体积预算、外部包/DLC 分层 |
 | 音乐响应舞动 | 第一版音乐模式可用 | 增强舞感状态机、fake source 诊断、节奏/静音/高潮回落表现 |
 
 ---

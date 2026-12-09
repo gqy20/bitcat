@@ -23,6 +23,12 @@
     root.classList.add(`tone-${tone || "info"}`);
   }
 
+  function setHidden(hidden) {
+    root.classList.toggle("hidden", hidden);
+    root.toggleAttribute("inert", hidden);
+    root.setAttribute("aria-hidden", String(hidden));
+  }
+
   function scheduleHide(ttlMs) {
     clearTimeout(hideTimer);
     hideTimer = setTimeout(() => hide("timeout"), Math.max(1800, Number(ttlMs) || 6000));
@@ -58,7 +64,7 @@
     actionsEl.replaceChildren(...(current.actions || []).map(renderAction));
     setTone(current.tone);
     root.classList.toggle("expanded", Boolean(current.body) || (current.actions || []).length > 0);
-    root.classList.remove("hidden");
+    setHidden(false);
     resizeWindow();
     scheduleHide(current.ttl_ms);
   }
@@ -96,11 +102,18 @@
   async function hide(reason) {
     clearTimeout(hideTimer);
     clearTimeout(clickTimer);
-    root.classList.add("hidden");
+    setHidden(true);
     root.classList.remove("expanded");
     invoke?.("cmd_notification_resize", { height: 75 }).catch(() => {});
     current = null;
     setTimeout(() => {
+      if (root.classList.contains("hidden")) {
+        const activeElement = document.activeElement;
+        if (activeElement?.blur && root.contains(activeElement)) {
+          activeElement.blur();
+        }
+        actionsEl.replaceChildren();
+      }
       if (queue.length) {
         showNow(queue.shift());
       } else if (reason !== "local-only" && invoke) {
@@ -110,31 +123,60 @@
   }
 
   root.addEventListener("click", () => {
-    if (!current) return;
+    if (!current || root.classList.contains("hidden")) return;
     clearTimeout(clickTimer);
     clickTimer = setTimeout(() => hide("dismiss"), 180);
   });
 
   root.addEventListener("dblclick", () => {
-    if (!current) return;
+    if (!current || root.classList.contains("hidden")) return;
     clearTimeout(clickTimer);
     root.classList.add("expanded");
     resizeWindow();
     scheduleHide(Math.max(current.ttl_ms || 6000, 8000));
   });
 
-  actionsEl.addEventListener("click", (event) => {
+  actionsEl.addEventListener("click", async (event) => {
     const button = event.target.closest("[data-action]");
-    if (!button || !current) return;
+    if (!button || !current || button.disabled || root.classList.contains("hidden") || root.hasAttribute("inert")) return;
     event.stopPropagation();
+
+    const notification = current;
     const action = button.dataset.action;
-    if (invoke) {
-      invoke("cmd_notification_action", {
+    const actionDefinition = (notification.actions || []).find((item) => String(item.id) === action);
+    const actionLabel = actionDefinition?.label || action;
+    const buttons = [...actionsEl.querySelectorAll(".notification-action")];
+
+    clearTimeout(hideTimer);
+    clearTimeout(clickTimer);
+    buttons.forEach((item) => {
+      item.disabled = true;
+      const definition = (notification.actions || []).find((entry) => String(entry.id) === item.dataset.action);
+      item.textContent = definition?.label || item.dataset.action;
+    });
+    button.textContent = "处理中…";
+    window.AgentIcons?.setText(bodyEl, escapeText(notification.body || ""));
+    setTone(notification.tone);
+
+    try {
+      if (!invoke) throw new Error("Notification action is unavailable");
+      await invoke("cmd_notification_action", {
         action,
-        reminderId: current.reminder_id || null,
-      }).catch(() => hide("local-only"));
+        reminderId: notification.reminder_id || null,
+      });
+      if (current === notification) hide("local-only");
+    } catch {
+      if (current !== notification) return;
+      clearTimeout(hideTimer);
+      buttons.forEach((item) => {
+        item.disabled = false;
+      });
+      button.textContent = "重试";
+      setTone("danger");
+      root.classList.add("expanded");
+      window.AgentIcons?.setText(bodyEl, `${actionLabel}没有成功，请重试。`);
+      resizeWindow();
     }
-    hide("local-only");
   });
 
   window.__notificationShow = show;

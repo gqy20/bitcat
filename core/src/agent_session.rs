@@ -1,8 +1,9 @@
 //! Claude Code 会话状态模型。
 //!
 //! 本模块把外部编码 Agent 的原始事件压缩成稳定的 `AgentSession` 状态，
-//! 让 app 和前端不需要理解 Claude Code hook 的字段细节。它只保存短 preview
-//! 和可排序的状态元数据，避免把大工具输入或完整对话历史写进 UI 状态。
+//! 用来源和可见性区分交互任务、子代理与提供方内部请求。它让 app 和前端不需要
+//! 理解各 hook 的字段细节，只保存短 preview 和可排序的状态元数据，避免把大工具输入
+//! 或完整对话历史写进 UI 状态。
 //!
 //! 路径派生（项目名、文件名 preview）刻意不用 `std::path::Path`：Agent Watch
 //! 会展示远程机器上报的会话，本机可能是 Linux/macOS 而远端是 Windows，
@@ -28,6 +29,43 @@ pub enum AgentSource {
     ZCode,
     Pi,
     OpenCode,
+}
+
+/// 会话在用户任务模型中的来源。
+///
+/// `Interactive` 是用户发起的主任务；`Subagent` 是主任务内部的子代理；
+/// `ProviderInternal` 是提供方为建议、记忆整理等用途创建的临时会话。
+/// 内部会话默认不进入 Agent Watch，只有出现工具、等待或错误时才提升为可见。
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentSessionOrigin {
+    #[default]
+    Interactive,
+    Subagent,
+    ProviderInternal,
+}
+
+impl AgentSessionOrigin {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Interactive => "interactive",
+            Self::Subagent => "subagent",
+            Self::ProviderInternal => "provider_internal",
+        }
+    }
+
+    /// 合并后续事件带来的来源信息。
+    ///
+    /// 来源只能提升，不能把已经确认的交互任务或子代理重新降级为内部请求。
+    /// 这保证 Codex 的 fork SessionStart 先被标记为内部、随后真实用户提示
+    /// 或工具事件仍能正常把会话提升出来。
+    pub fn merge(self, incoming: Self) -> Self {
+        match (self, incoming) {
+            (Self::Subagent, _) | (_, Self::Subagent) => Self::Subagent,
+            (Self::Interactive, _) | (_, Self::Interactive) => Self::Interactive,
+            (Self::ProviderInternal, Self::ProviderInternal) => Self::ProviderInternal,
+        }
+    }
 }
 
 /// `Waiting` 状态的具体原因：等权限批准是阻塞型，比等下一次输入更紧急。
@@ -160,6 +198,8 @@ impl AgentStatus {
 pub struct AgentSession {
     pub session_id: String,
     pub source: AgentSource,
+    #[serde(default)]
+    pub origin: AgentSessionOrigin,
     pub workspace: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_session_id: Option<String>,
@@ -203,6 +243,19 @@ impl AgentSession {
         self.status.is_active()
     }
 
+    /// 是否应进入用户可见的 Agent Watch 快照。
+    ///
+    /// 提供方内部请求默认安静；一旦实际运行工具、需要用户处理或失败，
+    /// 就视为真实任务并自动提升，避免过滤掉需要关注的问题。
+    pub fn is_user_visible(&self) -> bool {
+        match self.origin {
+            AgentSessionOrigin::ProviderInternal => {
+                self.has_run_tools || self.needs_user || self.status == AgentStatus::Error
+            }
+            AgentSessionOrigin::Interactive | AgentSessionOrigin::Subagent => true,
+        }
+    }
+
     pub fn workspace_name(&self) -> String {
         workspace_name(&self.workspace)
     }
@@ -217,6 +270,7 @@ impl AgentSession {
             self.status_changed_at_ms = event.at_ms;
         }
         self.status = event.status;
+        self.origin = self.origin.merge(event.origin);
         self.updated_at_ms = event.at_ms;
         self.needs_user = event.status.needs_user() || event.needs_user;
         if !event.workspace.is_empty() {
@@ -297,6 +351,7 @@ impl AgentSession {
     fn visible_fingerprint(&self) -> Vec<u8> {
         let mut out = Vec::new();
         out.extend_from_slice(self.status.as_str().as_bytes());
+        out.extend_from_slice(self.origin.as_str().as_bytes());
         out.push(self.needs_user as u8);
         out.extend_from_slice(self.workspace.as_bytes());
         out.extend(self.tool_name.iter().flat_map(|v| v.as_bytes()));
@@ -327,6 +382,8 @@ impl AgentSession {
 pub struct AgentSessionEvent {
     pub session_id: String,
     pub source: AgentSource,
+    #[serde(default)]
+    pub origin: AgentSessionOrigin,
     pub workspace: String,
     pub parent_session_id: Option<String>,
     pub status: AgentStatus,
@@ -354,6 +411,7 @@ impl AgentSessionEvent {
         AgentSession {
             session_id: self.session_id,
             source: self.source,
+            origin: self.origin,
             workspace: self.workspace,
             parent_session_id: self.parent_session_id,
             status: self.status,
@@ -386,6 +444,8 @@ impl AgentSessionEvent {
 pub struct AgentSessionView {
     pub session_id: String,
     pub source: String,
+    #[serde(default)]
+    pub origin: AgentSessionOrigin,
     pub workspace: String,
     pub workspace_name: String,
     pub machine: Option<String>,
@@ -418,6 +478,9 @@ pub struct AgentSessionView {
     pub subtasks_recent_done: u32,
     pub updated_at_ms: u64,
     pub age_sec: u64,
+    /// 远程设备连接已失联；保留原 status 供恢复，但展示层不得再当作运行中。
+    #[serde(default)]
+    pub connection_stale: bool,
     pub display: AgentSessionDisplay,
 }
 
@@ -427,6 +490,7 @@ impl AgentSessionView {
         Self {
             session_id: session.session_id.clone(),
             source: session.source.as_str().to_string(),
+            origin: session.origin,
             workspace: session.workspace.clone(),
             workspace_name: session.workspace_name(),
             machine: session.machine.clone(),
@@ -435,8 +499,14 @@ impl AgentSessionView {
             status_label: session.status.label().to_string(),
             tool_name: session.tool_name.clone(),
             tool_input_preview: session.tool_input_preview.clone(),
-            user_prompt_preview: session.user_prompt_preview.clone(),
-            last_response_preview: session.last_response_preview.clone(),
+            user_prompt_preview: session
+                .user_prompt_preview
+                .as_deref()
+                .and_then(|value| compact_preview(value, 160)),
+            last_response_preview: session
+                .last_response_preview
+                .as_deref()
+                .and_then(|value| compact_preview(value, 160)),
             background: session.background,
             agent_id: session.agent_id.clone(),
             agent_type: session.agent_type.clone(),
@@ -451,6 +521,7 @@ impl AgentSessionView {
             subtasks_recent_done: 0,
             updated_at_ms: session.updated_at_ms,
             age_sec,
+            connection_stale: false,
             display: AgentSessionDisplay::from_session(session, age_sec),
         }
     }
@@ -498,23 +569,34 @@ impl AgentSessionDisplay {
         let detail = match session.status {
             AgentStatus::Waiting => action
                 .detail
-                .or_else(|| session.user_prompt_preview.clone())
-                .unwrap_or_else(|| format!("{project} 等待确认")),
+                .or_else(|| {
+                    session
+                        .user_prompt_preview
+                        .as_deref()
+                        .and_then(|value| compact_preview(value, 72))
+                })
+                .unwrap_or_else(|| "等待确认".to_string()),
             AgentStatus::Error => session
                 .last_response_preview
-                .clone()
+                .as_deref()
+                .and_then(|value| compact_preview(value, 72))
                 .or(action.detail)
-                .unwrap_or_else(|| format!("{project} 返回了错误")),
+                .unwrap_or_else(|| "返回了错误".to_string()),
             AgentStatus::Done => session
                 .last_response_preview
                 .as_deref()
                 .and_then(|text| compact_preview(text, 72))
                 .or_else(|| action.detail.clone())
-                .unwrap_or_else(|| format!("{project} 的任务已结束")),
+                .unwrap_or_else(|| "任务已结束".to_string()),
             _ => action
                 .detail
-                .or_else(|| session.user_prompt_preview.clone())
-                .unwrap_or_else(|| project.clone()),
+                .or_else(|| {
+                    session
+                        .user_prompt_preview
+                        .as_deref()
+                        .and_then(|value| compact_preview(value, 72))
+                })
+                .unwrap_or_default(),
         };
 
         Self {
@@ -537,6 +619,9 @@ impl AgentSessionDisplay {
 /// - 或生命周期极短且从未运行过工具（`pi -p` / `opencode run` 这类脚本式
 ///   单句调用），避免浮窗反复冒出秒级卡片。
 fn is_quiet(session: &AgentSession, age_sec: u64) -> bool {
+    if !session.is_user_visible() {
+        return true;
+    }
     if session.background && session.status == AgentStatus::Done {
         return age_sec >= BACKGROUND_DONE_QUIET_AFTER_SEC;
     }
@@ -609,8 +694,14 @@ fn action_summary(session: &AgentSession) -> ActionSummary {
         if session.agent_id.is_some() {
             let detail = session
                 .user_prompt_preview
-                .clone()
-                .or_else(|| session.last_response_preview.clone())
+                .as_deref()
+                .and_then(|value| compact_preview(value, 72))
+                .or_else(|| {
+                    session
+                        .last_response_preview
+                        .as_deref()
+                        .and_then(|value| compact_preview(value, 72))
+                })
                 .or_else(|| session.agent_type.clone());
             return ActionSummary {
                 label: "Agent".to_string(),
@@ -621,8 +712,14 @@ fn action_summary(session: &AgentSession) -> ActionSummary {
         if session.task_id.is_some() {
             let detail = session
                 .user_prompt_preview
-                .clone()
-                .or_else(|| session.last_response_preview.clone());
+                .as_deref()
+                .and_then(|value| compact_preview(value, 72))
+                .or_else(|| {
+                    session
+                        .last_response_preview
+                        .as_deref()
+                        .and_then(|value| compact_preview(value, 72))
+                });
             return ActionSummary {
                 label: "Task".to_string(),
                 headline: None,
@@ -830,11 +927,38 @@ fn generic_detail(value: &str) -> Option<String> {
 }
 
 fn compact_preview(value: &str, max_chars: usize) -> Option<String> {
-    let text = value.split_whitespace().collect::<Vec<_>>().join(" ");
+    let text = strip_markdown_noise(value);
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if text.is_empty() {
         return None;
     }
     Some(compact_middle(&text, max_chars))
+}
+
+/// Remove lightweight Markdown punctuation from compact plain-text previews.
+///
+/// Agent Watch cards are not Markdown surfaces: rendering bold/code/links would
+/// add layout and sanitisation cost for very little value. Keep the words, drop
+/// the markers so snippets never show raw `**` or backticks.
+fn strip_markdown_noise(value: &str) -> String {
+    let text = value.replace("**", "").replace('`', "");
+    let mut lines = Vec::new();
+    for line in text.lines() {
+        let mut line = line.trim_start();
+        while line.starts_with('#') {
+            line = line.trim_start_matches('#').trim_start();
+        }
+        for prefix in ["- ", "* ", "+ ", "> "] {
+            if let Some(rest) = line.strip_prefix(prefix) {
+                line = rest;
+                break;
+            }
+        }
+        if !line.is_empty() {
+            lines.push(line);
+        }
+    }
+    lines.join(" ")
 }
 
 fn compact_middle(value: &str, max_chars: usize) -> String {
@@ -998,6 +1122,7 @@ mod tests {
         AgentSessionEvent {
             session_id: id.into(),
             source: AgentSource::ClaudeCode,
+            origin: AgentSessionOrigin::Interactive,
             workspace: format!("D:\\work\\{id}"),
             parent_session_id: None,
             status,
@@ -1022,6 +1147,22 @@ mod tests {
     #[test]
     fn preview_truncates_on_char_boundary() {
         assert_eq!(preview_text("你好世界abc", 3).as_deref(), Some("你好世…"));
+    }
+
+    #[test]
+    fn preview_strips_markdown_noise() {
+        assert_eq!(
+            compact_preview("**可以迁到** `DeepSeek` Ha...", 160).as_deref(),
+            Some("可以迁到 DeepSeek Ha...")
+        );
+        assert_eq!(
+            compact_preview("## 标题\n- 第一项\n> 说明", 160).as_deref(),
+            Some("标题 第一项 说明")
+        );
+        assert_eq!(
+            preview_text("保留 __init__ 标识符", 160).as_deref(),
+            Some("保留 __init__ 标识符")
+        );
     }
 
     #[test]
@@ -1188,6 +1329,83 @@ mod tests {
         session.tool_input_preview = Some(r#"{"command":"large raw payload"}"#.into());
         let view = AgentSessionView::from_session(&session, 6100);
         assert!(view.display.headline.is_empty());
+    }
+
+    #[rstest]
+    #[case(AgentStatus::Waiting, "等待确认")]
+    #[case(AgentStatus::Error, "返回了错误")]
+    #[case(AgentStatus::Done, "任务已结束")]
+    fn display_fallback_detail_omits_project_name(
+        #[case] status: AgentStatus,
+        #[case] expected: &str,
+    ) {
+        let session = event("project-name", status, 1000).into_session();
+        let view = AgentSessionView::from_session(&session, 1100);
+        assert_eq!(view.display.project, "project-name");
+        assert_eq!(view.display.detail, expected);
+    }
+
+    #[test]
+    fn working_without_content_has_empty_detail() {
+        let session = event("project-name", AgentStatus::Working, 1000).into_session();
+        let view = AgentSessionView::from_session(&session, 1100);
+        assert_eq!(view.display.project, "project-name");
+        assert!(view.display.detail.is_empty());
+    }
+
+    #[test]
+    fn origin_only_promotes_and_never_downgrades_real_tasks() {
+        assert_eq!(
+            AgentSessionOrigin::ProviderInternal.merge(AgentSessionOrigin::Interactive),
+            AgentSessionOrigin::Interactive
+        );
+        assert_eq!(
+            AgentSessionOrigin::Interactive.merge(AgentSessionOrigin::ProviderInternal),
+            AgentSessionOrigin::Interactive
+        );
+        assert_eq!(
+            AgentSessionOrigin::Subagent.merge(AgentSessionOrigin::Interactive),
+            AgentSessionOrigin::Subagent
+        );
+    }
+
+    #[test]
+    fn provider_internal_working_is_hidden_but_attention_signals_promote_it() {
+        let mut internal = event("internal", AgentStatus::Working, 1000);
+        internal.origin = AgentSessionOrigin::ProviderInternal;
+        let session = internal.into_session();
+        assert!(!session.is_user_visible());
+        assert!(
+            AgentSessionView::from_session(&session, 2_000)
+                .display
+                .quiet
+        );
+
+        let mut waiting = event("internal", AgentStatus::Waiting, 2_000);
+        waiting.origin = AgentSessionOrigin::ProviderInternal;
+        assert!(waiting.into_session().is_user_visible());
+
+        let mut tool = event("internal", AgentStatus::ToolRunning, 2_000);
+        tool.origin = AgentSessionOrigin::ProviderInternal;
+        assert!(tool.into_session().is_user_visible());
+
+        let mut error = event("internal", AgentStatus::Error, 2_000);
+        error.origin = AgentSessionOrigin::ProviderInternal;
+        assert!(error.into_session().is_user_visible());
+    }
+
+    #[test]
+    fn interactive_event_promotes_a_previous_internal_session() {
+        let mut sessions = std::collections::HashMap::new();
+        let mut start = event("fork", AgentStatus::Idle, 1000);
+        start.origin = AgentSessionOrigin::ProviderInternal;
+        apply_session_event(&mut sessions, start);
+        assert!(!sessions.get("fork").unwrap().is_user_visible());
+
+        apply_session_event(&mut sessions, event("fork", AgentStatus::Working, 2_000));
+        let session = sessions.get("fork").unwrap();
+        assert_eq!(session.origin, AgentSessionOrigin::Interactive);
+        assert!(session.is_user_visible());
     }
 
     #[test]

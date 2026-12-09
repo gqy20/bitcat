@@ -22,7 +22,13 @@ make test         # 完整 workspace
 make release      # 优化构建
 ```
 
-前端测试：`cd app/frontend && npx vitest run`
+前端依赖统一使用 pnpm（版本由 `app/frontend/package.json` 的 `packageManager` 钉住）：
+
+```bash
+cd app/frontend
+pnpm install --frozen-lockfile
+pnpm vitest run
+```
 
 ## 开发流程
 

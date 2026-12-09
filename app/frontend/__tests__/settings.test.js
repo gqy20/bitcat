@@ -35,9 +35,15 @@ function loadSettings(body = '', invoke = null) {
   // settings.js 依赖 agent_sources.js 提供的 window.AgentSources（与页面加载顺序一致）。
   dom.window.eval(fs.readFileSync(resolve(process.cwd(), 'js/agent_sources.js'), 'utf8'));
   dom.window.eval(fs.readFileSync(resolve(process.cwd(), 'js/agent_icons.js'), 'utf8'));
+  dom.window.eval(fs.readFileSync(resolve(process.cwd(), 'js/ui_state.js'), 'utf8'));
   const script = fs.readFileSync(resolve(process.cwd(), 'js/settings.js'), 'utf8');
   dom.window.eval(script);
   return { dom, helpers: dom.window.__settingsTest };
+}
+
+function loadSettingsPage(invoke = null) {
+  const html = fs.readFileSync(resolve(process.cwd(), 'settings.html'), 'utf8');
+  return loadSettings(html, invoke);
 }
 
 describe('settings reminder formatting', () => {
@@ -45,6 +51,7 @@ describe('settings reminder formatting', () => {
     const { dom, helpers } = loadSettings(`
       <div id="confirm-layer" class="confirm-layer hidden" aria-hidden="true">
         <div class="confirm-island" role="dialog">
+          <span id="confirm-dot" class="confirm-dot"></span>
           <strong id="confirm-title"></strong>
           <span id="confirm-message"></span>
           <button id="confirm-cancel" type="button"></button>
@@ -60,16 +67,82 @@ describe('settings reminder formatting', () => {
 
     const result = helpers.confirmDialog({
       title: '删除提醒',
-      message: '这个提醒会被彻底删除。',
+      message: '删除后，这条提醒会从列表移除，也不再触发。此操作无法撤销。',
       okText: '删除',
+      cancelText: '保留',
     });
     expect(dom.window.document.getElementById('confirm-layer').classList.contains('hidden')).toBe(false);
+    expect(dom.window.document.getElementById('confirm-layer').dataset.tone).toBe('danger');
+    expect(dom.window.document.getElementById('confirm-dot').textContent).toBe('!');
     expect(dom.window.document.getElementById('confirm-title').textContent).toBe('删除提醒');
+    expect(dom.window.document.getElementById('confirm-cancel').textContent).toBe('保留');
     dom.window.document.getElementById('confirm-ok').click();
 
     await expect(result).resolves.toBe(true);
     expect(browserConfirmCalled).toBe(false);
     expect(dom.window.document.getElementById('confirm-layer').classList.contains('hidden')).toBe(true);
+  });
+
+  it('focuses cancel for dangerous actions and restores the triggering control', async () => {
+    const { dom, helpers } = loadSettings(`
+      <button id="trigger" type="button">删除</button>
+      <div id="confirm-layer" class="confirm-layer hidden" aria-hidden="true">
+        <div class="confirm-island" role="dialog">
+          <strong id="confirm-title"></strong>
+          <span id="confirm-message"></span>
+          <button id="confirm-cancel" type="button"></button>
+          <button id="confirm-ok" type="button"></button>
+        </div>
+      </div>
+    `);
+    const trigger = dom.window.document.getElementById('trigger');
+    trigger.focus();
+    const result = helpers.confirmDialog({ title: '删除提醒', okText: '删除' });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    const cancel = dom.window.document.getElementById('confirm-cancel');
+    expect(dom.window.document.activeElement).toBe(cancel);
+    dom.window.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'Enter', cancelable: true }));
+
+    await expect(result).resolves.toBe(false);
+    expect(dom.window.document.activeElement).toBe(trigger);
+  });
+
+  it('traps tab focus and only confirms the focused button', async () => {
+    const { dom, helpers } = loadSettings(`
+      <div id="confirm-layer" class="confirm-layer hidden" aria-hidden="true">
+        <div class="confirm-island" role="dialog">
+          <strong id="confirm-title"></strong>
+          <span id="confirm-message"></span>
+          <button id="confirm-cancel" type="button"></button>
+          <button id="confirm-ok" type="button"></button>
+        </div>
+      </div>
+    `);
+    const result = helpers.confirmDialog({ title: '删除提醒', okText: '删除' });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const cancel = dom.window.document.getElementById('confirm-cancel');
+    const ok = dom.window.document.getElementById('confirm-ok');
+
+    cancel.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'Tab', shiftKey: true, bubbles: true, cancelable: true }));
+    expect(dom.window.document.activeElement).toBe(ok);
+    dom.window.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true }));
+    expect(dom.window.document.activeElement).toBe(cancel);
+    ok.focus();
+    dom.window.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'Enter', cancelable: true }));
+
+    await expect(result).resolves.toBe(true);
+  });
+
+  it('refuses dangerous confirmation when the in-app dialog is unavailable', async () => {
+    const { dom, helpers } = loadSettings();
+    let browserConfirmCalled = false;
+    dom.window.confirm = () => {
+      browserConfirmCalled = true;
+      return true;
+    };
+    await expect(helpers.confirmDialog({ title: '删除提醒', okText: '删除' })).resolves.toBe(false);
+    expect(browserConfirmCalled).toBe(false);
   });
 
   it('keeps one-shot schedule compact and avoids repeating the fire time', () => {
@@ -149,6 +222,155 @@ describe('settings reminder formatting', () => {
     // 原始 RFC3339 的时区偏移、秒和 ISO 形式都不应该泄露到卡片上
     expect(card?.textContent).not.toMatch(/[+-]\d{2}:\d{2}/);
     expect(card?.textContent).not.toContain('2026-06-02T19:45:17');
+
+    const meta = dom.window.document.querySelector('#reminder-review .memory-meta');
+    expect(meta?.textContent).toContain('更新于');
+    expect(meta?.textContent).not.toContain('活跃');
+    expect(meta?.querySelectorAll('span')).toHaveLength(1);
+    expect(dom.window.document.getElementById('reminder-status')?.textContent).toBe('1 个活跃 / 1 个总计');
+  });
+
+  it('shows concise status-aware reminder actions', () => {
+    const { dom, helpers } = loadSettings(`
+      <div id="reminder-status"></div>
+      <div id="reminder-review"></div>
+    `);
+    const fireAt = localRfc3339(new Date(2026, 5, 2, 19, 45, 17));
+    const entry = {
+      id: 'rem_active', title: '泡茶', message: null, status: 'active',
+      schedule_label: `一次 · ${fireAt}`, next_fire_at: fireAt,
+      last_fired_at: null, fire_count: 0,
+    };
+    helpers.renderReminders({
+      generated_at: fireAt, active_count: 1, total_entries: 1,
+      store_path: '', events_path: '', entries: [entry],
+    });
+    const card = dom.window.document.querySelector('.reminder-entry');
+    expect(card.querySelector('.reminder-complete')?.textContent).toBe('完成');
+    expect(card.querySelector('.reminder-snooze')?.textContent).toBe('10 分钟后');
+    expect(card.querySelector('.reminder-cancel')?.textContent).toBe('停止提醒');
+    expect(card.querySelector('.memory-entry-head .reminder-delete')?.textContent).toBe('删除');
+    expect(card.querySelector('.reminder-actions .reminder-delete')).toBeNull();
+    expect(card.textContent).not.toContain('🗑');
+  });
+
+  it('only offers delete for finished or cancelled reminders', () => {
+    const { dom, helpers } = loadSettings(`
+      <div id="reminder-status"></div>
+      <div id="reminder-review"></div>
+    `);
+    const fireAt = localRfc3339(new Date(2026, 5, 2, 19, 45, 17));
+    helpers.renderReminders({
+      generated_at: fireAt, active_count: 0, total_entries: 2,
+      store_path: '', events_path: '',
+      entries: ['done', 'cancelled'].map((status) => ({
+        id: `rem_${status}`, title: status, message: null, status,
+        schedule_label: `一次 · ${fireAt}`, next_fire_at: fireAt,
+        last_fired_at: null, fire_count: 1,
+      })),
+    });
+    const cards = [...dom.window.document.querySelectorAll('.reminder-entry')];
+    expect(cards).toHaveLength(2);
+    for (const card of cards) {
+      expect(card.querySelector('.reminder-complete')).toBeNull();
+      expect(card.querySelector('.reminder-snooze')).toBeNull();
+      expect(card.querySelector('.reminder-cancel')).toBeNull();
+      expect(card.querySelector('.reminder-actions')).toBeNull();
+      expect(card.querySelector('.memory-entry-head .reminder-delete')?.textContent).toBe('删除');
+    }
+  });
+});
+
+describe('settings companion section', () => {
+  it('shares compact control geometry between reminder status and delete', () => {
+    const css = fs.readFileSync(resolve(process.cwd(), 'css/settings.css'), 'utf8');
+    const tokens = fs.readFileSync(resolve(process.cwd(), 'css/ui-tokens.css'), 'utf8');
+    expect(tokens).toContain('--control-h-xs: 28px');
+    expect(css).toMatch(
+      /\.reminder-entry \.reminder-head-actions \.reminder-status-pill,\s*\.reminder-entry \.reminder-head-actions \.reminder-delete\s*\{[^}]*height:\s*var\(--control-h-xs\)/s,
+    );
+  });
+
+  it('uses a statistics heading while keeping the duration row label', () => {
+    const html = fs.readFileSync(resolve(process.cwd(), 'settings.html'), 'utf8');
+    const dom = new JSDOM(html);
+    const heading = [...dom.window.document.querySelectorAll('h3')]
+      .find((node) => node.textContent === '陪伴统计');
+
+    expect(heading).toBeDefined();
+    const panel = heading.closest('.section-panel');
+    expect(panel.querySelector('label')?.textContent).toBe('陪伴时长');
+    dom.window.close();
+  });
+});
+
+describe('settings expert tabs', () => {
+  it('connects every tab to its labelled tabpanel', () => {
+    const html = fs.readFileSync(resolve(process.cwd(), 'settings.html'), 'utf8');
+    const dom = new JSDOM(html);
+    const doc = dom.window.document;
+    const tabs = [...doc.querySelectorAll(".expert-subnav [role='tab']")];
+    const panels = [...doc.querySelectorAll(".expert-page[role='tabpanel']")];
+
+    expect(doc.querySelector(".expert-subnav").getAttribute('role')).toBe('tablist');
+    expect(doc.querySelector(".expert-subnav").getAttribute('aria-label')).toBe('专家模式功能');
+    expect(tabs).toHaveLength(5);
+    expect(panels).toHaveLength(5);
+    for (const tab of tabs) {
+      const panel = doc.getElementById(tab.getAttribute('aria-controls'));
+      expect(panel).not.toBeNull();
+      expect(panel.getAttribute('role')).toBe('tabpanel');
+      expect(panel.getAttribute('aria-labelledby')).toBe(tab.id);
+      expect(tab.getAttribute('aria-selected')).toBe(String(tab.classList.contains('active')));
+      expect(tab.tabIndex).toBe(tab.classList.contains('active') ? 0 : -1);
+    }
+    expect(panels.filter(panel => !panel.classList.contains('hidden'))).toHaveLength(1);
+    dom.window.close();
+  });
+
+  it('activates tabs with arrows, Home and End while keeping one tab stop', async () => {
+    const { dom, helpers } = loadSettingsPage(async () => null);
+    helpers.bindExpertTabs();
+    const doc = dom.window.document;
+    const tabs = [...doc.querySelectorAll(".expert-subnav [role='tab']")];
+    const key = (tab, value) => tab.dispatchEvent(new dom.window.KeyboardEvent('keydown', {
+      key: value, bubbles: true, cancelable: true,
+    }));
+    const expectSelected = (index) => {
+      expect(tabs[index].getAttribute('aria-selected')).toBe('true');
+      expect(tabs[index].tabIndex).toBe(0);
+      expect(tabs.filter(tab => tab.tabIndex === 0)).toHaveLength(1);
+      expect(doc.getElementById(tabs[index].getAttribute('aria-controls')).classList.contains('hidden')).toBe(false);
+    };
+
+    tabs[0].focus();
+    key(tabs[0], 'ArrowRight');
+    expect(doc.activeElement).toBe(tabs[1]);
+    expectSelected(1);
+    key(tabs[1], 'ArrowLeft');
+    expect(doc.activeElement).toBe(tabs[0]);
+    expectSelected(0);
+    key(tabs[0], 'ArrowLeft');
+    expect(doc.activeElement).toBe(tabs.at(-1));
+    expectSelected(4);
+    key(tabs[4], 'ArrowRight');
+    expect(doc.activeElement).toBe(tabs[0]);
+    expectSelected(0);
+    key(tabs[0], 'ArrowDown');
+    expect(doc.activeElement).toBe(tabs[1]);
+    expectSelected(1);
+    key(tabs[1], 'Home');
+    expect(doc.activeElement).toBe(tabs[0]);
+    expectSelected(0);
+    key(tabs[0], 'End');
+    expect(doc.activeElement).toBe(tabs[4]);
+    expectSelected(4);
+    key(tabs[4], 'Home');
+    expect(doc.activeElement).toBe(tabs[0]);
+    expectSelected(0);
+
+    await new Promise(resolve => setTimeout(resolve, 0));
+    dom.window.close();
   });
 });
 
@@ -196,6 +418,73 @@ describe('onboarding wizard', () => {
     expect(doc.querySelector('[data-dot="2"]').classList.contains('active')).toBe(true);
     helpers.setWizardStep(0);
     expect(doc.querySelector('[data-wizard-step="1"]').classList.contains('hidden')).toBe(false);
+  });
+
+  it('moves focus into the wizard, traps Tab and restores the trigger on close', () => {
+    const { dom, helpers } = loadSettingsPage();
+    helpers.setupWizard();
+    const doc = dom.window.document;
+    const trigger = doc.getElementById('perm-complete');
+    trigger.focus();
+
+    helpers.showWizard();
+    const wizard = doc.getElementById('onboarding-wizard');
+    const background = [
+      doc.querySelector('.shell > .shell-close'),
+      doc.querySelector('.shell > .body'),
+      doc.querySelector('.shell > .actionsbar'),
+    ];
+    expect(wizard.getAttribute('aria-hidden')).toBe('false');
+    for (const element of background) {
+      expect(element.inert).toBe(true);
+      expect(element.hasAttribute('inert')).toBe(true);
+    }
+    expect(wizard.contains(doc.activeElement)).toBe(true);
+
+    const skip = wizard.querySelector('[data-wizard-skip]');
+    const firstStepNext = wizard.querySelector('[data-wizard-step="1"] [data-wizard-next]');
+    const later = doc.getElementById('wizard-later');
+    expect(doc.activeElement).toBe(firstStepNext);
+    later.focus();
+    const forward = new dom.window.KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true });
+    later.dispatchEvent(forward);
+    expect(forward.defaultPrevented).toBe(true);
+    expect(doc.activeElement).toBe(skip);
+    skip.focus();
+    const backward = new dom.window.KeyboardEvent('keydown', { key: 'Tab', shiftKey: true, bubbles: true, cancelable: true });
+    skip.dispatchEvent(backward);
+    expect(backward.defaultPrevented).toBe(true);
+    expect(doc.activeElement).toBe(later);
+
+    firstStepNext.click();
+    expect(doc.activeElement).toBe(wizard.querySelector('[data-wizard-step="2"] [data-wizard-next]'));
+    helpers.hideWizard();
+    expect(wizard.classList.contains('hidden')).toBe(true);
+    expect(wizard.getAttribute('aria-hidden')).toBe('true');
+    for (const element of background) {
+      expect(element.inert).toBe(false);
+      expect(element.hasAttribute('inert')).toBe(false);
+    }
+    expect(doc.activeElement).toBe(trigger);
+    dom.window.close();
+  });
+
+  it('keeps the existing Escape behavior while the wizard is open', () => {
+    const commands = [];
+    const { dom, helpers } = loadSettingsPage(async command => {
+      commands.push(command);
+      return null;
+    });
+    helpers.setupWizard();
+    helpers.bindGlobal();
+    helpers.showWizard();
+    const wizard = dom.window.document.getElementById('onboarding-wizard');
+    wizard.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+
+    expect(wizard.classList.contains('hidden')).toBe(false);
+    expect(commands).not.toContain('cmd_settings_close');
+    helpers.hideWizard();
+    dom.window.close();
   });
 
   it('finish merges wizard choices into existing permissions', async () => {
@@ -280,6 +569,55 @@ describe('settings pet preview', () => {
       helpers.drawPetAssetPreview(canvas, asset);
     }
     expect(sizes).toEqual([[32, 32], [186, 186]]);
+    dom.window.close();
+  });
+});
+
+describe('long-term memory deletion', () => {
+  it('explains that deletion is permanent and cannot be undone before deleting', async () => {
+    const calls = [];
+    const { dom, helpers } = loadSettings(`
+      <div id="ov-memory-total"></div>
+      <div id="memory-review"></div>
+      <div id="toast" class="toast hidden"></div>
+      <div id="confirm-layer" class="confirm-layer hidden" aria-hidden="true">
+        <div class="confirm-island" role="dialog">
+          <strong id="confirm-title"></strong>
+          <span id="confirm-message"></span>
+          <button id="confirm-cancel" type="button"></button>
+          <button id="confirm-ok" type="button"></button>
+        </div>
+      </div>
+    `, async (command, args) => {
+      calls.push([command, args]);
+      return { entries: [], total_entries: 0 };
+    });
+    helpers.renderMemoryReview({
+      total_entries: 1,
+      entries: [{
+        id: 'mem_test', title: '喜欢清咖啡', summary: '',
+        user_msg: '我喜欢清咖啡', ai_reply: '记住了', source: 'user',
+        created_at: '2026-11-28T10:00:00+08:00', tags: [], importance: 3,
+      }],
+    });
+    const trigger = dom.window.document.querySelector('.memory-delete');
+    trigger.focus();
+    trigger.click();
+    const doc = dom.window.document;
+    expect(doc.getElementById('confirm-title').textContent).toBe('删除长期记忆');
+    expect(doc.getElementById('confirm-message').textContent).toBe('删除后，这条记忆会被永久删除。此操作无法撤销。');
+    expect(doc.getElementById('confirm-cancel').textContent).toBe('保留');
+    expect(calls).toEqual([]);
+
+    doc.getElementById('confirm-cancel').click();
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(calls).toEqual([]);
+    expect(doc.activeElement).toBe(trigger);
+
+    trigger.click();
+    doc.getElementById('confirm-ok').click();
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(calls).toEqual([['cmd_delete_memory_entry', { id: 'mem_test', limit: 20 }]]);
     dom.window.close();
   });
 });
@@ -375,6 +713,57 @@ describe('AI connection draft lifecycle', () => {
     dom.window.close();
   });
 
+  it('restores connection dirty state when a later batch apply fails', async () => {
+    const calls = [];
+    const { dom, helpers } = connectionPage(async (command, args) => {
+      calls.push([command, args]);
+      if (command === 'cmd_settings_load') return { ai: ai() };
+      if (command === 'cmd_settings_apply') throw new Error('apply failed');
+      return null;
+    });
+    helpers.markDirty('user');
+    const model = dom.window.document.getElementById('ai-model');
+    model.value = 'new-model';
+    model.dispatchEvent(new dom.window.Event('input'));
+
+    await helpers.saveAll();
+
+    expect(calls.filter(([command]) => command !== 'cmd_settings_log').map(([command]) => command)).toEqual([
+      'cmd_settings_save_ai',
+      'cmd_settings_load',
+      'cmd_settings_save_user',
+      'cmd_settings_apply',
+    ]);
+    expect(helpers.getDirty()).toMatchObject({ ai: true, user: true });
+    const toast = dom.window.document.getElementById('toast');
+    expect(toast.classList.contains('err')).toBe(true);
+    expect(toast.textContent).toContain('还没有生效');
+    expect(toast.textContent).not.toBe('已保存');
+    dom.window.close();
+  });
+
+  it('includes the saved connection in partial-save feedback when a later section fails', async () => {
+    const { dom, helpers } = connectionPage(async command => {
+      if (command === 'cmd_settings_load') return { ai: ai() };
+      if (command === 'cmd_settings_save_user') throw new Error('user failed');
+      return null;
+    });
+    helpers.markDirty('user');
+    const model = dom.window.document.getElementById('ai-model');
+    model.value = 'new-model';
+    model.dispatchEvent(new dom.window.Event('input'));
+
+    await helpers.saveAll();
+
+    expect(helpers.getDirty()).toMatchObject({ ai: true, user: true });
+    const toast = dom.window.document.getElementById('toast');
+    expect(toast.classList.contains('err')).toBe(true);
+    expect(toast.textContent).toContain('连接已保存');
+    expect(toast.textContent).toContain('还有设置未完成');
+    expect(toast.textContent).not.toBe('已保存');
+    dom.window.close();
+  });
+
   it('invalidates a successful check after the draft changes, without saving during a check', async () => {
     const calls = [];
     const { dom, helpers } = connectionPage(async command => {
@@ -411,6 +800,106 @@ describe('AI connection draft lifecycle', () => {
     dom.window.document.getElementById('ai-baseurl').value = 'https://example.com';
     dom.window.document.getElementById('ai-maxtokens').value = '1.5';
     expect(() => helpers.collectConnectionDraft()).toThrow('正整数');
+    dom.window.close();
+  });
+});
+
+describe('settings save and reset lifecycle', () => {
+  function settingsPage(invoke) {
+    const html = fs.readFileSync(resolve(process.cwd(), 'settings.html'), 'utf8');
+    return loadSettings(html, invoke);
+  }
+
+  it('keeps sections dirty when applying the saved settings fails', async () => {
+    const calls = [];
+    const { dom, helpers } = settingsPage(async command => {
+      calls.push(command);
+      if (command === 'cmd_settings_apply') throw new Error('apply failed');
+      return null;
+    });
+    helpers.markDirty('user');
+    helpers.markDirty('actions');
+
+    await helpers.saveAll();
+
+    expect(calls.filter(command => command !== 'cmd_settings_log')).toEqual([
+      'cmd_settings_save_user',
+      'cmd_settings_save_actions',
+      'cmd_settings_apply',
+    ]);
+    expect(helpers.getDirty()).toMatchObject({ user: true, actions: true });
+    expect(dom.window.document.getElementById('btn-save').disabled).toBe(false);
+    const toast = dom.window.document.getElementById('toast');
+    expect(toast.classList.contains('err')).toBe(true);
+    expect(toast.textContent).toContain('还没有生效');
+    expect(toast.textContent).toContain('再点一次保存');
+    expect(toast.textContent).not.toBe('已保存');
+    dom.window.close();
+  });
+
+  it('reports a partial save accurately and leaves the whole batch retryable', async () => {
+    const calls = [];
+    const { dom, helpers } = settingsPage(async command => {
+      calls.push(command);
+      if (command === 'cmd_settings_save_actions') throw new Error('actions failed');
+      return null;
+    });
+    helpers.markDirty('user');
+    helpers.markDirty('actions');
+
+    await helpers.saveAll();
+
+    expect(calls.filter(command => command !== 'cmd_settings_log')).toEqual([
+      'cmd_settings_save_user',
+      'cmd_settings_save_actions',
+    ]);
+    expect(helpers.getDirty()).toMatchObject({ user: true, actions: true });
+    const toast = dom.window.document.getElementById('toast');
+    expect(toast.classList.contains('err')).toBe(true);
+    expect(toast.textContent).toContain('你告诉它的已保存');
+    expect(toast.textContent).toContain('还有设置未完成');
+    expect(toast.textContent).toContain('未完成的部分会重试');
+    expect(toast.textContent).not.toBe('已保存');
+    dom.window.close();
+  });
+
+  it('does not reset appearance from the diagnostics page', async () => {
+    const calls = [];
+    const { dom, helpers } = settingsPage(async (command, args) => {
+      calls.push([command, args]);
+      return null;
+    });
+    helpers.setCurrentPage('expert', 'diagnostics');
+
+    const resetting = helpers.resetCurrent();
+    const layer = dom.window.document.getElementById('confirm-layer');
+    if (!layer.classList.contains('hidden')) {
+      dom.window.document.getElementById('confirm-ok').click();
+    }
+    await resetting;
+
+    expect(calls.filter(([command]) => command === 'cmd_settings_reset')).toEqual([]);
+    expect(calls.filter(([command]) => command === 'cmd_settings_save_appearance')).toEqual([]);
+    expect(layer.classList.contains('hidden')).toBe(true);
+    expect(dom.window.document.getElementById('toast').textContent).not.toBe('已重置');
+    dom.window.close();
+  });
+
+  it('does not report cancelled changes when reloading them fails', async () => {
+    const calls = [];
+    const { dom, helpers } = loadSettings('<div id="toast" class="toast hidden"></div>', async command => {
+      calls.push(command);
+      if (command === 'cmd_settings_load') throw new Error('load failed');
+      return null;
+    });
+
+    await helpers.cancelChanges();
+
+    expect(calls.filter(command => command !== 'cmd_settings_log')).toEqual(['cmd_settings_load']);
+    const toast = dom.window.document.getElementById('toast');
+    expect(toast.classList.contains('err')).toBe(true);
+    expect(toast.textContent).toContain('加载配置失败');
+    expect(toast.textContent).not.toContain('已取消修改');
     dom.window.close();
   });
 });

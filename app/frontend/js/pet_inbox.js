@@ -56,10 +56,11 @@
 
   function renderInboxItem(item, kind) {
     const detail = item.detail || item.context || '';
+    const secondary = item.detail ? item.secondary : '';
     return `<div class="inbox-item ${kind || ''}">
       <strong>${escapeHtml(truncateText(item.primary || item.heading, 28))}</strong>
       <span>${escapeHtml(truncateText(detail, 54))}</span>
-      ${item.secondary ? `<em>${escapeHtml(truncateText(item.secondary, 36))}</em>` : ''}
+      ${secondary ? `<em>${escapeHtml(truncateText(secondary, 36))}</em>` : ''}
     </div>`;
   }
 

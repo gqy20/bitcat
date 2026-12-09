@@ -87,7 +87,7 @@ steps:
 
 ## 小游戏
 
-面板默认有“游戏”入口，会打开透明全屏游戏窗口。当前已可玩默认 Snake：
+面板主视图默认提供「桌面保卫战」和「游戏库」；游戏库中的 Snake 入口当前启动「单词贪吃蛇」，打开透明全屏游戏窗口：
 
 | 输入 | 键盘 | 手柄 |
 |------|------|------|
@@ -101,10 +101,10 @@ steps:
 当前默认路径：
 
 ```text
-面板“游戏”
-  → cmd_start_game
+面板“游戏库” → “单词贪吃蛇”
+  → cmd_execute_panel_action
   → app/src/game.rs 创建透明 game 窗口
-  → game.html / game_engine.js 加载默认 Snake
+  → game.html / game_engine.js 加载 GameDef
   → cmd_game_end 回传结果
 ```
 

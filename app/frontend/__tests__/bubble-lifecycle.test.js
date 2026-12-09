@@ -260,6 +260,41 @@ describe('bubble production lifecycle', () => {
     await emit('bubble-start');
   }
 
+  it('gives immediate composer feedback as text is entered and cleared', async () => {
+    await openChat();
+    expect(dom.inputRow.classList.contains('has-value')).toBe(false);
+    expect(dom.send.disabled).toBe(true);
+
+    typeDraft('你好');
+    expect(dom.inputRow.classList.contains('has-value')).toBe(true);
+    expect(dom.send.disabled).toBe(false);
+
+    typeDraft('');
+    expect(dom.inputRow.classList.contains('has-value')).toBe(false);
+    expect(dom.send.disabled).toBe(true);
+  });
+
+  it('collapses on Escape even when focus is outside the textarea', async () => {
+    await openChat();
+    dom.content.focus();
+    document.dispatchEvent(new KeyboardEvent('keydown', {
+      key: 'Escape', bubbles: true, cancelable: true,
+    }));
+    await vi.advanceTimersByTimeAsync(220);
+
+    expect(document.body.classList.contains('hidden')).toBe(true);
+  });
+
+  it('returns focus to the composer after a quick prompt is submitted', async () => {
+    await openChat();
+    const chip = [...dom.body.querySelectorAll('.compose-empty-chip')]
+      .find((button) => button.textContent === '设个提醒');
+    chip.click();
+
+    expect(document.activeElement).toBe(dom.input);
+    expect(dom.input.value).toBe('5分钟后提醒我');
+  });
+
   it.each(['voice', 'gamepad'])('queues an accepted %s message without replacing the current conversation', async (source) => {
     await beginReply('先回答当前的问题');
     api.consume.mockResolvedValue('当前回复正在逐步展开。');
@@ -1143,6 +1178,20 @@ describe('bubble production lifecycle', () => {
       expect(document.body.style.width).toBe(initialSize.width);
       expect(document.body.style.minHeight).toBe(initialSize.height);
     }
+    expect(currentWindow.setSize).not.toHaveBeenCalled();
+  });
+
+  it('does not re-expand after native placement clamps a notice', async () => {
+    setScrollSize(dom.content, 360, 120);
+    currentWindow.setSize.mockClear();
+    currentWindow.innerSize.mockResolvedValue({ width: 300, height: 120 });
+    const onResized = currentWindow.onResized.mock.calls[0][0];
+
+    onResized();
+    await flushPromises();
+    await vi.advanceTimersByTimeAsync(500);
+
+    expect(document.body.style.minHeight).toBe('120px');
     expect(currentWindow.setSize).not.toHaveBeenCalled();
   });
 

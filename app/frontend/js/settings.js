@@ -9,28 +9,24 @@ const invoke = window.__TAURI__?.core?.invoke || mockInvoke;
 
 const ACTION_TYPES = ["unbound", "launch", "hotkey", "script", "voice", "screenshot"];
 const PET_ASSET_PRESETS = [
-  { value: "", label: "默认", group: "推荐" },
-  { value: "/__fixtures__/pets/cat-pixel-tabby", label: "狸花猫 · 像素", group: "猫咪" },
-  { value: "/__fixtures__/pets/cat-pixel-calico", label: "三花猫 · 像素", group: "猫咪" },
-  { value: "/__fixtures__/pets/cat-pixel-siamese", label: "暹罗猫 · 像素", group: "猫咪" },
-  { value: "/__fixtures__/pets/cat-pixel-tuxedo", label: "燕尾服猫 · 像素", group: "猫咪" },
-  { value: "/__fixtures__/pets/cat-pixel-black", label: "黑猫 · 像素", group: "猫咪" },
-  { value: "/__fixtures__/pets/cat-pixel-white", label: "白猫 · 像素", group: "猫咪" },
-  { value: "/__fixtures__/pets/cat-pixel-ginger", label: "橘猫 · 像素", group: "猫咪" },
-  { value: "/__fixtures__/pets/cat-gray", label: "灰猫", group: "猫咪" },
-  { value: "/__fixtures__/pets/cat-cream", label: "奶油猫", group: "猫咪" },
-  { value: "/__fixtures__/pets/cat-pixel-british-blue", label: "英短蓝猫 · 像素", group: "猫咪" },
-  { value: "/__fixtures__/pets/cat-pixel-cow", label: "奶牛猫 · 像素", group: "猫咪" },
-  { value: "/__fixtures__/pets/cat-tortie", label: "玳瑁猫", group: "猫咪" },
-  { value: "/__fixtures__/pets/cat-pixel-ragdoll", label: "布偶猫 · 像素", group: "猫咪" },
-  { value: "/__fixtures__/pets/cat-snowshoe", label: "雪鞋猫", group: "猫咪" },
-  { value: "/__fixtures__/pets/cat-pixel-maine-coon", label: "缅因猫 · 像素", group: "猫咪" },
+  { value: "/__fixtures__/pets/cat-pixel-tabby", label: "狸花猫", group: "猫咪" },
+  { value: "/__fixtures__/pets/cat-pixel-calico", label: "三花猫", group: "猫咪" },
+  { value: "/__fixtures__/pets/cat-pixel-siamese", label: "暹罗猫", group: "猫咪" },
+  { value: "/__fixtures__/pets/cat-pixel-tuxedo", label: "燕尾服猫", group: "猫咪" },
+  { value: "/__fixtures__/pets/cat-pixel-black", label: "黑猫", group: "猫咪" },
+  { value: "/__fixtures__/pets/cat-pixel-white", label: "白猫", group: "猫咪" },
+  { value: "/__fixtures__/pets/cat-pixel-ginger", label: "橘猫", group: "猫咪" },
+  { value: "/__fixtures__/pets/cat-pixel-british-blue", label: "英短蓝猫", group: "猫咪" },
+  { value: "/__fixtures__/pets/cat-pixel-cow", label: "奶牛猫", group: "猫咪" },
+  { value: "/__fixtures__/pets/cat-pixel-ragdoll", label: "布偶猫", group: "猫咪" },
+  { value: "/__fixtures__/pets/cat-pixel-maine-coon", label: "缅因猫", group: "猫咪" },
 ];
-const PET_ASSET_DEFAULT = "/__fixtures__/pets/cat-tabby";
+const PET_ASSET_DEFAULT = "/__fixtures__/pets/cat-pixel-tabby";
+const PET_ASSET_LEGACY_DEFAULT = "/__fixtures__/pets/cat-tabby";
 const PET_ASSET_DEFAULT_PREVIEW = PET_ASSET_DEFAULT;
-const PET_ASSET_PRESET_VALUES = new Set(PET_ASSET_PRESETS.map(item => item.value).filter(Boolean));
+const PET_ASSET_PRESET_VALUES = new Set(PET_ASSET_PRESETS.map(item => item.value));
 const petAssetPreviewCache = new Map();
-let selectedPetAssetPreset = "";
+let selectedPetAssetPreset = PET_ASSET_DEFAULT;
 const PET_PREVIEW_STATES = [
   ["idle", "安静待着"], ["happy", "开心"], ["walk", "走两步"],
   ["sleep", "打个盹"], ["talk", "说话中"], ["focused", "认真思考"],
@@ -402,28 +398,44 @@ function confirmDialog(options = {}) {
   const message = $("confirm-message");
   const ok = $("confirm-ok");
   const cancel = $("confirm-cancel");
+  const dot = $("confirm-dot");
   if (!layer || !title || !message || !ok || !cancel) {
+    // 对话框缺失时拒绝危险操作，不能退回浏览器默认确认。
+    if (options.tone !== "primary") return Promise.resolve(false);
     return Promise.resolve(window.confirm(options.message || options.title || "确认操作？"));
   }
 
+  const dangerous = options.tone !== "primary";
+  const previousFocus = document.activeElement;
+  layer.dataset.tone = dangerous ? "danger" : "primary";
+  if (dot) dot.textContent = dangerous ? "!" : "✓";
   title.textContent = options.title || "确认操作";
   message.textContent = options.message || "";
   ok.textContent = options.okText || "确认";
   cancel.textContent = options.cancelText || "取消";
-  ok.classList.toggle("danger", options.tone !== "primary");
+  ok.classList.toggle("danger", dangerous);
 
   layer.classList.remove("hidden");
   layer.setAttribute("aria-hidden", "false");
-  window.setTimeout(() => ok.focus(), 0);
+  const focusTimer = window.setTimeout(() => {
+    (dangerous ? cancel : ok).focus({ preventScroll: true });
+  }, 0);
 
   return new Promise((resolve) => {
+    let settled = false;
     const finish = (value) => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(focusTimer);
       layer.classList.add("hidden");
       layer.setAttribute("aria-hidden", "true");
       ok.removeEventListener("click", onOk);
       cancel.removeEventListener("click", onCancel);
       layer.removeEventListener("click", onLayer);
       window.removeEventListener("keydown", onKey);
+      if (previousFocus?.isConnected && typeof previousFocus.focus === "function") {
+        previousFocus.focus({ preventScroll: true });
+      }
       resolve(value);
     };
     const onOk = () => finish(true);
@@ -432,8 +444,30 @@ function confirmDialog(options = {}) {
       if (event.target === layer) finish(false);
     };
     const onKey = (event) => {
-      if (event.key === "Escape") finish(false);
-      if (event.key === "Enter") finish(true);
+      if (event.key === "Escape") {
+        event.preventDefault();
+        finish(false);
+        return;
+      }
+      if (event.key === "Tab") {
+        const first = cancel;
+        const last = ok;
+        if (event.shiftKey && document.activeElement === first) {
+          event.preventDefault();
+          last.focus();
+        } else if (!event.shiftKey && document.activeElement === last) {
+          event.preventDefault();
+          first.focus();
+        } else if (!layer.contains(document.activeElement)) {
+          event.preventDefault();
+          (dangerous ? cancel : ok).focus();
+        }
+        return;
+      }
+      if (event.key === "Enter" && (document.activeElement === ok || document.activeElement === cancel)) {
+        event.preventDefault();
+        document.activeElement.click();
+      }
     };
     ok.addEventListener("click", onOk);
     cancel.addEventListener("click", onCancel);
@@ -537,7 +571,10 @@ function switchTab(name) {
 function switchExpertPage(name) {
   currentExpertPage = name;
   document.querySelectorAll(".expert-subnav-item").forEach(b => {
-    b.classList.toggle("active", b.dataset.expert === name);
+    const selected = b.dataset.expert === name;
+    b.classList.toggle("active", selected);
+    b.setAttribute("aria-selected", String(selected));
+    b.tabIndex = selected ? 0 : -1;
   });
   document.querySelectorAll(".expert-page").forEach(s => {
     s.classList.toggle("hidden", s.dataset.expertPane !== name);
@@ -554,6 +591,25 @@ function switchExpertPage(name) {
     loadPetEventLog();
     loadResourceUsage();
   }
+}
+
+function bindExpertTabs() {
+  const tablist = document.querySelector(".expert-subnav[role='tablist']");
+  if (!tablist) return;
+  tablist.addEventListener("keydown", (event) => {
+    const tabs = [...tablist.querySelectorAll("[role='tab']")];
+    const current = tabs.indexOf(event.target);
+    if (current < 0) return;
+    let next = current;
+    if (event.key === "ArrowRight" || event.key === "ArrowDown") next = (current + 1) % tabs.length;
+    else if (event.key === "ArrowLeft" || event.key === "ArrowUp") next = (current - 1 + tabs.length) % tabs.length;
+    else if (event.key === "Home") next = 0;
+    else if (event.key === "End") next = tabs.length - 1;
+    else return;
+    event.preventDefault();
+    switchExpertPage(tabs[next].dataset.expert);
+    tabs[next].focus();
+  });
 }
 
 function setConnectionEditor(open) {
@@ -770,24 +826,12 @@ function renderOverviewNotices(ai) {
 }
 
 function musicModeNotice(status) {
-  if (!status) return null;
-  if (status.phase === "error") {
-    return ["音乐模式异常", status.last_error || "系统音频监听失败"];
-  }
-  if (status.phase === "reacting") {
-    const energy = Math.round((Number(status.last_energy) || 0) * 100);
-    return ["正在跟随音乐", `能量 ${energy}%`];
-  }
-  if (status.phase === "silent") {
-    return ["音乐模式待机", "没听到系统声音"];
-  }
-  if (status.phase === "listening") {
-    return ["音乐模式监听中", "等待系统声音"];
-  }
-  if (status.enabled === false) {
-    return ["音乐模式已关闭", "设置中禁用"];
-  }
-  return null;
+  const display = window.UiState?.musicMode(status) || {
+    title: "音乐舞动",
+    detail: "读取状态中…",
+    notice: false,
+  };
+  return display.notice ? [display.title, display.detail] : null;
 }
 
 async function loadMusicModeStatus() {
@@ -1544,16 +1588,69 @@ function collectPermissions() {
 // ---- D1 三步信任向导：它是谁 → 会什么/不会什么 → 随时可收回 ----
 
 let wizardStep = 1;
+let wizardReturnFocus = null;
+const wizardBackgroundInertState = new Map();
+
+function setWizardBackgroundInert(inert) {
+  if (inert) {
+    document.querySelectorAll(".shell > .shell-close, .shell > .body, .shell > .actionsbar").forEach((el) => {
+      wizardBackgroundInertState.set(el, el.inert === true || el.hasAttribute("inert"));
+      el.inert = true;
+      el.setAttribute("inert", "");
+    });
+    return;
+  }
+  wizardBackgroundInertState.forEach((wasInert, el) => {
+    el.inert = wasInert;
+    el.toggleAttribute("inert", wasInert);
+  });
+  wizardBackgroundInertState.clear();
+}
+
+function wizardFocusableElements() {
+  const wizard = $("onboarding-wizard");
+  if (!wizard) return [];
+  return [...wizard.querySelectorAll("button, input, select, textarea, a[href], summary, [tabindex]")]
+    .filter((el) => !el.disabled && el.tabIndex >= 0 && !el.closest(".hidden, [hidden], [inert]"));
+}
+
+function focusWizardControl() {
+  const wizard = $("onboarding-wizard");
+  if (!wizard || wizard.classList.contains("hidden")) return;
+  const focusable = wizardFocusableElements();
+  const step = wizard.querySelector(".wizard-step:not(.hidden)");
+  const preferred = step?.querySelector(".btn.primary");
+  const target = preferred && focusable.includes(preferred) ? preferred : focusable[0] || wizard;
+  target.focus({ preventScroll: true });
+}
 
 function showWizard(step = 1) {
   const wizard = $("onboarding-wizard");
   if (!wizard) return;
+  if (wizard.classList.contains("hidden")) {
+    const active = document.activeElement;
+    wizardReturnFocus = active && active !== document.body && active !== document.documentElement
+      && !wizard.contains(active) && typeof active.focus === "function"
+      ? active
+      : document.querySelector(".nav-item.active");
+    setWizardBackgroundInert(true);
+  }
   wizard.classList.remove("hidden");
+  wizard.setAttribute("aria-hidden", "false");
   setWizardStep(step);
 }
 
 function hideWizard() {
-  $("onboarding-wizard").classList.add("hidden");
+  const wizard = $("onboarding-wizard");
+  if (!wizard) return;
+  wizard.classList.add("hidden");
+  wizard.setAttribute("aria-hidden", "true");
+  setWizardBackgroundInert(false);
+  const returnFocus = wizardReturnFocus;
+  wizardReturnFocus = null;
+  if (returnFocus?.isConnected && typeof returnFocus.focus === "function") {
+    returnFocus.focus({ preventScroll: true });
+  }
 }
 
 function setWizardStep(step) {
@@ -1566,6 +1663,7 @@ function setWizardStep(step) {
     el.classList.toggle("active", dot === wizardStep);
     el.classList.toggle("done", dot < wizardStep);
   });
+  focusWizardControl();
 }
 
 async function finishWizard() {
@@ -1599,6 +1697,28 @@ async function finishWizard() {
 function setupWizard() {
   const wizard = $("onboarding-wizard");
   if (!wizard) return;
+  wizard.addEventListener("keydown", (event) => {
+    if (event.key !== "Tab" || wizard.classList.contains("hidden")) return;
+    const focusable = wizardFocusableElements();
+    if (!focusable.length) {
+      event.preventDefault();
+      wizard.focus({ preventScroll: true });
+      return;
+    }
+    const current = focusable.indexOf(document.activeElement);
+    if (current < 0) {
+      event.preventDefault();
+      (event.shiftKey ? focusable.at(-1) : focusable[0]).focus();
+      return;
+    }
+    if (event.shiftKey && current === 0) {
+      event.preventDefault();
+      focusable.at(-1).focus();
+    } else if (!event.shiftKey && current === focusable.length - 1) {
+      event.preventDefault();
+      focusable[0].focus();
+    }
+  });
   // 显式跳过出口：关掉窗口、下次启动再回来；比隐藏的 Esc 更可控。
   const later = $("wizard-later");
   if (later) later.onclick = () => tryClose();
@@ -1616,11 +1736,9 @@ function setupWizard() {
 }
 
 function renderPetAssetChoice(value) {
-  const normalized = normalizePetAssetUrl(value);
-  if (!normalized) {
-    selectedPetAssetPreset = "";
-    $("a-pet-asset").value = "";
-  } else if (PET_ASSET_PRESET_VALUES.has(normalized)) {
+  const raw = normalizePetAssetUrl(value);
+  const normalized = !raw || raw === PET_ASSET_LEGACY_DEFAULT ? PET_ASSET_DEFAULT : raw;
+  if (PET_ASSET_PRESET_VALUES.has(normalized)) {
     selectedPetAssetPreset = normalized;
     $("a-pet-asset").value = normalized;
   } else {
@@ -2626,8 +2744,9 @@ function renderMemoryReview(review) {
       const id = btn.dataset.id;
       if (id && await confirmDialog({
         title: "删除长期记忆",
-        message: "这条记忆会从审查列表中移除。",
+        message: "删除后，这条记忆会被永久删除。此操作无法撤销。",
         okText: "删除",
+        cancelText: "保留",
       })) {
         deleteMemoryEntry(id);
       }
@@ -2657,13 +2776,13 @@ function renderReminders(review) {
     : "";
   box.innerHTML = `
     <div class="memory-meta">
-      <span>${formatNumber(review.active_count || 0)} 个活跃提醒</span>
       <span>更新于 ${escapeHtml(formatDateTime(review.generated_at))}</span>
     </div>
     ${storePath}
     ${eventsPath}
     ${entries.map(entry => {
       const description = reminderDescription(entry);
+      const canAct = entry.status === "active" || entry.status === "pending_ack";
       return `
       <div class="reminder-entry ${escapeAttr(entry.status)}">
         <div class="memory-entry-head">
@@ -2671,7 +2790,10 @@ function renderReminders(review) {
             <strong>${escapeHtml(entry.title || "提醒")}</strong>
             ${description ? `<p>${escapeHtml(description)}</p>` : ""}
           </div>
-          <span class="reminder-status-pill">${escapeHtml(reminderStatusLabel(entry.status))}</span>
+          <div class="reminder-head-actions">
+            <span class="reminder-status-pill">${escapeHtml(reminderStatusLabel(entry.status))}</span>
+            <button class="btn small reminder-delete" type="button" data-id="${escapeAttr(entry.id)}">删除</button>
+          </div>
         </div>
         <div class="memory-entry-meta">
           <span>${escapeHtml(formatReminderSchedule(entry))}</span>
@@ -2679,12 +2801,11 @@ function renderReminders(review) {
           <span>触发 ${formatNumber(entry.fire_count || 0)} 次</span>
           ${entry.last_fired_at ? `<span>上次 ${escapeHtml(formatDateTime(entry.last_fired_at))}</span>` : ""}
         </div>
-        <div class="reminder-actions">
+        ${canAct ? `<div class="reminder-actions">
           <button class="btn small reminder-complete" type="button" data-id="${escapeAttr(entry.id)}">完成</button>
           <button class="btn small ghost reminder-snooze" type="button" data-id="${escapeAttr(entry.id)}">10 分钟后</button>
-          <button class="btn small danger reminder-cancel" type="button" data-id="${escapeAttr(entry.id)}">取消</button>
-          <button class="icon-btn danger reminder-delete" type="button" data-id="${escapeAttr(entry.id)}" aria-label="删除提醒" title="删除提醒">🗑</button>
-        </div>
+          <button class="btn small ghost reminder-cancel" type="button" data-id="${escapeAttr(entry.id)}">停止提醒</button>
+        </div>` : ""}
       </div>`;
     }).join("")}
   `;
@@ -2697,9 +2818,10 @@ function renderReminders(review) {
   box.querySelectorAll(".reminder-cancel").forEach(btn => {
     btn.addEventListener("click", async () => {
       if (await confirmDialog({
-        title: "取消提醒",
-        message: "提醒会保留记录，但不再触发。",
-        okText: "取消提醒",
+        title: "停止提醒",
+        message: "停止后保留记录，但不再触发。",
+        okText: "停止提醒",
+        cancelText: "继续提醒",
       })) reminderAction("cmd_cancel_reminder", btn.dataset.id);
     });
   });
@@ -2707,8 +2829,9 @@ function renderReminders(review) {
     btn.addEventListener("click", async () => {
       if (await confirmDialog({
         title: "删除提醒",
-        message: "这个提醒会被彻底删除。",
+        message: "删除后，这条提醒会从列表移除，也不再触发。此操作无法撤销。",
         okText: "删除",
+        cancelText: "保留",
       })) reminderAction("cmd_delete_reminder", btn.dataset.id);
     });
   });
@@ -2757,42 +2880,60 @@ async function saveAll() {
   savingAll = true;
   const saveBtn = $("btn-save");
   if (saveBtn) saveBtn.disabled = true;
+  const aiWasDirty = dirty.ai;
+  const savedCategories = [];
+  let saveStage = "section";
   try {
-    if (dirty.ai && !await saveAiConnection(false)) return;
+    if (aiWasDirty && !await saveAiConnection(false)) return;
     if (dirty.user) {
       await invoke("cmd_settings_save_user", { payload: collectUser() });
-      clearDirty("user");
+      savedCategories.push("user");
     }
     if (dirty.actions) {
       await invoke("cmd_settings_save_actions", { payload: collectActions() });
-      clearDirty("actions");
+      savedCategories.push("actions");
     }
     if (dirty.prompts) {
       await invoke("cmd_settings_save_prompts", { payload: collectPrompts() });
-      clearDirty("prompts");
+      savedCategories.push("prompts");
     }
-  if (dirty.appearance) {
+    if (dirty.appearance) {
       await invoke("cmd_settings_save_appearance", { payload: collectAppearance() });
       await invoke("cmd_settings_save_storage", { payload: collectStorage() });
-      clearDirty("appearance");
+      savedCategories.push("appearance");
       await loadMusicModeStatus();
       loadScreenTimeSummary();
       loadEarningsSummary();
     }
     if (dirty.permissions) {
       await invoke("cmd_settings_save_permissions", { payload: collectPermissions() });
-      clearDirty("permissions");
+      savedCategories.push("permissions");
     }
     if (dirty.agent_watch) {
       await invoke("cmd_settings_save_agent_watch", { payload: collectAgentWatch() });
-      clearDirty("agent_watch");
+      savedCategories.push("agent_watch");
     }
+    // 各分区先写入磁盘，全部成功后才统一生效；生效失败时保留 dirty，供整批重试。
+    saveStage = "apply";
     await invoke("cmd_settings_apply");
+    savedCategories.forEach(clearDirty);
     toast("已保存", "ok");
     await loadSnapshot();
   } catch (e) {
+    // AI 单独保存会自行清除 dirty；批量后续阶段失败时把它恢复到待保存状态。
+    const aiSaved = aiWasDirty && !dirty.ai;
+    if (aiSaved) markDirty("ai");
     log("保存失败: " + e);
-    toast("保存失败：" + String(e), "err");
+    if (saveStage === "apply") {
+      toast(savedCategories.length || aiSaved
+        ? "设置已经保存，但还没有生效。请再点一次保存重试。"
+        : "设置生效失败。请稍后重试。", "err");
+    } else if (savedCategories.length || aiSaved) {
+      const labels = [...savedCategories, ...(aiSaved ? ["ai"] : [])].map(tabLabel).join("、");
+      toast(`${labels}已保存，但还有设置未完成。请检查后再次保存，未完成的部分会重试。`, "err");
+    } else {
+      toast("保存失败：" + String(e), "err");
+    }
   } finally {
     savingAll = false;
     if (saveBtn) saveBtn.disabled = false;
@@ -2811,7 +2952,7 @@ const EXPERT_RESET_CATEGORY = {
   "agent-watch": "agent_watch",
   actions: "actions",
   permissions: "permissions",
-  diagnostics: "appearance",
+  // 诊断与日志只有只读视图，没有可恢复的默认配置，刻意不映射保存类别。
 };
 
 async function resetCurrent() {
@@ -2879,10 +3020,16 @@ async function loadSnapshot() {
       showWizard();
     }
     ["ai", "user", "actions", "prompts", "appearance", "permissions", "agent_watch"].forEach(clearDirty);
+    return true;
   } catch (e) {
     log("加载失败: " + e);
     toast("加载配置失败：" + String(e), "err");
+    return false;
   }
+}
+
+async function cancelChanges() {
+  if (await loadSnapshot()) toast("已取消修改", "ok");
 }
 
 async function tryClose() {
@@ -2961,6 +3108,7 @@ function bindGlobal() {
   document.querySelectorAll(".expert-subnav-item").forEach(btn => {
     btn.addEventListener("click", () => switchExpertPage(btn.dataset.expert));
   });
+  bindExpertTabs();
   document.querySelectorAll("[data-goto]").forEach(el => {
     const go = () => switchTab(el.dataset.goto);
     el.addEventListener("click", go);
@@ -2992,10 +3140,7 @@ function bindGlobal() {
   $("revoke-all").addEventListener("click", revokeAllPermissions);
   bindCameraMaster();
   $("btn-close").addEventListener("click", tryClose);
-  $("btn-cancel").addEventListener("click", async () => {
-    await loadSnapshot();
-    toast("已取消修改", "ok");
-  });
+  $("btn-cancel").addEventListener("click", cancelChanges);
   $("btn-save").addEventListener("click", saveAll);
   $("btn-reset").addEventListener("click", resetCurrent);
   $("usage-model").addEventListener("change", () => {
@@ -3601,9 +3746,17 @@ if (typeof window !== "undefined") {
     bindConnection,
     testAiConnection,
     saveAiConnection,
+    saveAll,
+    cancelChanges,
+    resetCurrent,
+    setCurrentPage: (tab, expertPage) => { currentTab = tab; currentExpertPage = expertPage; },
+    bindGlobal,
+    bindExpertTabs,
+    switchExpertPage,
     getDirty: () => ({ ...dirty }),
     markDirty,
     renderUsageBreakdown,
+    renderMemoryReview,
     renderMemoryImportance,
     memoryRelativeTime,
     renderPetAssetPreview,
@@ -3618,6 +3771,9 @@ if (typeof window !== "undefined") {
     formatReminderSchedule,
     reminderDescription,
     renderReminders,
+    setupWizard,
+    showWizard,
+    hideWizard,
     setWizardStep,
     finishWizard,
     // 闭包内写 SNAPSHOT：eval 环境下顶层 let 不进全局词法，外部无法直接赋值。

@@ -39,8 +39,8 @@ Use this checklist on a clean Windows machine or a clean Windows user profile be
 
 ## Core Demo Paths
 
-- [ ] Pet window appears with the default `cat-tabby` asset.
-- [ ] Every currently offered pet preset can be selected and loaded; all 15 original packs and 11 `cat-pixel-*` trial packs are bundled, with `cat-tabby` remaining the default.
+- [ ] Pet window appears with the default `cat-pixel-tabby` asset.
+- [ ] The pet selector offers only the 11 `cat-pixel-*` presets, with no “默认” entry, and every offered preset can be selected and loaded; empty or legacy `cat-tabby` settings resolve to `cat-pixel-tabby`.
 - [ ] AI chat with no API key shows a friendly fallback instead of an empty failure.
 - [ ] AI chat with a valid key streams text into the bubble.
 - [ ] Manual screenshot action works when screenshot observation is allowed.

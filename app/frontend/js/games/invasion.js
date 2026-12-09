@@ -31,6 +31,21 @@
     return Math.max(min, Math.min(max, value));
   }
 
+  function normalizeMetrics(metrics = {}) {
+    const offsetX = Number.isFinite(metrics.offsetX)
+      ? metrics.offsetX
+      : Number.isFinite(metrics.x) ? metrics.x : 0;
+    const offsetY = Number.isFinite(metrics.offsetY)
+      ? metrics.offsetY
+      : Number.isFinite(metrics.y) ? metrics.y : 0;
+    return {
+      ...metrics,
+      cell: Number.isFinite(metrics.cell) ? metrics.cell : 1,
+      offsetX,
+      offsetY,
+    };
+  }
+
   function fallbackProjection() {
     return {
       version: 1,
@@ -163,8 +178,7 @@
       const left = Math.max(0, this.targets.filter((target) => !target.stolen).length);
       const seconds = Math.max(0, Math.ceil((45000 - this.elapsedMs) / 1000));
       const combo = this.combo > 1 ? ` - x${this.combo}` : '';
-      const pulse = this.pulseCooldownMs <= 0 ? 'pulse ready' : `pulse ${Math.ceil(this.pulseCooldownMs / 1000)}s`;
-      return `wave ${this.wave}/4 - ${left} safe - ${this.defeated}/${this.config.rules.win_length}${combo} - ${seconds}s - ${pulse}`;
+      return `wave ${this.wave}/4 - ${left} safe - ${this.defeated}/${this.config.rules.win_length}${combo} - ${seconds}s`;
     }
 
     handleInput(input) {
@@ -554,28 +568,29 @@
     }
 
     render(ctx, metrics) {
-      this.lastMetrics = metrics;
+      const viewMetrics = normalizeMetrics(metrics);
+      this.lastMetrics = viewMetrics;
       const w = this.config.grid.width;
       const h = this.config.grid.height;
       const toPx = (x, y) => ({
-        x: metrics.offsetX + x * metrics.cell,
-        y: metrics.offsetY + y * metrics.cell,
+        x: viewMetrics.offsetX + x * viewMetrics.cell,
+        y: viewMetrics.offsetY + y * viewMetrics.cell,
       });
       ctx.save();
       ctx.fillStyle = COLORS.bg;
       ctx.fillRect(0, 0, ctx.canvas.width, ctx.canvas.height);
-      ctx.translate(metrics.offsetX, metrics.offsetY);
-      this.renderDesktopSurface(ctx, w, h, metrics.cell);
+      ctx.translate(viewMetrics.offsetX, viewMetrics.offsetY);
+      this.renderDesktopSurface(ctx, w, h, viewMetrics.cell);
       ctx.restore();
 
-      for (const target of this.targets) this.renderTarget(ctx, target, toPx, metrics.cell);
+      for (const target of this.targets) this.renderTarget(ctx, target, toPx, viewMetrics.cell);
       this.renderThreatLines(ctx, toPx);
-      for (const enemy of this.enemies) this.renderEnemy(ctx, enemy, toPx, metrics.cell);
-      this.renderTrails(ctx, toPx, metrics.cell);
-      this.renderPlayer(ctx, toPx, metrics.cell);
-      this.renderSkillHud(ctx, metrics);
-      this.renderWaveNotice(ctx, metrics);
-      this.renderEffects(ctx, toPx, metrics.cell);
+      for (const enemy of this.enemies) this.renderEnemy(ctx, enemy, toPx, viewMetrics.cell);
+      this.renderTrails(ctx, toPx, viewMetrics.cell);
+      this.renderPlayer(ctx, toPx, viewMetrics.cell);
+      this.renderSkillHud(ctx, viewMetrics);
+      this.renderWaveNotice(ctx, viewMetrics);
+      this.renderEffects(ctx, toPx, viewMetrics.cell);
     }
 
     renderDesktopSurface(ctx, width, height, cell) {

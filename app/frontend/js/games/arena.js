@@ -16,7 +16,6 @@ import { GLTFLoader } from '../vendor/three/examples/jsm/loaders/GLTFLoader.js';
   const DEFAULT_HP = 100;
   const HITSTOP_MS = 70;
   const MODEL_BASE_URL = '/assets/arena/';
-  const ARENA_BACKGROUND_URL = `${MODEL_BASE_URL}backgrounds/temple-arena.png`;
   const REDUCED_MOTION_QUERY = 'reducedMotion';
   const DEBUG_GROUND_QUERY = 'groundDebug';
 
@@ -1565,7 +1564,6 @@ import { GLTFLoader } from '../vendor/three/examples/jsm/loaders/GLTFLoader.js';
       this.contactShadows = new Map();
       this.lastRenderSize = { width: 0, height: 0 };
       this.modelLoader = new ArenaModelLoader();
-      this.textureLoader = new THREE.TextureLoader();
       this.groundDebug = arenaGroundDebugEnabled(config);
       this.canvas.addEventListener('webglcontextlost', (event) => {
         event.preventDefault();
@@ -1605,7 +1603,6 @@ import { GLTFLoader } from '../vendor/three/examples/jsm/loaders/GLTFLoader.js';
       centerWarmLight.position.set(0, 2.35, 2.7);
       this.scene.add(blueLanternLight, magentaLanternLight, centerWarmLight);
       if (!this.engine.reducedMotion) {
-        this.createImageBackdrop();
         this.createArenaBackdrop();
       }
       const floorTexture = createArenaFloorTexture();
@@ -1653,23 +1650,6 @@ import { GLTFLoader } from '../vendor/three/examples/jsm/loaders/GLTFLoader.js';
         this.combatPoseEffects = createArenaCombatEffects();
         this.scene.add(this.combatPoseEffects);
       }
-    }
-
-    createImageBackdrop() {
-      const texture = this.textureLoader.load(ARENA_BACKGROUND_URL);
-      texture.colorSpace = THREE.SRGBColorSpace;
-      texture.anisotropy = Math.min(8, this.renderer.capabilities.getMaxAnisotropy?.() || 1);
-      const backdrop = new THREE.Mesh(
-        new THREE.PlaneGeometry(23.6, 11.8),
-        new THREE.MeshBasicMaterial({
-          map: texture,
-          fog: false,
-          depthWrite: false,
-        })
-      );
-      backdrop.position.set(0, 1.36, -4.38);
-      this.scene.add(backdrop);
-      this.imageBackdrop = backdrop;
     }
 
     createArenaBackdrop() {
@@ -2308,13 +2288,6 @@ import { GLTFLoader } from '../vendor/three/examples/jsm/loaders/GLTFLoader.js';
       return this.state;
     }
 
-    hudText() {
-      const assist = this.assist.cooldownMs > 0 ? `${Math.ceil(this.assist.cooldownMs / 1000)}s` : 'ready';
-      const combo = this.player.combo > 1 ? ` x${this.player.combo}` : '';
-      const ai = this.ai.intent ? ` AI ${this.ai.intent}` : '';
-      return `YOU ${this.player.hp}  CPU ${this.enemy.hp} - assist ${assist}${combo}${ai}`;
-    }
-
     hudState() {
       const timer = Math.max(0, Math.ceil((this.roundMs - this.timeMs) / 1000));
       const meter = (fighter) => {
@@ -2323,9 +2296,9 @@ import { GLTFLoader } from '../vendor/three/examples/jsm/loaders/GLTFLoader.js';
         return Math.round(((dash + spell) / 2) * 100);
       };
       const hp = (fighter) => Math.round(clamp(fighter.hp / Math.max(1, fighter.maxHp), 0, 1) * 100);
+      const assist = this.assist.cooldownMs > 0 ? `${Math.ceil(this.assist.cooldownMs / 1000)}s` : 'ready';
       return {
         roundLabel: 'ROUND 1',
-        metaLabel: this.player.combo > 1 ? `COMBO x${this.player.combo}` : this.ai.intent ? `AI ${this.ai.intent}` : '1V1',
         timer: String(timer).padStart(2, '0'),
         playerName: 'BITCAT',
         enemyName: 'YOUMIAO',
@@ -2333,6 +2306,9 @@ import { GLTFLoader } from '../vendor/three/examples/jsm/loaders/GLTFLoader.js';
         enemyHp: hp(this.enemy),
         playerMeter: meter(this.player),
         enemyMeter: meter(this.enemy),
+        comboLabel: this.player.combo > 1 ? `COMBO x${this.player.combo}` : '',
+        aiIntentLabel: this.ai.intent ? `AI ${this.ai.intent}` : '',
+        assistLabel: `ASSIST ${assist}`,
       };
     }
 
