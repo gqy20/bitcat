@@ -332,7 +332,11 @@ fn load_reminders_from_path(path: &Path) -> Result<Vec<ReminderRecord>, String> 
 
 fn save_reminders_to_path(path: &Path, reminders: &[ReminderRecord]) -> Result<(), String> {
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("create reminder dir failed: {e}"))?;
+        fs::create_dir_all(parent).map_err(|e| {
+            let error = format!("create reminder dir failed: {e}");
+            record_store_failure("store_write_failed", path, &error);
+            error
+        })?;
     }
     let json = serde_json::to_string_pretty(reminders)
         .map_err(|e| format!("serialize reminders failed: {e}"))?;
@@ -663,13 +667,20 @@ fn to_rfc3339(dt: DateTime<Local>) -> String {
     dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
 }
 
+// Ordinary unit tests must never write diagnostics to the user's log directory.
+// The isolated chat acceptance child opts in after checking its storage paths.
+#[cfg(test)]
+pub(crate) static TEST_REMINDER_AUDIT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 fn record_reminder_event(
     event: &str,
     reminder: &ReminderRecord,
     detail: Option<String>,
     ui_source: Option<&str>,
 ) {
-    if cfg!(test) {
+    #[cfg(test)]
+    if !TEST_REMINDER_AUDIT.load(std::sync::atomic::Ordering::Relaxed) {
         return;
     }
     let path = match reminder_events_path() {
@@ -691,7 +702,8 @@ fn record_reminder_failure(
     error: Option<String>,
     detail: Option<String>,
 ) {
-    if cfg!(test) {
+    #[cfg(test)]
+    if !TEST_REMINDER_AUDIT.load(std::sync::atomic::Ordering::Relaxed) {
         return;
     }
     let path = match reminder_events_path() {
@@ -708,7 +720,8 @@ fn record_reminder_failure(
 }
 
 fn record_store_failure(event: &str, path: &Path, error: &str) {
-    if cfg!(test) {
+    #[cfg(test)]
+    if !TEST_REMINDER_AUDIT.load(std::sync::atomic::Ordering::Relaxed) {
         return;
     }
     let event_path = match reminder_events_path() {

@@ -1260,6 +1260,242 @@ mod tests {
         }
     }
 
+    fn reply(block: Value, delta: Value, stop_reason: &str) -> wiremock::ResponseTemplate {
+        use serde_json::json;
+        use wiremock::ResponseTemplate;
+        let frames = [
+            json!({"type": "message_start", "message": {
+                "id": "msg_test", "type": "message", "role": "assistant",
+                "model": "claude-sonnet-4-6", "content": [], "stop_reason": null,
+                "usage": {"input_tokens": 10, "output_tokens": 0}
+            }}),
+            json!({"type": "content_block_start", "index": 0, "content_block": block}),
+            json!({"type": "content_block_delta", "index": 0, "delta": delta}),
+            json!({"type": "content_block_stop", "index": 0}),
+            json!({"type": "message_delta", "delta": {"stop_reason": stop_reason},
+                "usage": {"output_tokens": 4}}),
+            json!({"type": "message_stop"}),
+        ];
+        let body: String = frames
+            .iter()
+            .map(|event| {
+                format!(
+                    "event: {}\ndata: {event}\n\n",
+                    event["type"].as_str().unwrap()
+                )
+            })
+            .collect();
+        ResponseTemplate::new(200).set_body_raw(body, "text/event-stream")
+    }
+
+    #[test]
+    fn reminder_chat_acceptance() {
+        // A child process isolates all settings, store and audit paths even under cargo test.
+        const CHILD: &str = "BITCAT_REMINDER_ACCEPTANCE_ROOT";
+        if let Some(root) = std::env::var_os(CHILD) {
+            let root = std::path::PathBuf::from(root);
+            assert_eq!(
+                crate::reminder::reminder_store_path().unwrap(),
+                root.join("app/reminders/reminders.json")
+            );
+            assert!(
+                crate::reminder::reminder_events_path()
+                    .unwrap()
+                    .starts_with(root.join("data"))
+            );
+            crate::reminder::TEST_REMINDER_AUDIT.store(true, std::sync::atomic::Ordering::Relaxed);
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(run_reminder_scenarios());
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let settings = root.join("settings.json");
+        std::fs::write(
+            &settings,
+            serde_json::json!({"storage":{
+                "app_data_dir":root.join("app"),"data_dir":root.join("data")
+            }})
+            .to_string(),
+        )
+        .unwrap();
+        let test_name = std::thread::current().name().unwrap().to_owned();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &test_name, "--nocapture"])
+            .env(CHILD, root)
+            .env("BITCAT_APP_SETTINGS", settings)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "child test failed: {} {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    async fn run_reminder_scenarios() {
+        use crate::reminder::{
+            ReminderStatus, load_reminders, reminder_events_path, reminder_store_path,
+        };
+        use serde_json::json;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let create = |title| json!({"title":title,"schedule_kind":"once","delay_minutes":10});
+        let mut target_id = String::new();
+        for scenario in ["create", "disconnect", "cancel", "write_failure"] {
+            let server = MockServer::start().await;
+            let (name, args, prompt, answer) = match scenario {
+                "create" => (
+                    "create_reminder",
+                    create("喝水"),
+                    "十分钟后提醒我喝水",
+                    "已创建喝水提醒。",
+                ),
+                "disconnect" => ("create_reminder", create("休息"), "十分钟后提醒我休息", ""),
+                "cancel" => (
+                    "cancel_reminder",
+                    json!({"id":target_id}),
+                    "取消喝水提醒",
+                    "已取消喝水提醒。",
+                ),
+                _ => (
+                    "create_reminder",
+                    create("散步"),
+                    "十分钟后提醒我散步",
+                    "提醒没有创建成功。",
+                ),
+            };
+            let store = reminder_store_path().unwrap();
+            let backup = store.parent().unwrap().with_file_name("saved_reminders");
+            if scenario == "write_failure" {
+                // Place a file where the store needs a directory. This fails on Windows and Unix.
+                std::fs::rename(store.parent().unwrap(), &backup).unwrap();
+                std::fs::write(store.parent().unwrap(), b"blocked").unwrap();
+            }
+            Mock::given(method("POST"))
+                .and(path("/v1/messages"))
+                .respond_with(reply(
+                    json!({"type":"tool_use","id":"toolu_reminder","name":name,"input":{}}),
+                    json!({"type":"input_json_delta","partial_json":args.to_string()}),
+                    "tool_use",
+                ))
+                .up_to_n_times(1)
+                .expect(1)
+                .mount(&server)
+                .await;
+            let followup = if scenario == "disconnect" {
+                ResponseTemplate::new(200).set_body_raw("event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"upstream stream interrupted\"}}\n\n","text/event-stream")
+            } else {
+                reply(
+                    json!({"type":"text","text":""}),
+                    json!({"type":"text_delta","text":answer}),
+                    "end_turn",
+                )
+            };
+            Mock::given(method("POST"))
+                .and(path("/v1/messages"))
+                .respond_with(followup)
+                .expect(1)
+                .mount(&server)
+                .await;
+            let pet = PetAgent::from_config(AiConfig::new(
+                "test-key",
+                server.uri(),
+                Some("test-model".into()),
+                Some(256),
+            ))
+            .unwrap();
+            let mut phases = Vec::new();
+            let result = pet
+                .chat_stream(prompt, |evt| {
+                    if let AgentStreamEvent::Tool { event } = evt {
+                        assert_eq!(event.tool_name, name);
+                        phases.push(event.phase);
+                    }
+                })
+                .await;
+            let requests = server.received_requests().await.unwrap();
+            assert_eq!(requests.len(), 2, "{scenario}");
+            let body: Value = serde_json::from_slice(&requests[1].body).unwrap();
+            let returned = &body["messages"].as_array().unwrap().last().unwrap()["content"][0];
+            assert_eq!(returned["tool_use_id"], "toolu_reminder");
+            let feedback = returned["content"].to_string();
+            if scenario == "disconnect" {
+                assert!(result.is_err());
+            } else {
+                assert_eq!(result.unwrap(), answer);
+            }
+            let failed = scenario == "write_failure";
+            assert_eq!(
+                phases,
+                [
+                    ToolPhase::Planned,
+                    if failed {
+                        ToolPhase::Failed
+                    } else {
+                        ToolPhase::Finished
+                    }
+                ]
+            );
+            if failed {
+                assert!(feedback.contains("NOT created"));
+                std::fs::remove_file(store.parent().unwrap()).unwrap();
+                std::fs::rename(&backup, store.parent().unwrap()).unwrap();
+            }
+            let records = load_reminders().unwrap();
+            assert_eq!(records.len(), if scenario == "create" { 1 } else { 2 });
+            if scenario == "create" {
+                target_id = records[0].id.clone();
+                assert_eq!(records[0].title, "喝水");
+                let scheduled =
+                    chrono::DateTime::parse_from_rfc3339(&records[0].next_fire_at).unwrap();
+                let created = chrono::DateTime::parse_from_rfc3339(&records[0].created_at).unwrap();
+                assert_eq!((scheduled - created).num_seconds(), 600);
+            }
+            let target = records.iter().find(|r| r.id == target_id).unwrap();
+            assert_eq!(
+                target.status,
+                if scenario == "cancel" || failed {
+                    ReminderStatus::Cancelled
+                } else {
+                    ReminderStatus::Active
+                }
+            );
+            if scenario != "create" {
+                let other = records.iter().find(|r| r.title == "休息").unwrap();
+                assert_eq!(other.status, ReminderStatus::Active);
+                if scenario == "disconnect" {
+                    assert!(feedback.contains(&other.id));
+                }
+            }
+            if matches!(scenario, "create" | "cancel") {
+                assert!(feedback.contains(&target_id));
+            }
+        }
+        let audit = std::fs::read_to_string(reminder_events_path().unwrap()).unwrap();
+        let events: Vec<Value> = audit
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        for (kind, count) in [
+            ("created", 2),
+            ("cancelled", 1),
+            ("create_failed", 1),
+            ("store_write_failed", 1),
+        ] {
+            assert_eq!(
+                events.iter().filter(|e| e["event"] == kind).count(),
+                count,
+                "{kind}"
+            );
+        }
+    }
+
     #[rstest]
     #[case(true)]
     #[case(false)]
@@ -1269,7 +1505,7 @@ mod tests {
     ) {
         use serde_json::json;
         use wiremock::matchers::{method, path};
-        use wiremock::{Mock, MockServer, ResponseTemplate};
+        use wiremock::{Mock, MockServer};
 
         define_tool_sync!(
             NeverRunShellTool,
@@ -1279,32 +1515,6 @@ mod tests {
                 panic!("permission hook let the test shell tool run");
             }
         );
-
-        fn reply(block: Value, delta: Value, stop_reason: &str) -> ResponseTemplate {
-            let frames = [
-                json!({"type": "message_start", "message": {
-                    "id": "msg_test", "type": "message", "role": "assistant",
-                    "model": "claude-sonnet-4-6", "content": [], "stop_reason": null,
-                    "usage": {"input_tokens": 10, "output_tokens": 0}
-                }}),
-                json!({"type": "content_block_start", "index": 0, "content_block": block}),
-                json!({"type": "content_block_delta", "index": 0, "delta": delta}),
-                json!({"type": "content_block_stop", "index": 0}),
-                json!({"type": "message_delta", "delta": {"stop_reason": stop_reason},
-                    "usage": {"output_tokens": 4}}),
-                json!({"type": "message_stop"}),
-            ];
-            let body: String = frames
-                .iter()
-                .map(|event| {
-                    format!(
-                        "event: {}\ndata: {event}\n\n",
-                        event["type"].as_str().unwrap()
-                    )
-                })
-                .collect();
-            ResponseTemplate::new(200).set_body_raw(body, "text/event-stream")
-        }
 
         let server = MockServer::start().await;
         let mut tool_start = json!({"type": "tool_use", "id": "toolu_test", "name": "shell"});
