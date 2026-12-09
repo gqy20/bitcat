@@ -1,16 +1,34 @@
-//! Claude Code hook 事件解析。
+//! Claude Code、Codex 与 ZCode 的同构 hook 事件解析。
 //!
-//! Claude Code hook payload 可能随版本演进，因此这里接受宽松 JSON 字段，
-//! 再转换为项目内部稳定的 `AgentSessionEvent`。本模块只提取 session、cwd、
-//! hook 名称和短 preview，不保存完整工具输入或完整对话内容。
+//! 这些 hook payload 可能随版本演进，因此这里接受宽松 JSON 字段，再转换为
+//! 项目内部稳定的 `AgentSessionEvent`，并在 Codex 适配层标记建议/记忆整理等内部请求。
+//! 本模块只提取 session、cwd、hook 名称和短 preview，不保存完整工具输入或对话内容。
 
 use crate::agent_session::{
-    AgentSessionEvent, AgentSource, AgentStatus, WaitingReason, preview_text,
+    AgentSessionEvent, AgentSessionOrigin, AgentSource, AgentStatus, WaitingReason, preview_text,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 const PREVIEW_CHARS: usize = 160;
+/// Codex Desktop 为“下一条消息建议”创建的临时 fork 会话提示。
+const CODEX_SUGGESTION_PROMPT_PREFIX: &str = "This is an app-generated request for a suggested next user message. The user did not write this message.";
+/// Codex 的 rollout 记忆整理也是提供方内部请求，不应占 Agent Watch 卡片。
+const CODEX_MEMORY_PROMPT_PREFIX: &str =
+    "Consolidate the supplied rollout summaries into `memory_summary.md`";
+
+/// 判断 Codex 提示是否来自提供方内部工作流。
+///
+/// Codex 当前 hook payload 没有 origin/parent 字段，建议请求只表现为临时 fork
+/// 会话；因此这里使用开头锚定的稳定协议指纹，并放在 Codex 适配器内，避免
+/// 通用状态层依赖提示词文本。未知内容默认按真实用户任务处理。
+pub fn is_codex_internal_prompt(prompt: Option<&str>) -> bool {
+    prompt.is_some_and(|value| {
+        let value = value.trim_start();
+        value.starts_with(CODEX_SUGGESTION_PROMPT_PREFIX)
+            || value.starts_with(CODEX_MEMORY_PROMPT_PREFIX)
+    })
+}
 
 /// 宽松的 Claude Code hook payload。
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -90,6 +108,20 @@ impl ClaudeHookEvent {
         .unwrap_or("unknown");
 
         let mut status = map_hook_status(hook_name);
+        // Notification 有两种语义：需要权限（真告警）与空闲等待输入（回合已结束，
+        // 只是轮到用户输入）。后者不应把已完成的卡片重新标成「需要你处理」。
+        // 这里解析协议 message 字段区分，未知文案保守按待处理保留，避免漏报。
+        let mut notification_reason: Option<WaitingReason> = None;
+        if normalize_hook_name(hook_name).as_str() == "notification" {
+            let message = string_field(&self.extra, "message")
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            if message.contains("waiting for your input") {
+                status = AgentStatus::Done;
+            } else if message.contains("permission") {
+                notification_reason = Some(WaitingReason::Permission);
+            }
+        }
         let tool_name = self
             .tool_name
             .or_else(|| string_field(&self.extra, "toolName"))
@@ -122,6 +154,20 @@ impl ClaudeHookEvent {
             status = AgentStatus::Working;
         }
 
+        let extra_prompt = string_field(&self.extra, "user_prompt");
+        let raw_prompt = self.prompt.as_deref().or(extra_prompt.as_deref());
+        let origin = if background.background {
+            AgentSessionOrigin::Subagent
+        } else if source == AgentSource::Codex
+            && (is_codex_internal_prompt(raw_prompt)
+                || (normalize_hook_name(hook_name).as_str() == "sessionstart"
+                    && string_field(&self.extra, "source").as_deref() == Some("fork")))
+        {
+            AgentSessionOrigin::ProviderInternal
+        } else {
+            AgentSessionOrigin::Interactive
+        };
+
         let workspace = first_non_empty([
             self.cwd.as_deref(),
             string_field(&self.extra, "workspace").as_deref(),
@@ -136,8 +182,9 @@ impl ClaudeHookEvent {
         );
 
         Ok(AgentSessionEvent {
-            session_id: background_session_id(session_id, &background),
+            session_id: background_session_id(source, session_id, &background),
             source,
+            origin,
             workspace,
             parent_session_id: background.parent_session_id,
             status,
@@ -184,6 +231,7 @@ impl ClaudeHookEvent {
             waiting_reason: if status == AgentStatus::Waiting {
                 match normalize_hook_name(hook_name).as_str() {
                     "permissionrequest" | "permissiondenied" => Some(WaitingReason::Permission),
+                    "notification" => notification_reason.or(Some(WaitingReason::Input)),
                     _ => Some(WaitingReason::Input),
                 }
             } else {
@@ -245,8 +293,12 @@ pub fn map_hook_status(name: &str) -> AgentStatus {
         "posttoolbatch" => AgentStatus::Working,
         "sessionend" => AgentStatus::Idle,
         "notification" => AgentStatus::Waiting,
-        "permissiondenied" => AgentStatus::Waiting,
-        "posttoolusefailure" => AgentStatus::Error,
+        // 用户已拒绝权限＝用户已行动，Claude 会继续工作，不应再标「待处理」。
+        "permissiondenied" => AgentStatus::Working,
+        // 工具失败（命令非零退出、Edit 未匹配等）由 Claude 自行消化并继续工作，
+        // 不是会话级错误；真正的回合失败由 StopFailure 表达。映射 Working，
+        // 避免把普通工具失败误报成「遇到异常了」并置顶提醒。
+        "posttoolusefailure" => AgentStatus::Working,
         "error" => AgentStatus::Error,
         "interrupted" => AgentStatus::Interrupted,
         _ => AgentStatus::Working,
@@ -377,17 +429,28 @@ fn background_fields(
     fields
 }
 
-fn background_session_id(parent_session_id: &str, fields: &BackgroundFields) -> String {
+fn background_session_id(
+    source: AgentSource,
+    parent_session_id: &str,
+    fields: &BackgroundFields,
+) -> String {
     if !fields.background {
         return parent_session_id.to_string();
     }
+    let prefix = match source {
+        AgentSource::ClaudeCode => "claude",
+        AgentSource::Codex => "codex",
+        AgentSource::ZCode => "zcode",
+        AgentSource::Pi => "pi",
+        AgentSource::OpenCode => "opencode",
+    };
     if let Some(agent_id) = fields.agent_id.as_deref() {
-        return format!("claude:{parent_session_id}:agent:{agent_id}");
+        return format!("{prefix}:{parent_session_id}:agent:{agent_id}");
     }
     if let Some(task_id) = fields.task_id.as_deref() {
-        return format!("claude:{parent_session_id}:task:{task_id}");
+        return format!("{prefix}:{parent_session_id}:task:{task_id}");
     }
-    format!("claude:{parent_session_id}:background")
+    format!("{prefix}:{parent_session_id}:background")
 }
 
 fn normalize_hook_name(name: &str) -> String {
@@ -498,7 +561,10 @@ pub(crate) fn preview_tool_input(tool_name: Option<&str>, value: &Value) -> Opti
     if output.is_empty() {
         return None;
     }
-    preview_json(&Value::Object(output))
+    // 字段已经逐项截断并脱敏；这里只序列化，不再二次截断整个 JSON。
+    // 否则长 command 会留下非法 JSON（如结尾的 …），后续 action_summary
+    // 无法提取命令，只能回退显示「命令」。
+    serde_json::to_string(&Value::Object(output)).ok()
 }
 
 fn preview_value(value: &Value) -> Option<Value> {
@@ -610,6 +676,7 @@ fn mask_inline_after(text: &str, marker: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rstest::rstest;
 
     #[test]
     fn maps_known_hook_names() {
@@ -623,8 +690,8 @@ mod tests {
         assert_eq!(map_hook_status("StopFailure"), AgentStatus::Error);
         assert_eq!(map_hook_status("SubagentStop"), AgentStatus::Working);
         assert_eq!(map_hook_status("SubagentStopFailure"), AgentStatus::Working);
-        assert_eq!(map_hook_status("PermissionDenied"), AgentStatus::Waiting);
-        assert_eq!(map_hook_status("PostToolUseFailure"), AgentStatus::Error);
+        assert_eq!(map_hook_status("PermissionDenied"), AgentStatus::Working);
+        assert_eq!(map_hook_status("PostToolUseFailure"), AgentStatus::Working);
         assert_eq!(map_hook_status("Notification"), AgentStatus::Waiting);
         assert_eq!(map_hook_status("SessionEnd"), AgentStatus::Idle);
     }
@@ -826,6 +893,78 @@ mod tests {
     }
 
     #[test]
+    fn codex_suggestion_and_memory_prompts_are_internal() {
+        let suggestion = r#"{
+            "session_id": "suggest-1",
+            "hook_event_name": "UserPromptSubmit",
+            "cwd": "D:\\repo",
+            "prompt": "This is an app-generated request for a suggested next user message. The user did not write this message.\n\nSuggest the next step."
+        }"#;
+        let event = ClaudeHookEvent::from_json(suggestion)
+            .unwrap()
+            .into_session_event_from(AgentSource::Codex, 100, None)
+            .unwrap();
+        assert_eq!(event.origin, AgentSessionOrigin::ProviderInternal);
+
+        let memory = r#"{
+            "session_id": "memory-1",
+            "hook_event_name": "UserPromptSubmit",
+            "cwd": "D:\\repo",
+            "prompt": "Consolidate the supplied rollout summaries into `memory_summary.md`."
+        }"#;
+        let event = ClaudeHookEvent::from_json(memory)
+            .unwrap()
+            .into_session_event_from(AgentSource::Codex, 100, None)
+            .unwrap();
+        assert_eq!(event.origin, AgentSessionOrigin::ProviderInternal);
+    }
+
+    #[test]
+    fn codex_fork_start_is_internal_but_similar_user_text_is_not() {
+        let fork = r#"{
+            "session_id": "fork-1",
+            "hook_event_name": "SessionStart",
+            "source": "fork",
+            "cwd": "D:\\repo"
+        }"#;
+        let event = ClaudeHookEvent::from_json(fork)
+            .unwrap()
+            .into_session_event_from(AgentSource::Codex, 100, None)
+            .unwrap();
+        assert_eq!(event.origin, AgentSessionOrigin::ProviderInternal);
+
+        let user = r#"{
+            "session_id": "user-1",
+            "hook_event_name": "UserPromptSubmit",
+            "cwd": "D:\\repo",
+            "prompt": "Please explain This is an app-generated request for a suggested next user message."
+        }"#;
+        let event = ClaudeHookEvent::from_json(user)
+            .unwrap()
+            .into_session_event_from(AgentSource::Codex, 100, None)
+            .unwrap();
+        assert_eq!(event.origin, AgentSessionOrigin::Interactive);
+    }
+
+    #[test]
+    fn zcode_subagent_uses_source_specific_session_id() {
+        let raw = r#"{
+            "session_id": "parent",
+            "hook_event_name": "SubagentStart",
+            "cwd": "D:\\repo",
+            "agent_id": "agent-42",
+            "agent_type": "explorer"
+        }"#;
+        let event = ClaudeHookEvent::from_json(raw)
+            .unwrap()
+            .into_session_event_from(AgentSource::ZCode, 100, None)
+            .unwrap();
+
+        assert_eq!(event.session_id, "zcode:parent:agent:agent-42");
+        assert_eq!(event.source, AgentSource::ZCode);
+    }
+
+    #[test]
     fn subagent_stop_completes_background_session() {
         let raw = r#"{
             "session_id": "parent",
@@ -922,6 +1061,75 @@ mod tests {
             .unwrap();
 
         assert!(event.last_response_preview.is_none());
+    }
+
+    #[rstest]
+    #[case("Claude is waiting for your input", AgentStatus::Done, None)]
+    #[case(
+        "Claude needs your permission to use Bash",
+        AgentStatus::Waiting,
+        Some(WaitingReason::Permission)
+    )]
+    #[case(
+        "Something unexpected",
+        AgentStatus::Waiting,
+        Some(WaitingReason::Input)
+    )]
+    fn notification_message_discriminates_idle_from_permission(
+        #[case] message: &str,
+        #[case] expected: AgentStatus,
+        #[case] reason: Option<WaitingReason>,
+    ) {
+        let raw = format!(
+            r#"{{"session_id":"s1","hook_event_name":"Notification","cwd":"/p","message":{}}}"#,
+            serde_json::to_string(message).unwrap()
+        );
+        let event = ClaudeHookEvent::from_json(&raw)
+            .unwrap()
+            .into_session_event(100)
+            .unwrap();
+        assert_eq!(event.status, expected);
+        assert_eq!(event.needs_user, expected.needs_user());
+        assert_eq!(event.waiting_reason, reason);
+    }
+
+    #[test]
+    fn notification_without_message_stays_conservative() {
+        let raw = r#"{"session_id":"s1","hook_event_name":"Notification","cwd":"/p"}"#;
+        let event = ClaudeHookEvent::from_json(raw)
+            .unwrap()
+            .into_session_event(100)
+            .unwrap();
+        assert_eq!(event.status, AgentStatus::Waiting);
+        assert!(event.needs_user);
+        assert_eq!(event.waiting_reason, Some(WaitingReason::Input));
+    }
+
+    #[test]
+    fn long_tool_preview_stays_valid_json_and_keeps_command_summary() {
+        let command = format!("printf '{}' {}", "x".repeat(2_000), "done");
+        let raw = serde_json::json!({
+            "session_id": "long-command",
+            "hook_event_name": "PreToolUse",
+            "cwd": "/repo",
+            "tool_name": "Bash",
+            "tool_input": { "command": command },
+        })
+        .to_string();
+        let event = ClaudeHookEvent::from_json(&raw)
+            .unwrap()
+            .into_session_event(100)
+            .unwrap();
+        let preview = event.tool_input_preview.as_deref().unwrap();
+        let parsed: Value = serde_json::from_str(preview).expect("preview must remain valid JSON");
+        let summarized = parsed["command"].as_str().unwrap();
+        assert!(summarized.starts_with("printf"));
+        assert!(summarized.chars().count() <= PREVIEW_CHARS + 1);
+
+        let session = event.into_session();
+        let view = crate::agent_session::AgentSessionView::from_session(&session, 100);
+        assert_ne!(view.display.detail, "命令");
+        assert!(view.display.detail.contains("printf"));
     }
 
     #[test]

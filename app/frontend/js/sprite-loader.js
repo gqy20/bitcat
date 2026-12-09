@@ -1,4 +1,5 @@
-const DEFAULT_PET_ASSET_URL = '/__fixtures__/pets/cat-tabby';
+const DEFAULT_PET_ASSET_URL = '/__fixtures__/pets/cat-pixel-tabby';
+const LEGACY_DEFAULT_PET_ASSET_URL = '/__fixtures__/pets/cat-tabby';
 
 const REQUIRED_STATES = [
   'idle',
@@ -16,25 +17,30 @@ const REQUIRED_STATES = [
 
 function normalizeBaseUrl(baseUrl) {
   if (!baseUrl) return null;
-  return String(baseUrl).replace(/\/+$/, '');
+  return String(baseUrl).trim().replace(/\/+$/, '');
 }
 
 function isVitestRuntime() {
   return typeof process !== 'undefined' && process.env && process.env.VITEST;
 }
 
+function normalizeConfiguredPetAssetUrl(value) {
+  const normalized = normalizeBaseUrl(value);
+  return normalized === LEGACY_DEFAULT_PET_ASSET_URL ? DEFAULT_PET_ASSET_URL : normalized;
+}
+
 function configuredPetAssetUrl(options = {}) {
   const includeDefault = options.includeDefault !== false;
   if (typeof window === 'undefined') return includeDefault ? DEFAULT_PET_ASSET_URL : null;
-  if (window.__PET_ASSET_URL__) return normalizeBaseUrl(window.__PET_ASSET_URL__);
+  if (window.__PET_ASSET_URL__) return normalizeConfiguredPetAssetUrl(window.__PET_ASSET_URL__);
   const params = new URLSearchParams(window.location ? window.location.search : '');
   const fromQuery = params.get('petAsset');
-  if (fromQuery) return normalizeBaseUrl(fromQuery);
+  if (fromQuery) return normalizeConfiguredPetAssetUrl(fromQuery);
   try {
     const fromSession = window.sessionStorage && window.sessionStorage.getItem('bitcat.petAssetUrl');
-    if (fromSession) return normalizeBaseUrl(fromSession);
+    if (fromSession) return normalizeConfiguredPetAssetUrl(fromSession);
     const fromLocal = window.localStorage && window.localStorage.getItem('bitcat.petAssetUrl');
-    return normalizeBaseUrl(fromLocal) || (includeDefault ? DEFAULT_PET_ASSET_URL : null);
+    return normalizeConfiguredPetAssetUrl(fromLocal) || (includeDefault ? DEFAULT_PET_ASSET_URL : null);
   } catch (_) {
     return includeDefault ? DEFAULT_PET_ASSET_URL : null;
   }
@@ -48,7 +54,7 @@ async function configuredPetAssetUrlAsync() {
     const snapshot = await window.__TAURI__.core.invoke('cmd_settings_load');
     const url = snapshot && snapshot.appearance && snapshot.appearance.pet_asset_url;
     if (!url) return DEFAULT_PET_ASSET_URL;
-    const normalized = normalizeBaseUrl(url);
+    const normalized = normalizeConfiguredPetAssetUrl(url);
     window.__PET_ASSET_URL__ = normalized;
     try { window.sessionStorage.setItem('bitcat.petAssetUrl', normalized); } catch (_) {}
     return normalized;

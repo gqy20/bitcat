@@ -49,11 +49,6 @@
       return '点击交叉点落子，也可以用方向键移动，Enter 确认。';
     }
 
-    hudText() {
-      if (this.aiThinking) return 'BitCat 思考中';
-      return `第 ${this.moves.length} 手${this.message ? ` - ${this.message}` : ''}`;
-    }
-
     endText(result) {
       if (result === 'win') return `你完成五连，共 ${this.moves.length} 手。Enter 再来一局，Esc 退出。`;
       if (result === 'lose') return `BitCat 完成五连，共 ${this.moves.length} 手。Enter 再来一局，Esc 退出。`;

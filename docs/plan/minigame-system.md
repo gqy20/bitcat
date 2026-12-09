@@ -402,7 +402,7 @@ AI 生成配置路径仍推迟到后续 Phase：
 - Snake 能移动、吃食物、增长、加速、撞墙/撞自己失败、达到长度胜利。
 - 游戏激活时 D-pad 不再触发滚轮，A/B 不再触发普通宠物动作。
 - 胜利后宠物进入 `GameWin`，失败或取消后进入 `GameLose` 或 `Idle`。
-- `make test-core`、`cd app/frontend && npx vitest run`、`make test-app`、`make test-fast` 均通过。
+- `make test-core`、`cd app/frontend && pnpm vitest run`、`make test-app`、`make test-fast` 均通过。
 
 ### Phase 1 代码量预估
 

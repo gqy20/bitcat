@@ -85,10 +85,10 @@ make dist       # 打版本化 portable zip
 
 | 游戏 | 玩法 |
 |------|------|
-| 毛线球大作战 | Snake，48×32 网格，按住 A 加速 |
+| 单词贪吃蛇 | Snake，48×32 网格，按住 A 加速 |
 | 翻牌配对 | Memory，翻牌越少得分越高 |
 | 接食物 | Catch，连续接住涨 combo，失误 5 次失败 |
-| 飞机守护战 | 飞行射击，A 发射、X/Y 技能、L1 防护 |
+| 守护召唤战 | 飞行射击，A 发射、X/Y 技能、L1 防护 |
 | AI 五子棋 | 落子对弈，AI 给出候选点和思路讲解 |
 | 猫猫擂台 | 3D 对战训练 |
 | 拼豆 | 像素拼贴，调色/放置/撤销 |
@@ -166,12 +166,13 @@ language: "zh-CN"
 
 ## 面向开发者
 
-Rust workspace 三 crate：`core`（纯逻辑，无 UI 依赖）+ `app`（Tauri 2.0 壳，SDL2 静态链接）+ `xtask`（构建/测试/打包工具链）。前端源码为纯静态 HTML/JS/CSS，无框架；`xtask prepare-frontend` 准备发行目录，Vitest 负责前端测试。测试数量以当前测试报告为准。
+Rust workspace 三 crate：`core`（纯逻辑，无 UI 依赖）+ `app`（Tauri 2.0 壳，SDL2 静态链接）+ `xtask`（构建/测试/打包工具链）。前端源码为纯静态 HTML/JS/CSS，无框架；pnpm 仅管理前端测试/工具依赖，`xtask prepare-frontend` 准备发行目录，Vitest 负责前端测试。测试数量以当前测试报告为准。
 
 ```bash
 make test-fast        # core 快速测试（~20s）
 make test             # 完整 workspace
-cd app/frontend && npx vitest run
+cd app/frontend && pnpm install --frozen-lockfile
+cd app/frontend && pnpm vitest run
 ```
 
 - 架构与编码约定：[CLAUDE.md](CLAUDE.md) · [docs/roadmap.md](docs/roadmap.md) · [docs/architecture/design-tradeoffs.md](docs/architecture/design-tradeoffs.md)

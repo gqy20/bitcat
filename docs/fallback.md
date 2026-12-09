@@ -18,7 +18,7 @@
 | 屏幕观察门控 | Win32 电源/锁屏信号不可靠 | 截图黑帧检测作为最后兜底 | `app/src/observation_gate.rs`, `app/src/screenshot.rs` |
 | Agent Watch 通知 | 顶部通知窗口显示失败 | 回退到 bubble toast | `app/src/agent_monitor.rs` |
 | 宠物动画 | 瞬态动画播放完成或 Walk 超时 | 回到 `Idle` | `core/src/pet.rs`, `app/frontend/js/pet.js` |
-| 宠物资源 | 未配置资源包 | 使用内置 `cat-tabby` fixture | `app/frontend/js/sprite-loader.js` |
+| 宠物资源 | 未配置资源包 | 使用内置 `cat-pixel-tabby` fixture | `app/frontend/js/sprite-loader.js` |
 | 小游戏投影 | 真实隐私数据投影尚未接入 | 使用确定性的 demo projection | `core/src/game_projection.rs`, `app/src/game.rs` |
 | 窗口/吸附定位 | Win32 工作区查询失败 | 使用 Tauri monitor，再退到 `1920x1080` | `app/src/snap.rs` |
 | 语音输入 | WebView eval 取值失败或输入法延迟 | 依赖 input 事件状态；空值时短暂重试 | `app/src/voice.rs` |
@@ -173,15 +173,15 @@ Agent Watch nudge 优先走顶部 notification window。如果 `show_notificatio
 
 ### 宠物资源包
 
-`sprite-loader.js` 默认资源是 `/__fixtures__/pets/cat-tabby`。资源来源优先级大致为：
+`sprite-loader.js` 默认资源是 `/__fixtures__/pets/cat-pixel-tabby`；旧默认地址 `/__fixtures__/pets/cat-tabby` 会自动映射到像素默认。资源来源优先级大致为：
 
 1. `window.__PET_ASSET_URL__`。
 2. URL query `petAsset`。
 3. sessionStorage / localStorage。
 4. Tauri 设置页 `appearance.pet_asset_url`。
-5. 默认 `cat-tabby`。
+5. 默认 `cat-pixel-tabby`。
 
-注意：当前加载指定资源包失败时，`initSpriteRenderer()` 没有显式再 fallback 到 `cat-tabby` 重试；它主要是在“未配置资源”时使用默认包。资源包损坏会更早暴露为加载错误，这是合理的 fail-fast。
+注意：当前加载指定资源包失败时，`initSpriteRenderer()` 没有显式再 fallback 到 `cat-pixel-tabby` 重试；它主要是在“未配置资源”时使用默认包。资源包损坏会更早暴露为加载错误，这是合理的 fail-fast。
 
 ## 游戏与数据投影
 

@@ -27,6 +27,7 @@ body {
 }
 
 .hud {
+  display: none;
   position: fixed;
   left: 18px;
   top: 18px;
@@ -57,11 +58,24 @@ body {
   white-space: nowrap;
 }
 
+body.hud-ready .hud {
+  display: block;
+}
+
 body.arena-active .hud {
   display: none;
 }
 
 body.word-snake-active .hud {
+  display: none;
+}
+
+/* Battle 使用 Canvas 专用 HUD（HP 血条 + 目标进度 + Guard），避免通用 HUD 重复数字。 */
+body.battle-active .hud {
+  display: none;
+}
+
+body.gomoku-active #length {
   display: none;
 }
 
@@ -86,7 +100,7 @@ body.arena-active .arena-hud {
   z-index: 20;
   display: grid;
   grid-template-columns: minmax(220px, 1fr) var(--arena-center-width) minmax(220px, 1fr);
-  grid-template-rows: 88px;
+  grid-template-rows: 88px auto;
   column-gap: 18px;
   pointer-events: none;
 }
@@ -219,6 +233,44 @@ body.arena-active .arena-hud {
   text-shadow: 0 2px 0 rgba(0, 0, 0, 0.85);
 }
 
+.arena-intel {
+  grid-column: 1 / -1;
+  display: flex;
+  justify-content: center;
+  gap: 8px;
+  padding-top: 8px;
+}
+
+.arena-intel-item {
+  padding: 4px 10px;
+  color: #f7fbff;
+  font: var(--weight-bold) var(--type-metric-small)/var(--leading-label) var(--font-ui);
+  white-space: nowrap;
+  text-shadow: 0 2px 6px rgba(0, 0, 0, 0.65);
+  background: rgba(8, 12, 18, 0.78);
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  border-radius: 999px;
+}
+
+.arena-intel-item:empty {
+  display: none;
+}
+
+.arena-combo {
+  color: #ffd166;
+  border-color: rgba(255, 209, 102, 0.52);
+}
+
+.arena-ai {
+  color: #b8f2e6;
+  border-color: rgba(184, 242, 230, 0.42);
+}
+
+.arena-assist {
+  color: #8ecae6;
+  border-color: rgba(142, 202, 230, 0.42);
+}
+
 .arena-meter {
   position: fixed;
   bottom: 18px;
@@ -262,27 +314,6 @@ body.arena-active .arena-hud {
   background: linear-gradient(270deg, rgba(255, 49, 208, 0.94), rgba(132, 51, 255, 0.72));
 }
 
-body.arena-active::before,
-body.arena-active::after {
-  content: none;
-}
-
-body.arena-active::before {
-  left: 86px;
-}
-
-body.arena-active::after {
-  right: 86px;
-  background:
-    repeating-linear-gradient(90deg, transparent 0 23%, rgba(4, 6, 12, 0.66) 23% 27%),
-    linear-gradient(270deg, rgba(255, 49, 208, 0.94), rgba(132, 51, 255, 0.72)) right / var(--arena-right-mp) 100% no-repeat,
-    rgba(9, 13, 24, 0.76);
-  box-shadow:
-    0 0 0 5px rgba(7, 9, 16, 0.72),
-    0 0 28px rgba(255, 49, 208, 0.35),
-    inset 0 2px 0 rgba(255, 255, 255, 0.18);
-}
-
 .stats #score::before {
   content: "得分 ";
   opacity: 0.72;
@@ -293,18 +324,9 @@ body.arena-active::after {
   opacity: 0.72;
 }
 
-body.arena-active .stats #score::before {
-  content: var(--arena-timer);
-  opacity: 1;
-}
-
-body.arena-active .stats #length::before {
-  content: "";
-  opacity: 1;
-}
-
 .overlay {
   position: fixed;
+  z-index: 30;
   left: 50%;
   top: 50%;
   transform: translate(-50%, -50%);

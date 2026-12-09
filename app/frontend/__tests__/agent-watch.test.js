@@ -8,8 +8,9 @@ const script = readFileSync(scriptPath, 'utf8');
 // agent_watch.js 依赖 agent_sources.js 提供的 window.AgentSources（与页面加载顺序一致）。
 const sourcesScript = readFileSync(resolve(process.cwd(), 'js/agent_sources.js'), 'utf8');
 const iconsScript = readFileSync(resolve(process.cwd(), 'js/agent_icons.js'), 'utf8');
+const uiStateScript = readFileSync(resolve(process.cwd(), 'js/ui_state.js'), 'utf8');
 
-function createDom(invoke) {
+function createDom(invoke, listeners = {}) {
   const dom = new JSDOM(`<!doctype html>
     <section id="agent-watch">
       <header id="watch-header" tabindex="0">
@@ -22,20 +23,62 @@ function createDom(invoke) {
     url: 'http://localhost/agent_watch.html',
     runScripts: 'outside-only',
   });
-  dom.window.__TAURI__ = invoke ? { core: { invoke } } : {};
+  dom.window.__TAURI__ = {
+    core: { invoke },
+    event: {
+      listen: (name, handler) => {
+        listeners[name] = handler;
+        return Promise.resolve(() => {});
+      },
+    },
+  };
   dom.window.localStorage.clear();
   dom.window.setInterval = () => 0;
   dom.window.eval(sourcesScript);
   dom.window.eval(iconsScript);
+  dom.window.eval(uiStateScript);
   dom.window.eval(script);
+  return dom;
+}
+
+function createPetInboxDom(session) {
+  const dom = new JSDOM(`<!doctype html>
+    <div id="inbox-title"></div>
+    <div class="inbox-head-actions"></div>
+    <button id="inbox-close" type="button"></button>
+    <div id="inbox-body"></div>`, {
+    url: 'http://localhost/pet_inbox.html',
+    runScripts: 'outside-only',
+  });
+  dom.window.setInterval = () => 0;
+  dom.window.__TAURI__ = {
+    core: {
+      invoke: async (name) => {
+        if (name === 'cmd_get_agent_sessions') return { sessions: [session] };
+        if (name === 'cmd_get_hidden_screenshot_count') return 0;
+        if (name === 'cmd_get_recent_screenshot_analyses') return [];
+        return null;
+      },
+    },
+  };
+  dom.window.eval(readFileSync(resolve(process.cwd(), 'js/pet_inbox.js'), 'utf8'));
   return dom;
 }
 
 describe('agent watch metadata', () => {
   let dom;
+  let listeners;
+  const navigationSession = {
+    session_id: 's-navigation',
+    source: 'codex',
+    workspace_name: 'bitcat',
+    status: 'working',
+    display: { action_label: 'Shell', project: 'bitcat', source_label: 'Codex' },
+  };
 
   beforeEach(() => {
-    dom = createDom();
+    listeners = {};
+    dom = createDom(undefined, listeners);
   });
 
   afterEach(() => {
@@ -56,6 +99,77 @@ describe('agent watch metadata', () => {
     expect(summary([])).toMatchObject({
       symbol: '–', count: 0, state: 'muted',
     });
+  });
+
+  it('shows waiting and running counts together in the header badge', () => {
+    dom.window.__agentWatchTest.render({
+      sessions: [
+        { session_id: 'w1', source: 'claude_code', status: 'waiting', workspace_name: 'A', display: { headline: '需要你处理', tone: 'needs_user', project: 'A' }, age_sec: 5 },
+        { session_id: 'r1', source: 'codex', status: 'working', workspace_name: 'B', display: { headline: '执行', tone: 'active', project: 'B' }, age_sec: 5 },
+        { session_id: 'r2', source: 'codex', status: 'tool_running', workspace_name: 'C', display: { headline: '修改', tone: 'active', project: 'C' }, age_sec: 5 },
+      ],
+    });
+    const badge = dom.window.document.getElementById('watch-count');
+    expect(badge.textContent).toBe('! 1  ▶ 2');
+    expect(badge.dataset.state).toBe('waiting');
+    expect(badge.title).toContain('1 个任务待处理');
+    expect(badge.title).toContain('2 个任务运行中');
+  });
+
+  it('does not repeat a filename already present in the headline', () => {
+    dom.window.__agentWatchTest.render({
+      sessions: [{
+        session_id: 'e1', source: 'zcode', status: 'tool_running', workspace_name: 'zotero_cli',
+        tool_input_preview: '{"file_path":"/x/local-writes.md"}',
+        display: { action_label: 'Edit', headline: '修改 local-writes.md', detail: 'local-writes.md', project: 'zotero_cli', tone: 'active' },
+        age_sec: 1,
+      }],
+    });
+    const card = dom.window.document.querySelector('.task-card');
+    expect(card.querySelector('.task-status-text').textContent).toBe('修改 local-writes.md');
+    const preview = card.querySelector('.task-action-preview');
+    expect(preview.hidden).toBe(true);
+    expect(preview.textContent).toBe('');
+  });
+
+  it('keeps complementary headline and detail lines for shell commands', () => {
+    dom.window.__agentWatchTest.render({
+      sessions: [{
+        session_id: 'b1', source: 'zcode', status: 'tool_running', workspace_name: 'zotero_cli',
+        display: { action_label: 'Shell', headline: '执行', detail: 'cargo test', project: 'zotero_cli', tone: 'active' },
+        age_sec: 1,
+      }],
+    });
+    const card = dom.window.document.querySelector('.task-card');
+    expect(card.querySelector('.task-status-text').textContent).toBe('执行');
+    const preview = card.querySelector('.task-action-preview');
+    expect(preview.hidden).toBe(false);
+    expect(preview.textContent).toBe('cargo test');
+  });
+
+  it('shows stale remote sessions as disconnected instead of active', () => {
+    const stale = {
+      session_id: 'stale-remote', source: 'codex', machine: 'qy113',
+      workspace_name: 'data', status: 'tool_running', connection_stale: true,
+      display: { headline: '连接中断', detail: '状态待确认', tone: 'muted', project: 'data' },
+    };
+    const active = {
+      session_id: 'active-local', source: 'codex', machine: 'QY',
+      workspace_name: 'local', status: 'working',
+      display: { headline: '执行', detail: 'cargo test', tone: 'active', project: 'local' },
+    };
+    expect(dom.window.__agentWatchTest.summaryState([stale])).toMatchObject({
+      symbol: '⚠', count: 1, state: 'muted',
+    });
+
+    dom.window.__agentWatchTest.render({ sessions: [stale, active] });
+    const badge = dom.window.document.getElementById('watch-count');
+    expect(badge.textContent).toBe('⚠ 1  ▶ 1');
+    const card = [...dom.window.document.querySelectorAll('.task-card')]
+      .find((node) => node.dataset.id === 'stale-remote');
+    expect(card.classList.contains('connection-stale')).toBe(true);
+    expect(card.querySelector('.task-status-text')?.textContent).toBe('连接中断');
+    expect(card.querySelector('.task-action-preview')?.textContent).toBe('状态待确认');
   });
 
   it('labels all supported agent sources', () => {
@@ -185,7 +299,7 @@ describe('agent watch metadata', () => {
     expect(card.querySelector('.task-icon svg')).not.toBeNull();
   });
 
-  it('expands a task row to reveal detail and contextual actions', () => {
+  it('expands a task row to reveal contextual actions without repeating its activity', () => {
     dom.window.__agentWatchTest.render({
       sessions: [{
         session_id: 's-detail',
@@ -212,13 +326,57 @@ describe('agent watch metadata', () => {
     const expandedCard = dom.window.document.querySelector('.task-card');
     expect(expandedCard.classList.contains('expanded')).toBe(true);
     expect(expandedCard.getAttribute('aria-expanded')).toBe('true');
-    expect(expandedCard.querySelector('.task-detail')?.textContent).toContain('将执行 cargo test');
-    expect(expandedCard.querySelector('.task-context')?.textContent).toContain('Claude');
-    expect(expandedCard.querySelector('.task-context')?.textContent).toContain('qy113');
+    expect(expandedCard.getAttribute('aria-label')).toBe('等待确认\n将执行 cargo test');
+    expect(expandedCard.querySelector('.task-detail')).toBeNull();
+    expect(expandedCard.querySelector('.task-activity')?.textContent).toContain('将执行 cargo test');
+    // 来源/设备只在徽章行出现一次；展开态 context 不再重复它们。
+    expect(expandedCard.querySelector('.task-source-badge')).not.toBeNull();
+    expect(expandedCard.querySelector('.task-context')?.textContent || '').not.toContain('Claude');
     expect(expandedCard.querySelector('.task-meta')).toBeNull();
     expect(expandedCard.querySelector('[data-action="open"]')).toBeNull();
     expect(expandedCard.querySelector('.task-expanded-actions')).toBeNull();
     expect(expandedCard.querySelector('[data-action="open-workspace"]')).not.toBeNull();
+  });
+
+  it('lets a child button handle Enter without toggling the card', () => {
+    dom.window.__agentWatchTest.render({ sessions: [navigationSession] });
+    dom.window.document.querySelector('.task-card').click();
+
+    const card = dom.window.document.querySelector('.task-card');
+    const button = card.querySelector('[data-action="open-workspace"]');
+    const event = new dom.window.KeyboardEvent('keydown', {
+      key: 'Enter',
+      bubbles: true,
+      cancelable: true,
+    });
+    button.dispatchEvent(event);
+
+    expect(event.defaultPrevented).toBe(false);
+    expect(card.dataset.expanded).toBe('true');
+  });
+
+  it('B clears a collapsed card instead of expanding it', () => {
+    dom.window.__agentWatchTest.render({ sessions: [navigationSession] });
+
+    const card = dom.window.document.querySelector('.task-card');
+    card.classList.add('gamepad-focus');
+    expect(card.classList.contains('gamepad-focus')).toBe(true);
+
+    listeners['agent-watch-back']();
+
+    expect(card.dataset.expanded).toBe('false');
+    expect(card.classList.contains('gamepad-focus')).toBe(false);
+  });
+
+  it('confirm still expands the focused card', () => {
+    dom.window.__agentWatchTest.render({ sessions: [navigationSession] });
+    dom.window.document.querySelector('.task-card').classList.add('gamepad-focus');
+
+    listeners['agent-watch-confirm']();
+
+    const card = dom.window.document.querySelector('.task-card');
+    expect(card.dataset.expanded).toBe('true');
+    expect(card.getAttribute('aria-expanded')).toBe('true');
   });
 
   it('shows usage label in expanded context when the backend provides one', () => {
@@ -268,7 +426,7 @@ describe('agent watch metadata', () => {
     expect(dom.window.document.querySelector('.task-card .task-usage')).toBeNull();
   });
 
-  it('renders running status and command as separate detail layers', () => {
+  it('keeps running status and command in the activity row and accessible label', () => {
     dom.window.__agentWatchTest.render({
       sessions: [{
         session_id: 's-shell',
@@ -290,8 +448,12 @@ describe('agent watch metadata', () => {
 
     dom.window.document.querySelector('.task-card').click();
 
-    const detail = dom.window.document.querySelector('.task-detail')?.textContent || '';
-    expect(detail).toBe('执行\nnpm mvp:play');
+    const card = dom.window.document.querySelector('.task-card');
+    expect(card.querySelector('.task-detail')).toBeNull();
+    expect(card.querySelector('.task-status-text')?.textContent).toBe('执行');
+    expect(card.querySelector('.task-action-preview')?.textContent).toBe('npm mvp:play');
+    expect(card.getAttribute('aria-label')).toBe('执行\nnpm mvp:play');
+    expect(card.textContent.match(/npm mvp:play/g)).toHaveLength(1);
   });
 
   it('dismisses a processed task through an action button', async () => {
@@ -395,8 +557,6 @@ describe('agent watch metadata', () => {
     expect(sheet).toContain('.task-identity');
     expect(sheet).toContain('.task-activity');
     expect(sheet).toContain('.watch-tooltip.visible');
-    expect(sheet).toContain('scrollbar-width: none;');
-    expect(sheet).toContain('.task-detail::-webkit-scrollbar { display: none; }');
     expect(sheet).toContain('background: transparent;');
     expect(sheet).not.toContain('.task-expanded-actions');
     expect(sheet).not.toContain('.task-open');
@@ -481,7 +641,12 @@ describe('agent watch subtask grouping', () => {
     const doc = dom.window.document;
     // 只渲染主卡片；子会话聚合进去。
     expect(doc.querySelectorAll('.task-card')).toHaveLength(1);
-    expect(doc.querySelector('.task-card .task-subtask-count')?.textContent).toBe('2 运行中');
+    const chip = doc.querySelector('.task-card .task-subtask-count');
+    // chip 只显计数，状态靠颜色；悬浮 tooltip 给子任务明细。
+    expect(chip?.textContent).toBe('2');
+    expect(chip?.dataset.state).toBe('needs');
+    expect(chip?.title).toContain('Search');
+    expect(chip?.title).toContain('Read');
 
     // 展开后显示子任务明细行。
     doc.querySelector('.task-card').click();
@@ -509,5 +674,48 @@ describe('agent watch subtask grouping', () => {
     };
     dom.window.__agentWatchTest.render({ sessions: [orphan] });
     expect(dom.window.document.querySelectorAll('.task-card')).toHaveLength(1);
+  });
+});
+
+describe('pet inbox agent summaries', () => {
+  let dom;
+
+  afterEach(() => {
+    dom?.window?.close();
+  });
+
+  async function renderSession(detail) {
+    dom = createPetInboxDom({
+      session_id: 'inbox-waiting',
+      source: 'codex',
+      workspace_name: 'bitcat',
+      status: 'waiting',
+      display: {
+        action_label: 'Shell',
+        headline: '等待确认',
+        detail,
+        project: 'bitcat',
+        source_label: 'Codex',
+        tone: 'needs_user',
+      },
+    });
+    await dom.window.__petInboxRefresh();
+    return dom.window.document.querySelector('.inbox-item.agent');
+  }
+
+  it.each([undefined, ''])('shows context once when detail is %s', async (detail) => {
+    const item = await renderSession(detail);
+    const context = 'bitcat · Codex · Shell';
+
+    expect(item.querySelector('span')?.textContent).toBe(context);
+    expect(item.querySelector('em')).toBeNull();
+    expect(item.textContent.match(/bitcat · Codex · Shell/g)).toHaveLength(1);
+  });
+
+  it('keeps secondary metadata alongside a non-empty detail', async () => {
+    const item = await renderSession('需要批准');
+
+    expect(item.querySelector('span')?.textContent).toBe('需要批准');
+    expect(item.querySelector('em')?.textContent).toBe('bitcat · Codex · Shell');
   });
 });

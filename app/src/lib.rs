@@ -136,6 +136,7 @@ pub fn run() {
             game::cmd_game_log,
             panel::cmd_show_panel,
             panel::cmd_hide_panel,
+            panel::cmd_resize_panel,
             panel::cmd_get_panel_actions,
             panel::cmd_execute_panel_action,
             panel::cmd_panel_log,

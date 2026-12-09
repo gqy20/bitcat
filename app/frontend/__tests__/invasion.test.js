@@ -160,6 +160,40 @@ describe('Desktop Invasion rules', () => {
     expect(engine.targets).toHaveLength(2);
   });
 
+  it('renders and maps pointer input with the shared x/y metrics contract', () => {
+    const { InvasionEngine } = loadInvasion();
+    const engine = new InvasionEngine(config, {});
+    const gradients = [];
+    const gradient = { addColorStop() {} };
+    const context = new Proxy({ canvas: { width: 320, height: 240 }, globalAlpha: 1 }, {
+      get(target, property) {
+        if (property in target) return target[property];
+        if (property === 'createLinearGradient' || property === 'createRadialGradient') {
+          return (...coordinates) => {
+            expect(coordinates.every(Number.isFinite)).toBe(true);
+            gradients.push(coordinates);
+            return gradient;
+          };
+        }
+        return () => {};
+      },
+    });
+
+    expect(() => engine.render(context, { width: 320, height: 240, x: 12, y: 16, cell: 8 })).not.toThrow();
+    expect(gradients.length).toBeGreaterThan(0);
+    engine.handlePointer(12 + 2 * 8, 16 + 3 * 8);
+    expect(engine.player.x).toBe(2);
+    expect(engine.player.y).toBe(3);
+  });
+
+  it('leaves pulse status to the Canvas skill HUD', () => {
+    const { InvasionEngine } = loadInvasion();
+    const engine = new InvasionEngine(config, {});
+    engine.pulseCooldownMs = 2300;
+
+    expect(engine.hudText()).not.toMatch(/pulse/i);
+  });
+
   it('reports detailed end metrics for flawless wins', () => {
     const { InvasionEngine } = loadInvasion();
     const engine = new InvasionEngine(config, {});

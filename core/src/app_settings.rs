@@ -191,11 +191,11 @@ pub struct AppearanceSettings {
     pub default_collapsed: bool,
     #[serde(default)]
     pub tts_enabled: bool,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub notification_sound_enabled: bool,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub notification_sound_reminder: bool,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub notification_sound_agent_watch: bool,
     #[serde(default = "default_true")]
     pub notification_sound_skip_agent_tts: bool,
@@ -238,8 +238,8 @@ pub struct AppearanceSettings {
     /// 只存本机，用于墙钟推导式掉金币，不上传。
     #[serde(default)]
     pub earnings: crate::earnings::EarningsConfig,
-    /// 外部宠物资产根 URL。为空时使用内置 sprite。
-    /// 开发期可填 `/__fixtures__/pets/cat-tabby` 或 file/server URL。
+    /// 外部宠物资产根 URL。为空时使用内置像素猫资源。
+    /// 开发期可填 `/__fixtures__/pets/cat-pixel-tabby` 或 file/server URL。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pet_asset_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -323,9 +323,11 @@ impl Default for AppearanceSettings {
             always_on_top: true,
             default_collapsed: false,
             tts_enabled: false,
-            notification_sound_enabled: true,
-            notification_sound_reminder: true,
-            notification_sound_agent_watch: true,
+            // 发布目标默认静音（D3）：提示音总开关与来源开关默认关闭，
+            // 用户显式开启后才发声；已保存的覆盖层不受默认值变化影响。
+            notification_sound_enabled: false,
+            notification_sound_reminder: false,
+            notification_sound_agent_watch: false,
             notification_sound_skip_agent_tts: true,
             music_mode_enabled: true,
             music_mode_sensitivity: default_music_mode_sensitivity(),
@@ -533,9 +535,9 @@ mod tests {
         assert!(a.always_on_top);
         assert!(!a.default_collapsed);
         assert!(!a.tts_enabled);
-        assert!(a.notification_sound_enabled);
-        assert!(a.notification_sound_reminder);
-        assert!(a.notification_sound_agent_watch);
+        assert!(!a.notification_sound_enabled);
+        assert!(!a.notification_sound_reminder);
+        assert!(!a.notification_sound_agent_watch);
         assert!(a.notification_sound_skip_agent_tts);
         assert!(a.music_mode_enabled);
         assert_eq!(a.music_mode_sensitivity, 1.0);
@@ -733,9 +735,9 @@ mod tests {
         let json = r#"{"appearance": {"tts_enabled": false}}"#;
         let s: AppSettings = serde_json::from_str(json).unwrap();
         assert!(!s.appearance.tts_enabled);
-        assert!(s.appearance.notification_sound_enabled);
-        assert!(s.appearance.notification_sound_reminder);
-        assert!(s.appearance.notification_sound_agent_watch);
+        assert!(!s.appearance.notification_sound_enabled);
+        assert!(!s.appearance.notification_sound_reminder);
+        assert!(!s.appearance.notification_sound_agent_watch);
         assert!(s.appearance.notification_sound_skip_agent_tts);
         assert!(s.appearance.music_mode_enabled);
         assert_eq!(s.appearance.music_mode_sensitivity, 1.0);

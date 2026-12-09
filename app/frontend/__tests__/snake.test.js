@@ -156,4 +156,13 @@ describe('Word Snake rules', () => {
       explanation: 'create means make something new.',
     });
   });
+
+  it('keeps the DOM HUD length-only while boost remains on Canvas', () => {
+    const SnakeEngine = loadSnakeEngine();
+    const engine = new SnakeEngine(baseConfig, {}, () => 0);
+    engine.boostHeld = true;
+
+    expect(engine.hudText()).toBe(String(engine.coarseLength()));
+    expect(engine.hudText()).not.toContain('BOOST');
+  });
 });

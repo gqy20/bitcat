@@ -1768,6 +1768,11 @@
         <div class="arena-name" data-arena-right-name></div>
         <div class="arena-health"><div class="arena-health-fill" data-arena-right-hp></div></div>
       </div>
+      <div class="arena-intel">
+        <span class="arena-intel-item arena-combo" data-arena-combo></span>
+        <span class="arena-intel-item arena-ai" data-arena-ai></span>
+        <span class="arena-intel-item arena-assist" data-arena-assist></span>
+      </div>
       <div class="arena-meter arena-meter-left"><div class="arena-meter-fill" data-arena-left-mp></div></div>
       <div class="arena-meter arena-meter-right"><div class="arena-meter-fill" data-arena-right-mp></div></div>
     `;
@@ -1785,48 +1790,67 @@
     root.querySelector('[data-arena-right-hp]').style.width = `${hud.enemyHp}%`;
     root.querySelector('[data-arena-left-mp]').style.width = `${hud.playerMeter}%`;
     root.querySelector('[data-arena-right-mp]').style.width = `${hud.enemyMeter}%`;
+    root.querySelector('[data-arena-combo]').textContent = hud.comboLabel || '';
+    root.querySelector('[data-arena-ai]').textContent = hud.aiIntentLabel || '';
+    root.querySelector('[data-arena-assist]').textContent = hud.assistLabel || '';
   }
 
   function updateHud() {
-    if (engine.config?.snake_vocab) {
-      document.body.classList.remove('arena-active');
+    const isBattle = engine.config?.game_type === 'battle';
+    const isWordSnake = Boolean(engine.config?.snake_vocab);
+    const isGomoku = engine.config?.game_type === 'gomoku';
+    const isArena = engine.config?.game_type === 'arena' && typeof engine.hudState === 'function';
+    document.body.classList.toggle('battle-active', isBattle);
+
+    // 专用 HUD 游戏在通用文本写入前直接返回，避免 Canvas 与 DOM 重复显示。
+    if (isBattle) {
+      document.body.classList.remove('arena-active', 'word-snake-active', 'gomoku-active', 'hud-ready');
+      titleEl.textContent = '';
+      scoreEl.textContent = '';
+      lengthEl.textContent = '';
+      return;
+    }
+    if (isWordSnake) {
+      document.body.classList.remove('arena-active', 'gomoku-active', 'hud-ready');
       document.body.classList.add('word-snake-active');
       titleEl.textContent = '';
       scoreEl.textContent = '';
       lengthEl.textContent = '';
       return;
     }
-    document.body.classList.remove('word-snake-active');
+    if (isGomoku) {
+      document.body.classList.remove('arena-active', 'word-snake-active');
+      document.body.classList.add('gomoku-active');
+      // 标题/分数仍由通用 HUD 提供；只隐藏与 Canvas 状态栏重复的 #length。
+      titleEl.textContent = engine.config.title;
+      scoreEl.textContent = String(engine.score);
+      lengthEl.textContent = '';
+      document.body.classList.add('hud-ready');
+      return;
+    }
+    if (isArena) {
+      document.body.classList.remove('word-snake-active', 'gomoku-active', 'hud-ready');
+      document.body.classList.add('arena-active');
+      titleEl.textContent = '';
+      scoreEl.textContent = '';
+      lengthEl.textContent = '';
+      updateArenaHud(engine.hudState());
+      return;
+    }
+
+    document.body.classList.remove('arena-active', 'word-snake-active', 'gomoku-active');
     titleEl.textContent = engine.config.title;
     scoreEl.textContent = String(engine.score);
     lengthEl.textContent = typeof engine.hudText === 'function'
       ? engine.hudText()
-      : engine instanceof BattleEngine
-      ? `${engine.pet.hp}/${engine.pet.maxHp} HP - ${engine.score}/${engine.targetScore}${engine.combo > 1 ? ` x${engine.combo}` : ''}`
       : engine instanceof MemoryEngine
         ? `${engine.matched.size}/${engine.cards.length} · ${engine.moves} moves${engine.combo > 1 ? ` x${engine.combo}` : ''}`
         : engine instanceof CatchEngine
         ? `${engine.misses}/5${engine.combo > 1 ? ` x${engine.combo}` : ''}`
           : engine.snake
-            ? `${engine.snake.length}${engine.boostHeld ? ' BOOST' : ''}`
+            ? String(engine.snake.length)
             : '';
-    if (engine.config?.game_type === 'arena' && typeof engine.hudState === 'function') {
-      const hud = engine.hudState();
-      document.body.classList.add('arena-active');
-      titleEl.textContent = '';
-      scoreEl.textContent = hud.roundLabel;
-      lengthEl.textContent = hud.metaLabel;
-      document.documentElement.style.setProperty('--arena-left-hp', `${hud.playerHp}%`);
-      document.documentElement.style.setProperty('--arena-right-hp', `${hud.enemyHp}%`);
-      document.documentElement.style.setProperty('--arena-left-mp', `${hud.playerMeter}%`);
-      document.documentElement.style.setProperty('--arena-right-mp', `${hud.enemyMeter}%`);
-      document.documentElement.style.setProperty('--arena-timer', `"${hud.timer}"`);
-      document.documentElement.style.setProperty('--arena-left-name', `"${hud.playerName}"`);
-      document.documentElement.style.setProperty('--arena-right-name', `"${hud.enemyName}"`);
-      updateArenaHud(hud);
-      return;
-    }
-    document.body.classList.remove('arena-active');
+    document.body.classList.add('hud-ready');
   }
 
   function tick(now) {
@@ -2049,7 +2073,7 @@
     }
     config = config || {
       game_type: 'snake',
-      title: '毛线球大作战',
+      title: '单词贪吃蛇',
       grid: { width: 30, height: 20, cell_size: 24 },
       player: { speed_ms: 140, initial_length: 3 },
       rules: { walls_kill: true, self_kill: true, food_count: 1, speed_ramp: 0.95, win_length: 80 },

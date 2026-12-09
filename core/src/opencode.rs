@@ -7,7 +7,8 @@
 //! 消息。事件 payload 样例见 docs/research/pi-opencode-agent-watch-protocol.md。
 
 use crate::agent_session::{
-    AgentSessionEvent, AgentSource, AgentStatus, AgentUsage, WaitingReason, preview_text,
+    AgentSessionEvent, AgentSessionOrigin, AgentSource, AgentStatus, AgentUsage, WaitingReason,
+    preview_text,
 };
 use crate::claude_code::preview_tool_input;
 use serde_json::Value;
@@ -231,6 +232,7 @@ impl EventBuilder {
         AgentSessionEvent {
             session_id: self.session_id,
             source: self.source,
+            origin: AgentSessionOrigin::Interactive,
             workspace: self.workspace,
             parent_session_id: None,
             status,

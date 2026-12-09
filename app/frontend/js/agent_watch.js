@@ -109,20 +109,8 @@
     localStorage.setItem("agentWatchExpanded", JSON.stringify([...expanded]));
   }
 
-  function attentionRank(session) {
-    const status = String(session.status || "").toLowerCase();
-    if (status === "waiting" || status === "error") return 0;
-    if (status === "working" || status === "tool_running" || status === "compacting") return 1;
-    if (status === "done") return 2;
-    return 3;
-  }
-
   function sortedSessions(sessions) {
-    return [...sessions].sort((left, right) => {
-      const byAttention = attentionRank(left) - attentionRank(right);
-      if (byAttention) return byAttention;
-      return Number(left.age_sec ?? 0) - Number(right.age_sec ?? 0);
-    });
+    return window.UiState.sortAgentSessions(sessions);
   }
 
   function compactMachine(machine) {
@@ -153,7 +141,10 @@
       deviceBadge: compactMachine(machine),
       age: display.age_label || ageLabel(session.age_sec),
       tone: display.tone || session.status || "idle",
-      iconName: AgentIcons?.iconForSession(session) || "activity",
+      connectionStale: Boolean(session.connection_stale),
+      iconName: session.connection_stale
+        ? "interrupted"
+        : AgentIcons?.iconForSession(session) || "activity",
       quiet: Boolean(display.quiet),
       usage: String(display.usage_label || ""),
       usageTooltip,
@@ -163,11 +154,7 @@
   }
 
   function statusLabel(status) {
-    if (status === "waiting") return "等你处理";
-    if (status === "error") return "执行失败";
-    if (status === "compacting") return "整理上下文";
-    if (status === "done") return "完成";
-    return "";
+    return window.UiState.agentStatusLabel(status);
   }
 
   function isDoneStatus(status) {
@@ -195,17 +182,9 @@
   }
 
   function renderContext(view) {
-    const machine = view.machine
-      ? `<span class="task-device" data-tooltip="设备 ${escapeAttr(view.machine)}">${escapeHtml(view.machine)}</span>`
-      : "";
-    const source = view.source
-      ? `<span class="task-source" data-tooltip="${escapeAttr(view.source)}">${escapeHtml(view.source)}</span>`
-      : "";
-    const usage = view.usage
-      ? `<span class="task-usage" data-tooltip="${escapeAttr(view.usageTooltip)}">${escapeHtml(view.usage)}</span>`
-      : "";
-    if (!machine && !source && !usage) return "";
-    return `${source}${machine}${usage}`;
+    // 来源/设备已由徽章行常显，展开态 context 只补充徽章没有的用量，避免同一信息两遍。
+    if (!view.usage) return "";
+    return `<span class="task-usage" data-tooltip="${escapeAttr(view.usageTooltip)}">${escapeHtml(view.usage)}</span>`;
   }
 
   function detailText(view, session) {
@@ -220,34 +199,80 @@
     const text = String(value || "").trim();
     if (!text) return;
     const compare = String(compareTo || "").trim();
-    if (compare && text === compare) return;
-    if (lines.includes(text)) return;
+    // detail 常常已被 headline 包含（如 headline「修改 a.md」+ detail「a.md」），
+    // 只按整行相等去重会重复显示文件名；这里把「被参照行包含」也视为冗余。
+    if (compare && (text === compare || compare.includes(text))) return;
+    if (lines.some((line) => line === text || line.includes(text))) return;
     lines.push(text);
+  }
+
+  function distinctPreview(headline, preview) {
+    const head = String(headline || "").trim();
+    const text = String(preview || "").trim();
+    if (!text) return "";
+    if (head && (text === head || head.includes(text))) return "";
+    return preview;
   }
 
   function summaryState(sessions) {
     const visible = sessions.filter((session) => !shouldHideSession(session, sessions));
-    const count = (statuses) => visible.filter((session) => statuses.includes(String(session.status || "").toLowerCase())).length;
+    const stale = visible.filter((session) => session.connection_stale).length;
+    const fresh = visible.filter((session) => !session.connection_stale);
+    const count = (statuses) => fresh.filter((session) => statuses.includes(String(session.status || "").toLowerCase())).length;
     const errors = count(["error"]);
     const waiting = count(["waiting"]);
     const active = count(["working", "tool_running", "compacting"]);
     const done = count(["done"]);
-    if (errors) return { symbol: "×", count: errors, state: "error", label: `${errors} 个任务失败` };
-    if (waiting) return { symbol: "!", count: waiting, state: "waiting", label: `${waiting} 个任务待处理` };
-    if (active) return { symbol: "▶", count: active, state: "active", label: `${active} 个任务运行中` };
-    if (done) return { symbol: "✓", count: done, state: "success", label: `${done} 个任务完成` };
-    return { symbol: "–", count: 0, state: "muted", label: "暂无任务" };
+    // 徽章同时呈现待处理、连接中断和运行数；stale 会话保留原状态，但不再算作运行中。
+    const segments = [];
+    const labels = [];
+    if (errors) { segments.push(`× ${errors}`); labels.push(`${errors} 个任务失败`); }
+    if (waiting) { segments.push(`! ${waiting}`); labels.push(`${waiting} 个任务待处理`); }
+    if (stale) { segments.push(`⚠ ${stale}`); labels.push(`${stale} 个连接中断`); }
+    if (active) { segments.push(`▶ ${active}`); labels.push(`${active} 个任务运行中`); }
+    if (!errors && !waiting && !stale && !active && done) { segments.push(`✓ ${done}`); labels.push(`${done} 个任务完成`); }
+    const state = errors ? "error" : waiting ? "waiting" : stale ? "muted" : active ? "active" : done ? "success" : "muted";
+    const symbol = errors ? "×" : waiting ? "!" : stale ? "⚠" : active ? "▶" : done ? "✓" : "–";
+    return {
+      symbol,
+      count: errors || waiting || stale || active || done || 0,
+      state,
+      text: segments.join("  ") || "– 0",
+      label: labels.join(" · ") || "暂无任务",
+    };
+  }
+
+  function subtaskChildren(session, allSessions) {
+    return allSessions.filter(
+      (candidate) =>
+        candidate.background &&
+        candidate.parent_session_id === session.session_id &&
+        !candidate.display?.quiet &&
+        String(candidate.status || "").toLowerCase() !== "idle"
+    );
+  }
+
+  // 计数 chip 只显数字，状态靠颜色表达；悬浮 tooltip 给出子任务明细。
+  function subtaskSummary(session, allSessions) {
+    const kids = subtaskChildren(session, allSessions);
+    if (!kids.length) return { count: 0, state: "", tooltip: "" };
+    const statuses = kids.map((c) => String(c.status || "").toLowerCase());
+    const state = statuses.some((s) => s === "waiting" || s === "error")
+      ? "needs"
+      : statuses.some((s) => s === "working" || s === "tool_running" || s === "compacting")
+        ? "active"
+        : "done";
+    const lines = kids.slice(0, 6).map((c) => {
+      const d = c.display || {};
+      const label = d.action_label || d.headline || statusLabel(c.status);
+      return `${label} · ${statusLabel(c.status)}`;
+    });
+    if (kids.length > 6) lines.push(`… 共 ${kids.length} 个子任务`);
+    return { count: kids.length, state, tooltip: lines.join("\n") };
   }
 
   function subtaskRows(session, allSessions) {
-    return allSessions
-      .filter(
-        (candidate) =>
-          candidate.background &&
-          candidate.parent_session_id === session.session_id &&
-          !candidate.display?.quiet &&
-          String(candidate.status || "").toLowerCase() !== "idle"
-      )
+    return subtaskChildren(session, allSessions)
       .map((candidate) => {
         const display = candidate.display || {};
         const status = String(candidate.status || "").toLowerCase();
@@ -284,12 +309,11 @@
         </div>
         ${isExpanded ? `
           <div class="task-context"></div>
-          <p class="task-detail"></p>
           ${hasSubtasks ? `<ul class="task-subtasks"></ul>` : ""}
           <div class="task-actions"><button class="task-action" type="button" data-action="open-workspace" title="打开这个任务的文件夹" aria-label="打开这个任务的文件夹">打开目录</button></div>
         ` : ""}
       </div>
-      <button class="task-dismiss" type="button" data-action="dismiss" title="隐藏这条任务" aria-label="隐藏这条任务">×</button>`;
+      <button class="task-dismiss" type="button" data-action="dismiss" title="标记已查看，不再重复提醒" aria-label="标记已查看，不再重复提醒">×</button>`;
   }
 
   function updateCard(card, session, view, isExpanded, allSessions) {
@@ -302,7 +326,7 @@
       : "";
     const subtasks = isExpanded ? subtaskRows(session, allSessions) : [];
     const markup = cardMarkup(isExpanded, subtasks.length > 0);
-    card.className = `task-card ${status} tone-${view.tone} ${view.quiet ? "quiet" : ""} ${isExpanded ? "expanded" : ""}`;
+    card.className = `task-card ${status} tone-${view.tone} ${view.connectionStale ? "connection-stale" : ""} ${view.quiet ? "quiet" : ""} ${isExpanded ? "expanded" : ""}`;
     card.dataset.id = session.session_id;
     card.dataset.status = status;
     card.dataset.icon = view.iconName;
@@ -333,9 +357,19 @@
     deviceBadge.title = view.machine ? `设备 ${view.machine}` : "";
 
     const subtaskCount = card.querySelector(".task-subtask-count");
-    AgentIcons?.setText(subtaskCount, view.subtaskLabel);
-    subtaskCount.hidden = !view.subtaskLabel;
-    subtaskCount.dataset.tooltip = view.subtaskLabel;
+    const sub = subtaskSummary(session, allSessions);
+    AgentIcons?.setText(subtaskCount, sub.count ? String(sub.count) : "");
+    subtaskCount.hidden = !sub.count;
+    subtaskCount.dataset.state = sub.state;
+    subtaskCount.dataset.tooltip = sub.tooltip;
+    subtaskCount.title = sub.tooltip;
+    // 视觉只留数字，但读屏仍播报完整语义。
+    subtaskCount.setAttribute(
+      "aria-label",
+      sub.count
+        ? `${sub.count} 个子任务${sub.state === "needs" ? "，有待处理" : sub.state === "done" ? "，已完成" : "，运行中"}`
+        : ""
+    );
 
     const age = card.querySelector(".task-age");
     AgentIcons?.setText(age, view.age);
@@ -354,8 +388,11 @@
     if (oldStatus !== status) AgentIcons?.pulse(statusText);
 
     const actionPreview = card.querySelector(".task-action-preview");
-    AgentIcons?.setText(actionPreview, view.actionPreview);
-    actionPreview.hidden = !view.actionPreview;
+    // 折叠态把 headline 与 actionPreview 并排显示；detail 常已被 headline 包含
+    // （如「修改 a.md」+「a.md」），此时隐藏预览避免文件名重复两遍。
+    const previewText = distinctPreview(view.statusText, view.actionPreview);
+    AgentIcons?.setText(actionPreview, previewText);
+    actionPreview.hidden = !previewText;
     actionPreview.dataset.tooltip = view.actionPreview;
     actionPreview.title = view.actionPreview;
 
@@ -366,9 +403,6 @@
         context.innerHTML = contextHtml;
         context.__html = contextHtml;
       }
-      const detail = card.querySelector(".task-detail");
-      AgentIcons?.setText(detail, detailText(view, session));
-      detail.hidden = !detail.textContent;
       const list = card.querySelector(".task-subtasks");
       if (list) {
         const subtaskHtml = subtasks.join("");
@@ -395,7 +429,7 @@
     if (watchTitle) watchTitle.textContent = "Agent Watch";
     if (watchCount) {
       const summary = summaryState(sessions);
-      watchCount.textContent = `${summary.symbol} ${summary.count}`;
+      watchCount.textContent = summary.text;
       watchCount.dataset.state = summary.state;
       watchCount.title = summary.label;
       watchCount.setAttribute("aria-label", summary.label);
@@ -503,6 +537,13 @@
     render(latest);
   }
 
+  function collapseTaskDetail(id) {
+    if (!id || !expanded.has(id)) return;
+    expanded.delete(id);
+    saveExpanded();
+    render(latest);
+  }
+
   stack.addEventListener("pointerover", (event) => {
     const target = event.target.closest("[data-tooltip]");
     if (target) showTooltip(target);
@@ -559,6 +600,12 @@
     return current >= 0 ? current : 0;
   }
 
+  function clearGamepadFocus() {
+    focusableCards().forEach((card) => card.classList.remove("gamepad-focus"));
+    const active = document.activeElement;
+    if (active?.closest?.(".task-card")) active.blur();
+  }
+
   function setupGamepadNavigation() {
     if (!listen) return;
     listen("agent-watch-nav", (event) => {
@@ -575,7 +622,11 @@
     listen("agent-watch-back", () => {
       const cards = focusableCards();
       const card = cards[focusIndex()] || cards[0];
-      if (card?.dataset.id) toggleTaskDetail(card.dataset.id);
+      if (card?.dataset.id && expanded.has(card.dataset.id)) {
+        collapseTaskDetail(card.dataset.id);
+        return;
+      }
+      clearGamepadFocus();
     });
   }
 
@@ -583,6 +634,10 @@
     if (event.key !== "Enter" && event.key !== " ") return;
     const card = event.target.closest(".task-card");
     if (!card) return;
+    const control = event.target.closest(
+      "button, a, input, select, textarea, [contenteditable]:not([contenteditable='false']), [role='button']"
+    );
+    if (control && control !== card) return;
     event.preventDefault();
     toggleTaskDetail(card.dataset.id);
   });

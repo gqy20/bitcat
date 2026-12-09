@@ -40,7 +40,7 @@ make build
 ```bash
 make test-core                    # core 测试，配置复制由 xtask 处理
 cargo test -p bitcat-app --lib     # 仅 app 层 lib 单测
-cd app/frontend && npx vitest run  # 全部前端测试
+cd app/frontend && pnpm vitest run  # 全部前端测试
 python3 -m http.server 4178        # 在 app/frontend 下静态起页，在浏览器里调 UI
 ```
 
@@ -172,7 +172,7 @@ $env:ANTHROPIC_MODEL="claude-sonnet-4-20250514"
 | L1 / R1 / L2 | 默认发送 Alt+Tab / Alt+` / Ctrl+Tab |
 | 方向键 | 面板可见时导航；否则滚动当前桌面窗口 |
 
-快捷面板默认是 2x2 网格，来自 `config/panel_action.yml`：毛线球大作战、翻牌配对、接食物、飞机守护战。VSCode、浏览器、设置、聊天等入口可以按需手动加回 YAML。
+快捷面板来自 `config/panel_action.yml`：主视图保留「桌面保卫战」和「游戏库」，其余游戏（包括「守护召唤战」）收进二级游戏库，按两列展示。VSCode、浏览器、设置、聊天等入口可以按需手动加回 YAML。
 
 ## 数据目录
 

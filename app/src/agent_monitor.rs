@@ -1,16 +1,16 @@
-//! Claude Code 会话看管线程。
+//! 外部编码 Agent 的会话看管线程。
 //!
-//! 本模块在本机 TCP 端口接收 Claude Code hook 发来的 JSON，转换成 core
-//! 的 `AgentSession` 快照，并通过宠物事件总线发出低频提醒。它不直接处理
-//! hook 安装，也不向 Claude Code 回写权限决策，第一版保持只读观察。
+//! 本模块在本地 TCP 端口接收 Claude Code、Codex、ZCode、pi 和 opencode 事件，
+//! 按 core 的来源与可见性策略生成 `AgentSession` 快照，并向宠物事件总线发低频提醒。
+//! 提供方内部请求默认不进入快照、通知或忙碌状态；模块不处理 hook 安装，也不回写权限决策。
 
 use bitcat_core::agent_nudge::{AgentNudge, AgentNudgeDecision, AgentNudgeKind, AgentNudgePolicy};
 use bitcat_core::agent_session::{
-    apply_session_event, sort_sessions, AgentSession, AgentSessionEvent, AgentSessionView,
-    AgentSource,
+    apply_session_event, sort_sessions, AgentSession, AgentSessionEvent, AgentSessionOrigin,
+    AgentSessionView, AgentSource, AgentStatus,
 };
 use bitcat_core::app_settings::{AgentWatchSettings, AppSettings};
-use bitcat_core::claude_code::ClaudeHookEvent;
+use bitcat_core::claude_code::{is_codex_internal_prompt, ClaudeHookEvent};
 use bitcat_core::pet_event::PetEvent;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -33,15 +33,22 @@ const SESSION_SNAPSHOT_LOG_INTERVAL_MS: u64 = 60_000;
 const NUDGE_SKIP_LOG_INTERVAL_MS: u64 = 60_000;
 /// 恢复的会话超过该时长没有事件就丢弃：陈旧会话不如让下一个事件重建。
 const RESTORE_MAX_AGE_MS: u64 = 30 * 60 * 1000;
-/// 活跃会话（Working/ToolRunning/Compacting）沉默超过该时长视为僵尸。
+/// 远程设备超过该时长没有新事件，展示层降级为「连接中断」，不再当作活跃任务。
+const REMOTE_CONNECTION_STALE_MS: u64 = 5 * 60 * 1000;
+/// 活跃主会话（Working/ToolRunning/Compacting）沉默超过该时长视为僵尸。
 /// hook 是单向一次性连接，完成事件丢失后没有对账机制，必须有兜底上限。
-const ACTIVE_SILENCE_LIMIT_MS: u64 = 24 * 60 * 60 * 1000;
+const ACTIVE_SILENCE_LIMIT_MS: u64 = 6 * 60 * 60 * 1000;
+/// 后台子代理生命周期短、事件密集，沉默 1 小时即视为僵尸。
+const BACKGROUND_ACTIVE_SILENCE_LIMIT_MS: u64 = 60 * 60 * 1000;
 /// Waiting 会话沉默上限放宽到 7 天：权限提示可能挂一个周末。
 const WAITING_SILENCE_LIMIT_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 /// 定时清扫间隔。
 const SWEEP_INTERVAL: Duration = Duration::from_secs(60);
 /// 状态文件名（位于 ~/.bitcat/logs/）。
 const AGENT_WATCH_STATE_FILE: &str = "agent_watch_state.json";
+const AGENT_WATCH_STATE_VERSION: u32 = 2;
+/// 未提升的内部请求只保留短时间用于诊断，不长期占据会话表。
+const INTERNAL_SILENCE_LIMIT_MS: u64 = 30 * 60 * 1000;
 
 /// Claude Code 看管共享状态。
 pub struct SharedAgentMonitor {
@@ -53,6 +60,9 @@ pub struct SharedAgentMonitor {
     last_persist_at: Mutex<Option<std::time::Instant>>,
     last_session_snapshot_log_at_ms: Mutex<Option<u64>>,
     nudge_skip_log_at_ms: Mutex<HashMap<String, u64>>,
+    /// 用户「已查看」标记时间戳。抑制同一注意力 episode 的重复提醒与卡片占位，
+    /// 直到出现更新的待处理/失败 episode 才解除（见 clear_ack_if_new_episode）。
+    ack_at_ms: Mutex<HashMap<String, u64>>,
 }
 
 impl Default for SharedAgentMonitor {
@@ -66,6 +76,7 @@ impl Default for SharedAgentMonitor {
             last_persist_at: Mutex::new(None),
             last_session_snapshot_log_at_ms: Mutex::new(None),
             nudge_skip_log_at_ms: Mutex::new(HashMap::new()),
+            ack_at_ms: Mutex::new(HashMap::new()),
         }
     }
 }
@@ -154,12 +165,14 @@ impl SharedAgentMonitor {
             .last_event_at_ms
             .lock()
             .map_err(|e| format!("agent last event lock poisoned: {e}"))?;
-        Ok(snapshot_from_sessions(
+        let mut snapshot = snapshot_from_sessions(
             sort_sessions(sessions.values().cloned().collect()),
             now_ms,
             event_count,
             last_event_at_ms,
-        ))
+        );
+        self.apply_ack_quiet(&mut snapshot);
+        Ok(snapshot)
     }
 
     fn next_event_seq(&self, now_ms: u64) -> Result<u64, String> {
@@ -175,12 +188,45 @@ impl SharedAgentMonitor {
         Ok(*count)
     }
 
-    fn remove_session(&self, session_id: &str) -> Result<(), String> {
-        self.sessions
+    /// 标记会话「已查看」：隐藏卡片并抑制重复提醒，直到新的待处理/失败 episode。
+    fn acknowledge(&self, session_id: &str, now_ms: u64) {
+        if let Ok(mut ack) = self.ack_at_ms.lock() {
+            ack.insert(session_id.to_string(), now_ms);
+        }
+    }
+
+    fn is_acknowledged(&self, session_id: &str) -> bool {
+        self.ack_at_ms
             .lock()
-            .map_err(|e| format!("agent sessions lock poisoned: {e}"))?
-            .remove(session_id);
-        Ok(())
+            .map(|ack| ack.contains_key(session_id))
+            .unwrap_or(false)
+    }
+
+    /// 出现比标记更新的待处理/失败 episode 时解除「已查看」，让卡片重新浮现并提醒。
+    fn clear_ack_if_new_episode(&self, session_id: &str, status_changed_at_ms: u64) {
+        if let Ok(mut ack) = self.ack_at_ms.lock() {
+            if ack
+                .get(session_id)
+                .is_some_and(|at| status_changed_at_ms > *at)
+            {
+                ack.remove(session_id);
+            }
+        }
+    }
+
+    /// 已查看的会话在快照里置 quiet：浮窗/徽章不再占位，但保留在 monitor 以抑制提醒。
+    fn apply_ack_quiet(&self, snapshot: &mut AgentSessionsSnapshot) {
+        let Ok(ack) = self.ack_at_ms.lock() else {
+            return;
+        };
+        if ack.is_empty() {
+            return;
+        }
+        for view in &mut snapshot.sessions {
+            if ack.contains_key(&view.session_id) {
+                view.display.quiet = true;
+            }
+        }
     }
 
     /// 启动时从状态文件恢复最近的会话，避免 bitcat 重启后运行中的任务"失联"。
@@ -193,10 +239,17 @@ impl SharedAgentMonitor {
         let Ok(raw) = std::fs::read_to_string(&path) else {
             return;
         };
-        let Ok(state) = serde_json::from_str::<AgentWatchPersistedState>(&raw) else {
+        let Ok(mut state) = serde_json::from_str::<AgentWatchPersistedState>(&raw) else {
             warn!(path = %path.display(), "agent watch state 文件解析失败，跳过恢复");
             return;
         };
+        let migrated = migrate_agent_watch_state(&mut state);
+        if migrated {
+            let backup = path.with_extension(format!("json.bak-{now_ms}"));
+            if let Err(error) = std::fs::write(&backup, &raw) {
+                warn!(path = %backup.display(), %error, "backup agent watch state before migration failed");
+            }
+        }
         let mut expired = 0usize;
         let restored: Vec<AgentSession> = state
             .sessions
@@ -216,8 +269,14 @@ impl SharedAgentMonitor {
                 sessions.insert(session.session_id.clone(), session);
             }
         }
-        if count > 0 || expired > 0 {
-            info!(count, expired, "agent watch sessions restored");
+        if let Ok(mut ack) = self.ack_at_ms.lock() {
+            ack.extend(state.ack_at_ms);
+        }
+        if count > 0 || expired > 0 || migrated {
+            info!(count, expired, migrated, "agent watch sessions restored");
+        }
+        if migrated {
+            self.persist_sessions(now_ms);
         }
     }
 
@@ -243,6 +302,11 @@ impl SharedAgentMonitor {
             if let Ok(mut policy) = self.nudge_policy.lock() {
                 for id in &evicted {
                     policy.remove_session(id);
+                }
+            }
+            if let Ok(mut ack) = self.ack_at_ms.lock() {
+                for id in &evicted {
+                    ack.remove(id);
                 }
             }
             info!(count = evicted.len(), "agent watch stale sessions evicted");
@@ -273,9 +337,21 @@ impl SharedAgentMonitor {
             return;
         };
         let path = dir.join(AGENT_WATCH_STATE_FILE);
+        let ack_at_ms: HashMap<String, u64> = self
+            .ack_at_ms
+            .lock()
+            .map(|ack| {
+                ack.iter()
+                    .filter(|(id, _)| sessions.iter().any(|s| &s.session_id == *id))
+                    .map(|(id, at)| (id.clone(), *at))
+                    .collect()
+            })
+            .unwrap_or_default();
         let state = AgentWatchPersistedState {
+            schema_version: AGENT_WATCH_STATE_VERSION,
             saved_at_ms: now_ms,
             sessions,
+            ack_at_ms,
         };
         let Ok(body) = serde_json::to_string(&state) else {
             return;
@@ -328,14 +404,20 @@ impl SharedAgentMonitor {
 /// 统一的会话过期判定：恢复和淘汰共用同一条规则。
 ///
 /// - 非活跃会话：安静超过 `RESTORE_MAX_AGE_MS`（30 分钟）即过期。
+/// - 未提升的内部请求：安静超过 `INTERNAL_SILENCE_LIMIT_MS`（30 分钟）即过期。
 /// - Waiting：安静超过 `WAITING_SILENCE_LIMIT_MS`（7 天）才过期。
-/// - 其余活跃状态（Working / ToolRunning / Compacting）：安静超过
-///   `ACTIVE_SILENCE_LIMIT_MS`（24 小时）视为僵尸。
+/// - 后台活跃子代理：安静超过 `BACKGROUND_ACTIVE_SILENCE_LIMIT_MS`（1 小时）。
+/// - 其余活跃主会话：安静超过 `ACTIVE_SILENCE_LIMIT_MS`（6 小时）。
 fn session_is_expired(session: &AgentSession, now_ms: u64) -> bool {
     let silence = now_ms.saturating_sub(session.updated_at_ms);
+    if session.origin == AgentSessionOrigin::ProviderInternal && !session.is_user_visible() {
+        return silence > INTERNAL_SILENCE_LIMIT_MS;
+    }
     if session.is_active() {
         let limit = if session.status == bitcat_core::agent_session::AgentStatus::Waiting {
             WAITING_SILENCE_LIMIT_MS
+        } else if session.background {
+            BACKGROUND_ACTIVE_SILENCE_LIMIT_MS
         } else {
             ACTIVE_SILENCE_LIMIT_MS
         };
@@ -356,6 +438,7 @@ struct AgentSessionsCompactLogRecord {
     updated_session_id: Option<String>,
     updated_status: Option<String>,
     updated_source: Option<String>,
+    updated_origin: Option<String>,
     updated_workspace: Option<String>,
     full_snapshot: bool,
 }
@@ -377,6 +460,7 @@ impl AgentSessionsCompactLogRecord {
             updated_session_id: updated_session.map(|s| s.session_id.clone()),
             updated_status: updated_session.map(|s| s.status.as_str().to_string()),
             updated_source: updated_session.map(|s| s.source.as_str().to_string()),
+            updated_origin: updated_session.map(|s| s.origin.as_str().to_string()),
             updated_workspace: updated_session.map(|s| s.workspace.clone()),
             full_snapshot,
         }
@@ -386,8 +470,32 @@ impl AgentSessionsCompactLogRecord {
 /// 会话状态文件结构（持久化）。
 #[derive(Debug, Serialize, Deserialize)]
 struct AgentWatchPersistedState {
+    #[serde(default = "legacy_state_version")]
+    schema_version: u32,
     saved_at_ms: u64,
     sessions: Vec<AgentSession>,
+    #[serde(default)]
+    ack_at_ms: HashMap<String, u64>,
+}
+
+fn legacy_state_version() -> u32 {
+    1
+}
+
+fn migrate_agent_watch_state(state: &mut AgentWatchPersistedState) -> bool {
+    if state.schema_version >= AGENT_WATCH_STATE_VERSION {
+        return false;
+    }
+    for session in &mut state.sessions {
+        if session.origin == AgentSessionOrigin::Interactive
+            && session.source == AgentSource::Codex
+            && is_codex_internal_prompt(session.user_prompt_preview.as_deref())
+        {
+            session.origin = AgentSessionOrigin::ProviderInternal;
+        }
+    }
+    state.schema_version = AGENT_WATCH_STATE_VERSION;
+    true
 }
 
 /// 启动 Claude Code hook TCP 接收线程。
@@ -642,7 +750,7 @@ fn view_response(app: &AppHandle, method: &str, path: &str, body: &str) -> ViewR
                 json_error("missing sessionId"),
             );
         }
-        let _ = monitor.remove_session(session_id);
+        monitor.acknowledge(session_id, now_ms());
         let snapshot = monitor
             .snapshot(now_ms())
             .and_then(|snapshot| serde_json::to_string(&snapshot).map_err(|e| e.to_string()));
@@ -1069,9 +1177,12 @@ fn watch_page_html() -> String {
 
     function detailOf(session) {
       const display = session.display || {};
+      const head = String(display.headline || '').trim();
       const lines = [display.detail, session.user_prompt_preview, session.last_response_preview]
         .map(v => String(v || '').trim())
-        .filter(Boolean);
+        .filter(Boolean)
+        // headline 已含文件名等 detail 时不再重复（与桌面浮窗同款包含去重）。
+        .filter(v => !head || (v !== head && !head.includes(v)));
       const detail = [...new Set(lines)].join('\n');
       return detail.length > 900 ? `${detail.slice(0, 900)}...` : detail;
     }
@@ -1080,7 +1191,7 @@ fn watch_page_html() -> String {
       const display = session.display || {};
       const meta = [];
       if (session.machine) meta.push({ value: session.machine, className: 'device' });
-      meta.push({ value: session.workspace_name || 'unknown' });
+      // 项目名已是卡片标题，meta 不再重复；保留设备/来源/用量/子任务。
       meta.push({ value: display.source_label || session.source || 'Agent' });
       if (display.usage_label) meta.push({ value: display.usage_label });
       if (display.subtask_label) meta.push({ value: display.subtask_label });
@@ -1096,7 +1207,7 @@ fn watch_page_html() -> String {
             ${meta.map(item => `<span class="${esc(item.className || '')}" title="${esc(item.value)}">${esc(item.value)}</span>`).join('')}
           </div>
           <div class="detail">${esc(subtitleOf(session))}${detail ? '\n' + esc(detail) : ''}</div>
-          <button class="dismiss" type="button" data-id="${esc(session.session_id)}" title="Hide this task" aria-label="Hide this task">×</button>
+          <button class="dismiss" type="button" data-id="${esc(session.session_id)}" title="Mark viewed, stop repeat alerts" aria-label="Mark viewed, stop repeat alerts">×</button>
         </div>`;
     }
 
@@ -1292,12 +1403,16 @@ pub fn handle_hook_payload(app: &AppHandle, raw: &str) -> Result<(), String> {
             .map_err(|e| format!("agent sessions lock poisoned: {e}"))?;
         let changed = apply_session_event(&mut sessions, event);
         let updated = sessions.get(&updated_session_id).cloned();
+        // 已查看抑制：更新的待处理/失败 episode 解除标记，卡片重新浮现并提醒。
+        if let Some(s) = updated.as_ref() {
+            if matches!(s.status, AgentStatus::Waiting | AgentStatus::Error) {
+                monitor.clear_ack_if_new_episode(&s.session_id, s.status_changed_at_ms);
+            }
+        }
         let sorted = sort_sessions(sessions.values().cloned().collect());
-        (
-            snapshot_from_sessions(sorted, now_ms, seq, Some(now_ms)),
-            updated,
-            changed,
-        )
+        let mut snapshot = snapshot_from_sessions(sorted, now_ms, seq, Some(now_ms));
+        monitor.apply_ack_quiet(&mut snapshot);
+        (snapshot, updated, changed)
     };
 
     // 高频心跳事件（如 opencode session.updated）不触发 UI 与 nudge，
@@ -1358,12 +1473,13 @@ fn any_session_busy(monitor: &SharedAgentMonitor) -> bool {
         .lock()
         .map(|sessions| {
             sessions.values().any(|session| {
-                matches!(
-                    session.status,
-                    bitcat_core::agent_session::AgentStatus::Working
-                        | bitcat_core::agent_session::AgentStatus::ToolRunning
-                        | bitcat_core::agent_session::AgentStatus::Compacting
-                )
+                session.is_user_visible()
+                    && matches!(
+                        session.status,
+                        bitcat_core::agent_session::AgentStatus::Working
+                            | bitcat_core::agent_session::AgentStatus::ToolRunning
+                            | bitcat_core::agent_session::AgentStatus::Compacting
+                    )
             })
         })
         .unwrap_or(false)
@@ -1444,7 +1560,30 @@ fn evaluate_nudge(
     session: &AgentSession,
     now_ms: u64,
 ) -> Result<(), String> {
+    if !session.is_user_visible() {
+        debug!(
+            session_id = %session.session_id,
+            origin = session.origin.as_str(),
+            "internal agent session suppressed from nudges"
+        );
+        return Ok(());
+    }
     let settings = AppSettings::load().agent_watch;
+    // 已查看：用户处理过的 episode 不再重复提醒，直到新的待处理/失败 episode
+    // （ingest 路径已解除标记）。决策落日志，保证"为什么没提醒"可复盘。
+    if monitor.is_acknowledged(&session.session_id) {
+        write_nudge_log(AgentNudgeLogRecord {
+            seq: now_ms,
+            at_ms: now_ms,
+            session_id: session.session_id.clone(),
+            kind: "none".to_string(),
+            decision: "skipped".to_string(),
+            status: session.status.as_str().to_string(),
+            reason: Some("acknowledged".to_string()),
+            message: None,
+        });
+        return Ok(());
+    }
     // 静默时段：抑制全部 agent 提醒（通知/TTS/气泡），浮窗照常显示。
     // 决策写入 nudge 日志，保证"刚才为什么没提醒"可复盘。
     if settings.quiet_hours.contains_now() {
@@ -1665,7 +1804,9 @@ fn agent_toast_payload(
     let view = AgentSessionView::from_session(session, now_ms());
     let project = view.display.project.trim();
     let source = view.display.source_label.trim();
-    let context = [project, source]
+    let machine = session.machine.as_deref().unwrap_or("").trim();
+    // 标题已含项目名；context 补充来源与设备，避免项目名出现两遍。
+    let context = [source, machine]
         .into_iter()
         .filter(|value| !value.is_empty())
         .collect::<Vec<_>>()
@@ -1752,19 +1893,61 @@ impl AgentWatchEventLogRecord {
     }
 }
 
+fn mark_connection_stale(views: &mut [AgentSessionView], now_ms: u64, local_machine: Option<&str>) {
+    let Some(local_machine) = local_machine else {
+        return;
+    };
+    for view in views.iter_mut() {
+        let Some(machine) = view.machine.as_deref() else {
+            continue;
+        };
+        if machine.trim().is_empty() || machine.eq_ignore_ascii_case(local_machine) {
+            continue;
+        }
+        // 已完成/失败是终态，不因设备离线改写成连接中断；只降级仍可能“假运行”的状态。
+        if !matches!(
+            view.status.as_str(),
+            "working" | "tool_running" | "compacting" | "waiting"
+        ) {
+            continue;
+        }
+        if now_ms.saturating_sub(view.updated_at_ms) <= REMOTE_CONNECTION_STALE_MS {
+            continue;
+        }
+        view.connection_stale = true;
+        view.display.tone = "muted".to_string();
+        view.display.headline = "连接中断".to_string();
+        view.display.detail = "状态待确认".to_string();
+        view.display.quiet = false;
+    }
+}
+
 fn snapshot_from_sessions(
     sessions: Vec<AgentSession>,
     now_ms: u64,
     event_count: u64,
     last_event_at_ms: Option<u64>,
 ) -> AgentSessionsSnapshot {
-    let mut views: Vec<AgentSessionView> = sessions
+    let visible_sessions: Vec<AgentSession> = sessions
+        .into_iter()
+        .filter(|session| session.is_user_visible())
+        .collect();
+    let mut views: Vec<AgentSessionView> = visible_sessions
         .iter()
         .map(|session| AgentSessionView::from_session(session, now_ms))
         .collect();
     bitcat_core::agent_session::attach_subtask_summaries(&mut views);
+    mark_connection_stale(
+        &mut views,
+        now_ms,
+        std::env::var("COMPUTERNAME").ok().as_deref(),
+    );
+    let primary = views
+        .iter()
+        .find(|view| !view.background || view.parent_session_id.is_none())
+        .cloned();
     AgentSessionsSnapshot {
-        primary: views.first().cloned(),
+        primary,
         sessions: views,
         generated_at_ms: now_ms,
         monitor_port: DEFAULT_AGENT_MONITOR_PORT,
@@ -1854,7 +2037,7 @@ fn remote_devices(monitor: &SharedAgentMonitor, now: u64) -> Result<Vec<DeviceSu
     }
     let mut devices = devices.into_values().collect::<Vec<_>>();
     for device in &mut devices {
-        device.stale = now.saturating_sub(device.last_updated_at_ms) > 5 * 60 * 1000;
+        device.stale = now.saturating_sub(device.last_updated_at_ms) > REMOTE_CONNECTION_STALE_MS;
     }
     devices.sort_by(|left, right| left.machine.cmp(&right.machine));
     Ok(devices)
@@ -1866,7 +2049,9 @@ pub async fn cmd_dismiss_agent_session(
     monitor: tauri::State<'_, SharedAgentMonitor>,
     session_id: String,
 ) -> Result<AgentSessionsSnapshot, String> {
-    monitor.remove_session(&session_id)?;
+    // 「已查看」而非删除：保留会话以抑制重复提醒，卡片置 quiet 隐藏，
+    // 直到新的待处理/失败 episode 才重新浮现。
+    monitor.acknowledge(&session_id, now_ms());
     monitor.persist_sessions(now_ms());
     let snapshot = monitor.snapshot(now_ms())?;
     crate::emit_to_windows(
@@ -1935,11 +2120,119 @@ mod tests {
     use rstest::rstest;
 
     #[test]
+    fn acknowledge_quiets_card_until_new_attention_episode() {
+        let monitor = SharedAgentMonitor::default();
+        let session: AgentSession = serde_json::from_str(
+            r#"{"session_id":"s1","source":"claude_code","status":"waiting","workspace":"/p","updated_at_ms":1000,"status_changed_at_ms":1000,"needs_user":true}"#,
+        )
+        .unwrap();
+        monitor
+            .sessions
+            .lock()
+            .unwrap()
+            .insert("s1".into(), session);
+
+        monitor.acknowledge("s1", 2000);
+        assert!(monitor.is_acknowledged("s1"));
+        let snap = monitor.snapshot(3000).unwrap();
+        let view = snap.sessions.iter().find(|v| v.session_id == "s1").unwrap();
+        assert!(
+            view.display.quiet,
+            "acknowledged card should be quiet/hidden"
+        );
+
+        // 更新的待处理 episode 解除标记，卡片重新浮现。
+        monitor.clear_ack_if_new_episode("s1", 4000);
+        assert!(!monitor.is_acknowledged("s1"));
+        let snap2 = monitor.snapshot(5000).unwrap();
+        let view2 = snap2
+            .sessions
+            .iter()
+            .find(|v| v.session_id == "s1")
+            .unwrap();
+        assert!(!view2.display.quiet);
+
+        // 旧于标记的 episode 不解除。
+        monitor.acknowledge("s1", 6000);
+        monitor.clear_ack_if_new_episode("s1", 5000);
+        assert!(monitor.is_acknowledged("s1"));
+    }
+
+    #[test]
+    fn remote_silence_marks_only_remote_views_as_connection_stale() {
+        let now = 1_000_000;
+        let stale_at = now - REMOTE_CONNECTION_STALE_MS - 1;
+        let make = |id: &str, machine: &str, status: AgentStatus, updated_at: u64| AgentSession {
+            session_id: id.into(),
+            source: AgentSource::Codex,
+            origin: AgentSessionOrigin::Interactive,
+            workspace: "/repo".into(),
+            parent_session_id: None,
+            background: false,
+            agent_id: None,
+            agent_type: None,
+            task_id: None,
+            output_file: None,
+            status,
+            tool_name: Some("Bash".into()),
+            tool_input_preview: Some("cargo test".into()),
+            user_prompt_preview: None,
+            last_response_preview: None,
+            pid: None,
+            machine: Some(machine.into()),
+            first_seen_at_ms: updated_at,
+            has_run_tools: true,
+            tokens_in: None,
+            tokens_out: None,
+            cost_usd_micros: None,
+            waiting_reason: None,
+            updated_at_ms: updated_at,
+            status_changed_at_ms: updated_at,
+            needs_user: false,
+        };
+        let mut views = vec![
+            AgentSessionView::from_session(
+                &make("remote-stale", "qy113", AgentStatus::ToolRunning, stale_at),
+                now,
+            ),
+            AgentSessionView::from_session(
+                &make(
+                    "remote-fresh",
+                    "qy113",
+                    AgentStatus::ToolRunning,
+                    now - 1_000,
+                ),
+                now,
+            ),
+            AgentSessionView::from_session(
+                &make("local-stale", "QY", AgentStatus::ToolRunning, stale_at),
+                now,
+            ),
+            AgentSessionView::from_session(
+                &make("remote-done", "qy113", AgentStatus::Done, stale_at),
+                now,
+            ),
+        ];
+
+        mark_connection_stale(&mut views, now, Some("QY"));
+
+        assert!(views[0].connection_stale);
+        assert_eq!(views[0].display.headline, "连接中断");
+        assert_eq!(views[0].display.detail, "状态待确认");
+        assert_eq!(views[0].status, "tool_running");
+        assert!(!views[1].connection_stale);
+        assert!(!views[2].connection_stale);
+        assert!(!views[3].connection_stale);
+        assert_eq!(views[3].display.headline, "完成");
+    }
+
+    #[test]
     fn snapshot_sorts_and_marks_primary() {
-        let sessions = vec![
+        let mut sessions = vec![
             AgentSession {
                 session_id: "work".into(),
                 source: AgentSource::ClaudeCode,
+                origin: AgentSessionOrigin::Interactive,
                 workspace: "D:\\repo\\work".into(),
                 parent_session_id: None,
                 status: AgentStatus::Working,
@@ -1967,6 +2260,7 @@ mod tests {
             AgentSession {
                 session_id: "wait".into(),
                 source: AgentSource::ClaudeCode,
+                origin: AgentSessionOrigin::Interactive,
                 workspace: "D:\\repo\\wait".into(),
                 parent_session_id: None,
                 status: AgentStatus::Waiting,
@@ -1992,11 +2286,56 @@ mod tests {
                 needs_user: true,
             },
         ];
-        let snapshot = snapshot_from_sessions(sort_sessions(sessions), 1000, 2, Some(10));
+        let internal = ClaudeHookEvent::from_json(
+            r#"{
+                "session_id": "suggest-1",
+                "hook_event_name": "UserPromptSubmit",
+                "cwd": "D:\\repo\\work",
+                "prompt": "This is an app-generated request for a suggested next user message. The user did not write this message."
+            }"#,
+        )
+        .unwrap()
+        .into_session_event_from(AgentSource::Codex, 10, None)
+        .unwrap()
+        .into_session();
+        sessions.push(internal);
+
+        let snapshot = snapshot_from_sessions(sort_sessions(sessions), 1000, 3, Some(10));
         assert_eq!(snapshot.primary.unwrap().session_id, "wait");
         assert_eq!(snapshot.sessions[0].status, "waiting");
+        assert_eq!(snapshot.sessions.len(), 2);
+        assert!(snapshot
+            .sessions
+            .iter()
+            .all(|session| session.session_id != "suggest-1"));
         assert_eq!(snapshot.monitor_port, DEFAULT_AGENT_MONITOR_PORT);
-        assert_eq!(snapshot.event_count, 2);
+        assert_eq!(snapshot.event_count, 3);
+    }
+
+    #[test]
+    fn snapshot_keeps_real_concurrent_sessions_in_the_same_workspace() {
+        let make = |id: &str| {
+            ClaudeHookEvent::from_json(&format!(
+                r#"{{
+                    "session_id": "{id}",
+                    "hook_event_name": "UserPromptSubmit",
+                    "cwd": "D:\\repo\\shared",
+                    "prompt": "Fix the failing test."
+                }}"#
+            ))
+            .unwrap()
+            .into_session_event_from(AgentSource::Codex, 10, None)
+            .unwrap()
+            .into_session()
+        };
+        let snapshot = snapshot_from_sessions(
+            sort_sessions(vec![make("task-a"), make("task-b")]),
+            1000,
+            2,
+            Some(10),
+        );
+        assert_eq!(snapshot.sessions.len(), 2);
+        assert!(snapshot.primary.is_some());
     }
 
     #[test]
@@ -2044,7 +2383,7 @@ mod tests {
     )]
     #[case(
         r#"{"hookEventName":"PostToolUseFailure","sessionId":"z-session","cwd":"D:\\repo","toolName":"Bash","toolInput":{"command":"cargo test"},"error":"failed","isInterrupt":false}"#,
-        AgentStatus::Error
+        AgentStatus::Working
     )]
     #[case(
         r#"{"hookEventName":"Stop","sessionId":"z-session","cwd":"D:\\repo","lastAssistantMessage":"修复完成"}"#,
@@ -2266,6 +2605,89 @@ mod tests {
     }
 
     #[test]
+    fn legacy_state_migrates_codex_suggestions_without_hiding_real_tasks() {
+        let suggestion = ClaudeHookEvent::from_json(
+            r#"{
+                "session_id": "suggest-1",
+                "hook_event_name": "UserPromptSubmit",
+                "cwd": "D:\\repo",
+                "prompt": "This is an app-generated request for a suggested next user message. The user did not write this message."
+            }"#,
+        )
+        .unwrap()
+        .into_session_event_from(AgentSource::Codex, 10, None)
+        .unwrap()
+        .into_session();
+        let mut suggestion = suggestion;
+        suggestion.origin = AgentSessionOrigin::Interactive;
+        let user = ClaudeHookEvent::from_json(
+            r#"{
+                "session_id": "user-1",
+                "hook_event_name": "UserPromptSubmit",
+                "cwd": "D:\\repo",
+                "prompt": "Fix the failing test."
+            }"#,
+        )
+        .unwrap()
+        .into_session_event_from(AgentSource::Codex, 10, None)
+        .unwrap()
+        .into_session();
+        let mut state = AgentWatchPersistedState {
+            schema_version: 1,
+            saved_at_ms: 10,
+            sessions: vec![suggestion, user],
+            ack_at_ms: HashMap::new(),
+        };
+
+        assert!(migrate_agent_watch_state(&mut state));
+        assert_eq!(state.schema_version, AGENT_WATCH_STATE_VERSION);
+        assert_eq!(
+            state.sessions[0].origin,
+            AgentSessionOrigin::ProviderInternal
+        );
+        assert_eq!(state.sessions[1].origin, AgentSessionOrigin::Interactive);
+        assert!(!migrate_agent_watch_state(&mut state));
+    }
+
+    #[test]
+    fn internal_sessions_do_not_mark_pet_busy_until_promoted() {
+        let monitor = SharedAgentMonitor::default();
+        let internal = ClaudeHookEvent::from_json(
+            r#"{
+                "session_id": "suggest-1",
+                "hook_event_name": "UserPromptSubmit",
+                "cwd": "D:\\repo",
+                "prompt": "This is an app-generated request for a suggested next user message. The user did not write this message."
+            }"#,
+        )
+        .unwrap()
+        .into_session_event_from(AgentSource::Codex, 10, None)
+        .unwrap()
+        .into_session();
+        monitor
+            .sessions
+            .lock()
+            .unwrap()
+            .insert("suggest-1".into(), internal);
+        assert!(!any_session_busy(&monitor));
+
+        let mut promoted = monitor
+            .sessions
+            .lock()
+            .unwrap()
+            .get("suggest-1")
+            .unwrap()
+            .clone();
+        promoted.has_run_tools = true;
+        monitor
+            .sessions
+            .lock()
+            .unwrap()
+            .insert("suggest-1".into(), promoted);
+        assert!(any_session_busy(&monitor));
+    }
+
+    #[test]
     fn recent_agent_events_deduplicates_short_window() {
         let mut recent = RecentAgentEvents::default();
         assert!(recent.should_accept("same".into(), 1_000));
@@ -2280,6 +2702,7 @@ mod tests {
         let make = |id: &str, status: AgentStatus, updated: u64| AgentSession {
             session_id: id.into(),
             source: AgentSource::ClaudeCode,
+            origin: AgentSessionOrigin::Interactive,
             workspace: format!("D:\\repo\\{id}"),
             parent_session_id: None,
             status,
@@ -2348,16 +2771,42 @@ mod tests {
                 "fresh-done".into(),
                 make("fresh-done", AgentStatus::Done, now - 29 * 60 * 1000),
             );
+            // 后台子代理沉默 2 小时：淘汰；30 分钟：保留。
+            let mut stale_background = make(
+                "stale-background",
+                AgentStatus::Working,
+                now - 2 * 3_600_000,
+            );
+            stale_background.background = true;
+            sessions.insert("stale-background".into(), stale_background);
+            let mut fresh_background =
+                make("fresh-background", AgentStatus::Working, now - 30 * 60_000);
+            fresh_background.background = true;
+            sessions.insert("fresh-background".into(), fresh_background);
+            let mut stale_internal =
+                make("stale-internal", AgentStatus::Working, now - 31 * 60_000);
+            stale_internal.origin = AgentSessionOrigin::ProviderInternal;
+            stale_internal.has_run_tools = false;
+            sessions.insert("stale-internal".into(), stale_internal);
+            let mut promoted_internal =
+                make("promoted-internal", AgentStatus::Working, now - 31 * 60_000);
+            promoted_internal.origin = AgentSessionOrigin::ProviderInternal;
+            promoted_internal.has_run_tools = true;
+            sessions.insert("promoted-internal".into(), promoted_internal);
         }
         let evicted = monitor.evict_stale_sessions(now);
-        assert_eq!(evicted, 3);
+        assert_eq!(evicted, 5);
         let sessions = monitor.sessions.lock().unwrap();
         assert!(sessions.contains_key("fresh-working"));
         assert!(sessions.contains_key("fresh-waiting"));
         assert!(sessions.contains_key("fresh-done"));
+        assert!(sessions.contains_key("fresh-background"));
+        assert!(sessions.contains_key("promoted-internal"));
+        assert!(!sessions.contains_key("stale-internal"));
         assert!(!sessions.contains_key("zombie-working"));
         assert!(!sessions.contains_key("zombie-waiting"));
         assert!(!sessions.contains_key("stale-done"));
+        assert!(!sessions.contains_key("stale-background"));
     }
 
     #[test]
@@ -2366,6 +2815,7 @@ mod tests {
         let make = |status: AgentStatus, age_ms: u64| AgentSession {
             session_id: "x".into(),
             source: AgentSource::ClaudeCode,
+            origin: AgentSessionOrigin::Interactive,
             workspace: "D:\\x".into(),
             parent_session_id: None,
             status,
@@ -2390,23 +2840,23 @@ mod tests {
             status_changed_at_ms: now - age_ms,
             needs_user: false,
         };
-        // Working: 23h 保留, 25h 过期
+        // Working: 5h 保留, 7h 过期
         assert!(!session_is_expired(
-            &make(AgentStatus::Working, 23 * 3_600_000),
+            &make(AgentStatus::Working, 5 * 3_600_000),
             now
         ));
         assert!(session_is_expired(
-            &make(AgentStatus::Working, 25 * 3_600_000),
+            &make(AgentStatus::Working, 7 * 3_600_000),
             now
         ));
         // ToolRunning: 同 Working
         assert!(session_is_expired(
-            &make(AgentStatus::ToolRunning, 25 * 3_600_000),
+            &make(AgentStatus::ToolRunning, 7 * 3_600_000),
             now
         ));
         // Compacting: 同 Working
         assert!(session_is_expired(
-            &make(AgentStatus::Compacting, 25 * 3_600_000),
+            &make(AgentStatus::Compacting, 7 * 3_600_000),
             now
         ));
         // Waiting: 6 天保留, 8 天过期
@@ -2434,6 +2884,7 @@ mod tests {
         let session = AgentSession {
             session_id: "wait".into(),
             source: AgentSource::ClaudeCode,
+            origin: AgentSessionOrigin::Interactive,
             workspace: "/mnt/chestnut/chestnut/01_downstrm/01_population/data".into(),
             parent_session_id: None,
             status: AgentStatus::Waiting,
@@ -2472,7 +2923,7 @@ mod tests {
         let toast = agent_toast_payload(&nudge, &session);
 
         assert_eq!(toast.title, "data 等你处理");
-        assert_eq!(toast.context, "data · Claude Code");
+        assert_eq!(toast.context, "Claude Code · qy113");
         assert_eq!(toast.detail, "Shell 需要确认");
         assert!(!toast.title.contains("/mnt/"));
         assert!(!toast.detail.contains("Monitor event"));
@@ -2484,6 +2935,7 @@ mod tests {
         let session = AgentSession {
             session_id: "wait".into(),
             source: AgentSource::Codex,
+            origin: AgentSessionOrigin::Interactive,
             workspace: "D:\\C\\Desktop\\ai\\bitcat".into(),
             parent_session_id: None,
             status: AgentStatus::Waiting,
@@ -2547,6 +2999,7 @@ mod tests {
         let session = AgentSession {
             session_id: "done".into(),
             source: AgentSource::Codex,
+            origin: AgentSessionOrigin::Interactive,
             workspace: "D:\\C\\Desktop\\ai\\pg_gpu".into(),
             parent_session_id: None,
             status: AgentStatus::Done,
@@ -2591,6 +3044,7 @@ mod tests {
         let mut session = AgentSession {
             session_id: "tool-error".into(),
             source: AgentSource::ClaudeCode,
+            origin: AgentSessionOrigin::Interactive,
             workspace: "D:\\C\\Desktop\\ai\\pg_gpu".into(),
             parent_session_id: None,
             status: AgentStatus::Error,
@@ -2659,6 +3113,17 @@ mod tests {
             remote_access_forbidden("/watch", &settings, false).map(|response| response.status),
             Some("403 Forbidden")
         );
+    }
+
+    #[test]
+    fn remote_sender_terminal_events_bypass_backoff_and_retry() {
+        let script = include_str!("../../scripts/remote-install.sh");
+        assert!(script.contains("TERMINAL_SEND_RETRIES"));
+        assert!(script
+            .contains("Stop|SessionEnd|PostToolUse|PostToolUseFailure|TaskCompleted|SubagentStop"));
+        assert!(script.contains(r#"can_attempt_network "\$is_terminal" || exit 0"#));
+        assert!(script.contains(r#"if [ "\$force" != "1" ]"#));
+        assert!(script.contains(r#"while [ "\$attempt" -le "\$retries" ]"#));
     }
 
     #[test]

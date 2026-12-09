@@ -433,7 +433,7 @@ Step 2 (remote-install.sh)
 
 Step 3 (前端 badge)
   ├── 必须先完成：Step 1
-  └── 验证：cd app/frontend && npx vitest run
+  └── 验证：cd app/frontend && pnpm vitest run
 
 Step 4 (设置页远程入口)
   ├── 必须先完成：Step 1

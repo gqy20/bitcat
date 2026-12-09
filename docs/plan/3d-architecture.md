@@ -831,7 +831,7 @@ agent:
 **任务清单**：
 
 #### 1.1 基础设施
-- [ ] 引入 Three.js（npm install three 或 CDN 引入）
+- [ ] 引入 Three.js（pnpm add three 或 CDN 引入）
 - [ ] 创建 `voxel-cat.js`：VoxelMap 数据结构 + VoxelRenderer 类
 - [ ] 实现 InstancedMesh 渲染管线（正交等距相机 + 光照，见 3.3 节）
 

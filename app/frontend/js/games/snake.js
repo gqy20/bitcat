@@ -137,7 +137,7 @@
     }
 
     hudText() {
-      return `${this.coarseLength()}${this.boostHeld ? ' BOOST' : ''}`;
+      return String(this.coarseLength());
     }
 
     handleInput(input) {

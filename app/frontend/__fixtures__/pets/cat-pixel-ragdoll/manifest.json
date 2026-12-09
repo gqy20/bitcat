@@ -351,7 +351,7 @@
     "working": "attentive"
   },
   "description": "像素猫试用资源，带起身、行走和坐下动作。",
-  "displayName": "布偶猫 · 像素",
+  "displayName": "布偶猫",
   "hotspots": {
     "input": {
       "h": 0.35,

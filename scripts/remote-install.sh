@@ -1,6 +1,8 @@
 #!/usr/bin/env sh
 # Install BitCat remote Agent Watch hooks on macOS/Linux.
-# Reads Claude Code/Codex hook JSON locally and forwards it to the Windows monitor.
+# Claude Code/Codex: hook JSON is forwarded by sender.sh.
+# pi/opencode: a cross-platform watcher extension/plugin is written directly.
+# All of them send read-only events to the Windows monitor.
 set -eu
 
 MARKER="bitcat-remote-watch"
@@ -14,7 +16,7 @@ SELF_TEST="1"
 
 usage() {
   cat <<'EOF'
-Usage: remote-install.sh --host <windows-ip> [--hosts "ip1 ip2"] [--port 5342] [--source claude_code|codex|all] [--no-self-test] [--uninstall]
+Usage: remote-install.sh --host <windows-ip> [--hosts "ip1 ip2"] [--port 5342] [--source claude_code|codex|pi|opencode|all] [--no-self-test] [--uninstall]
 
 Examples:
   curl -fsSL http://192.0.2.10:5344/remote-install.sh | bash -s -- --host 192.0.2.10
@@ -66,9 +68,9 @@ while [ "$#" -gt 0 ]; do
 done
 
 case "$SOURCE" in
-  claude_code|codex|all) ;;
+  claude_code|codex|pi|opencode|all) ;;
   *)
-    echo "--source must be claude_code, codex, or all" >&2
+    echo "--source must be claude_code, codex, pi, opencode, or all" >&2
     exit 2
     ;;
 esac
@@ -109,6 +111,9 @@ LOG_DIR="${HOOK_DIR}/logs"
 LOG_FILE="\${LOG_DIR}/agent-hook-bridge.jsonl"
 PROBE_INTERVAL_SEC="\${BITCAT_PROBE_INTERVAL_SEC:-45}"
 CONNECT_TIMEOUT_SEC="\${BITCAT_CONNECT_TIMEOUT_SEC:-1}"
+SEND_RETRIES="\${BITCAT_SEND_RETRIES:-1}"
+TERMINAL_SEND_RETRIES="\${BITCAT_TERMINAL_SEND_RETRIES:-3}"
+RETRY_DELAY_SEC="\${BITCAT_RETRY_DELAY_SEC:-0.5}"
 LOG_MAX_BYTES="\${BITCAT_HOOK_LOG_MAX_BYTES:-1048576}"
 
 raw=\$(cat || true)
@@ -161,6 +166,14 @@ FIELD_EOF
   fi
 }
 
+# 终态事件决定卡片能否离开 running/waiting，绝不能因普通事件的失败退避而丢失。
+hook_name=\$(payload_field hook_event_name)
+[ -n "\$hook_name" ] || hook_name=\$(payload_field hookEventName)
+is_terminal=0
+case "\$hook_name" in
+  Stop|SessionEnd|PostToolUse|PostToolUseFailure|TaskCompleted|SubagentStop) is_terminal=1 ;;
+esac
+
 log_event() {
   status="\$1"
   detail="\${2:-}"
@@ -173,7 +186,7 @@ log_event() {
     fi
   fi
   ts=\$(date -u +"%Y-%m-%dT%H:%M:%SZ" 2>/dev/null || date)
-  hook=\$(payload_field hook_event_name)
+  hook="\$hook_name"
   [ -n "\$hook" ] || hook=\$(payload_field hookEventName)
   session_id=\$(payload_field session_id)
   [ -n "\$session_id" ] || session_id=\$(payload_field sessionId)
@@ -193,6 +206,7 @@ log_event() {
 }
 
 can_attempt_network() {
+  force="\${1:-0}"
   last_status="\$(state_field status)"
   checked_at="\$(state_field checked_at)"
   now="\$(now_epoch)"
@@ -202,7 +216,7 @@ can_attempt_network() {
   case "\$PROBE_INTERVAL_SEC" in
     ''|*[!0-9]*) PROBE_INTERVAL_SEC=45 ;;
   esac
-  if [ "\$last_status" = "down" ] && [ \$((now - checked_at)) -lt "\$PROBE_INTERVAL_SEC" ]; then
+  if [ "\$force" != "1" ] && [ "\$last_status" = "down" ] && [ \$((now - checked_at)) -lt "\$PROBE_INTERVAL_SEC" ]; then
     return 1
   fi
   return 0
@@ -223,7 +237,7 @@ TCP_EOF
   return 1
 }
 
-can_attempt_network || exit 0
+can_attempt_network "\$is_terminal" || exit 0
 
 if command -v python3 >/dev/null 2>&1; then
   envelope=\$(SOURCE="\$SOURCE" MACHINE="\$MACHINE" python3 -c '
@@ -244,15 +258,28 @@ if [ -z "\$envelope" ]; then
   envelope=\$(printf '{"schema":"bitcat.agent-hook.v1","source":"%s","machine":"%s","payload":%s}' "\$SOURCE" "\$MACHINE" "\$raw")
 fi
 
+retries=\$SEND_RETRIES
+if [ "\$is_terminal" = "1" ]; then retries=\$TERMINAL_SEND_RETRIES; fi
+case "\$retries" in ''|*[!0-9]*) retries=1 ;; esac
+[ "\$retries" -lt 1 ] && retries=1
+[ "\$retries" -gt 5 ] && retries=5
+
 for host in \$(printf '%s' "\$HOSTS" | tr ',' ' '); do
-  if send_to_host "\$host"; then
-    write_state up "\$host"
-    log_event sent "\$host:\$PORT"
-    exit 0
-  fi
+  attempt=1
+  while [ "\$attempt" -le "\$retries" ]; do
+    if send_to_host "\$host"; then
+      write_state up "\$host"
+      log_event sent "\$host:\$PORT attempt=\$attempt/\$retries"
+      exit 0
+    fi
+    if [ "\$attempt" -lt "\$retries" ]; then
+      sleep "\$RETRY_DELAY_SEC" 2>/dev/null || sleep 1
+    fi
+    attempt=\$((attempt + 1))
+  done
 done
 write_state down ""
-log_event failed "all-targets-unreachable"
+log_event failed "all-targets-unreachable attempts=\$retries terminal=\$is_terminal"
 exit 0
 EOF
   chmod +x "$SENDER"
@@ -280,7 +307,9 @@ path = os.environ["SETTINGS"]
 sender = os.environ["SENDER"]
 marker = os.environ["MARKER"]
 known_markers = {m for m in os.environ.get("KNOWN_MARKERS", marker).split(",") if m}
-old_sender_fragment = ".ai-pad/hooks/sender.sh"
+# 旧版安装器写过不带 marker 的 hook：命令指向 BitCat 自己的 sender 即视为可清理，
+# 否则重装会在同一事件里追加第二份 hook。
+old_sender_fragments = (".ai-pad/hooks/sender.sh", ".bitcat/hooks/sender.sh")
 events = [
   ("UserPromptSubmit", None), ("SessionStart", None),
   ("PreToolUse", "*"), ("PostToolUse", "*"), ("PostToolUseFailure", "*"),
@@ -305,7 +334,7 @@ def is_stale_hook(value):
     return (
         value.get("bitcat_marker") in known_markers
         or value.get("ai_pad_marker") in known_markers
-        or (isinstance(command, str) and old_sender_fragment in command)
+        or (isinstance(command, str) and any(f in command for f in old_sender_fragments))
     )
 for event, groups in list(hooks.items()):
     if not isinstance(groups, list):
@@ -442,6 +471,244 @@ EOF
   echo "installed Codex remote hooks"
 }
 
+write_watcher() {
+  target="$1"
+  kind="$2"
+  hosts_js=$(printf '%s' "$HOSTS" | tr ',' ' ' | awk '{for(i=1;i<=NF;i++) printf "\"%s\"%s", $i, (i<NF?", ":"")}')
+  if [ -f "$target" ] && ! head -1 "$target" | grep -Eq "bitcat-(pi|opencode)-watch"; then
+    cp "$target" "${target}.bitcat-backup.$(date +%Y%m%d-%H%M%S)"
+  fi
+  tmp="${target}.tmp.$$"
+  if [ "$kind" = "pi" ]; then
+    cat > "$tmp" <<'EOF'
+// bitcat-pi-watch — Installed by BitCat. Read-only remote session watcher.
+// 协议: docs/research/pi-opencode-agent-watch-protocol.md
+// 与本地安装器（app/src/pi_hooks.rs）同一事件集；远程版把目标换成 Windows 主机列表。
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { createConnection } from "node:net";
+import { hostname } from "node:os";
+
+const HOSTS = [__HOSTS__];
+const PORT = __PORT__;
+const CONNECT_TIMEOUT_MS = 500;
+const PROBE_INTERVAL_MS = 45_000;
+const EVENTS = [
+  "session_start",
+  "before_agent_start",
+  "agent_start",
+  "agent_settled",
+  "tool_execution_start",
+  "tool_execution_end",
+  "message_end",
+  "session_compact",
+  "session_shutdown",
+] as const;
+
+export default function (pi: ExtensionAPI) {
+  let preferred = 0;
+  let downUntil = 0;
+  const send = (name: string, data: unknown, ctx: any) => {
+    try {
+      if (Date.now() < downUntil) return;
+      const envelope = {
+        schema: "bitcat.agent-hook.v1",
+        source: "pi",
+        machine: hostname(),
+        payload: {
+          schema: "bitcat-pi-watch/1",
+          event: name,
+          session_id: ctx?.sessionManager?.getSessionId?.(),
+          cwd: ctx?.cwd,
+          data,
+        },
+      };
+      const body = JSON.stringify(envelope);
+      // pi 约束 factory 不得启动后台资源：每个事件一次性建连，发完即销毁。
+      const attempt = (i: number) => {
+        if (i >= HOSTS.length) {
+          downUntil = Date.now() + PROBE_INTERVAL_MS;
+          return;
+        }
+        const idx = (preferred + i) % HOSTS.length;
+        const socket = createConnection(PORT, HOSTS[idx]);
+        let settled = false;
+        const fail = () => {
+          if (settled) return;
+          settled = true;
+          socket.destroy();
+          attempt(i + 1);
+        };
+        socket.setTimeout(CONNECT_TIMEOUT_MS, fail);
+        socket.on("error", fail);
+        socket.on("connect", () => {
+          if (settled) return;
+          settled = true;
+          preferred = idx;
+          socket.end(body, () => socket.destroy());
+        });
+      };
+      attempt(0);
+    } catch {
+      // 只读观察：转发失败不影响 pi。
+    }
+  };
+  for (const name of EVENTS) {
+    pi.on(name as any, ((event: any, ctx: any) => {
+      send(name, event, ctx);
+    }) as any);
+  }
+}
+EOF
+  else
+    cat > "$tmp" <<'EOF'
+// bitcat-opencode-watch — Installed by BitCat. Read-only remote session watcher.
+// 协议: docs/research/pi-opencode-agent-watch-protocol.md
+// 与本地安装器（app/src/opencode_hooks.rs）同一事件集；远程版把目标换成 Windows 主机列表。
+import { createConnection } from "node:net";
+import { hostname } from "node:os";
+
+const HOSTS = [__HOSTS__];
+const PORT = __PORT__;
+const CONNECT_TIMEOUT_MS = 500;
+const PROBE_INTERVAL_MS = 45_000;
+const WATCH_EVENTS = new Set([
+  "session.created",
+  "session.updated",
+  "session.status",
+  "session.idle",
+  "session.error",
+  "session.deleted",
+  "session.compacted",
+  "message.part.updated",
+  "permission.asked",
+  "permission.replied",
+]);
+
+const directories = new Map();
+let preferred = 0;
+let downUntil = 0;
+
+function send(event, directory) {
+  try {
+    if (Date.now() < downUntil) return;
+    const envelope = {
+      schema: "bitcat.agent-hook.v1",
+      source: "opencode",
+      machine: hostname(),
+      payload: {
+        schema: "bitcat-opencode-watch/1",
+        event,
+        directory,
+      },
+    };
+    const body = JSON.stringify(envelope);
+    const attempt = (i) => {
+      if (i >= HOSTS.length) {
+        downUntil = Date.now() + PROBE_INTERVAL_MS;
+        return;
+      }
+      const idx = (preferred + i) % HOSTS.length;
+      const socket = createConnection(PORT, HOSTS[idx]);
+      let settled = false;
+      const fail = () => {
+        if (settled) return;
+        settled = true;
+        socket.destroy();
+        attempt(i + 1);
+      };
+      socket.setTimeout(CONNECT_TIMEOUT_MS, fail);
+      socket.on("error", fail);
+      socket.on("connect", () => {
+        if (settled) return;
+        settled = true;
+        preferred = idx;
+        socket.end(body, () => socket.destroy());
+      });
+    };
+    attempt(0);
+  } catch {
+    // 只读观察：转发失败不影响 opencode。
+  }
+}
+
+export const BitcatWatch = async ({ directory }) => {
+  return {
+    event: async ({ event }) => {
+      if (!event || !WATCH_EVENTS.has(event.type)) return;
+      const props = event.properties ?? {};
+      const sessionID = props.sessionID ?? props.sessionId;
+      if (!sessionID) return;
+      const infoDirectory = props.info?.directory;
+      if (infoDirectory) directories.set(sessionID, infoDirectory);
+      send(event, infoDirectory ?? directories.get(sessionID) ?? directory);
+    },
+    "tool.execute.before": async (input, output) => {
+      const dir = directories.get(input.sessionID) ?? directory;
+      send(
+        {
+          id: "bitcat-" + input.callID + "-before",
+          type: "tool.execute.before",
+          properties: {
+            sessionID: input.sessionID,
+            tool: input.tool,
+            args: output?.args,
+          },
+        },
+        dir,
+      );
+      return output;
+    },
+    "tool.execute.after": async (input) => {
+      const dir = directories.get(input.sessionID) ?? directory;
+      send(
+        {
+          id: "bitcat-" + input.callID + "-after",
+          type: "tool.execute.after",
+          properties: {
+            sessionID: input.sessionID,
+            tool: input.tool,
+            args: input.args,
+          },
+        },
+        dir,
+      );
+    },
+  };
+};
+EOF
+  fi
+  sed -e "s/__HOSTS__/${hosts_js}/" -e "s/__PORT__/${PORT}/" "$tmp" > "${tmp}.out"
+  mv -f "${tmp}.out" "$target"
+  rm -f "$tmp"
+}
+
+install_pi() {
+  if [ -n "${PI_CODING_AGENT_DIR:-}" ]; then
+    agent_dir="$PI_CODING_AGENT_DIR"
+  elif [ -d "${HOME}/.pi" ]; then
+    agent_dir="${HOME}/.pi/agent"
+  else
+    echo "skip pi: ~/.pi not found"
+    return 0
+  fi
+  target="${agent_dir}/extensions/bitcat-watch.ts"
+  mkdir -p "$(dirname "$target")"
+  write_watcher "$target" "pi"
+  echo "installed pi remote watcher: $target"
+}
+
+install_opencode() {
+  config_dir="${XDG_CONFIG_HOME:-${HOME}/.config}/opencode"
+  [ -d "$config_dir" ] || {
+    echo "skip opencode: $config_dir not found"
+    return 0
+  }
+  target="${config_dir}/plugins/bitcat-watch.js"
+  mkdir -p "$(dirname "$target")"
+  write_watcher "$target" "opencode"
+  echo "installed opencode remote watcher: $target"
+}
+
 uninstall_all() {
   if [ -f "${HOME}/.claude/settings.json" ] && command -v python3 >/dev/null 2>&1; then
     SETTINGS="${HOME}/.claude/settings.json" MARKER="$MARKER" KNOWN_MARKERS="$KNOWN_MARKERS" python3 - <<'PY'
@@ -449,7 +716,9 @@ import json, os
 path = os.environ["SETTINGS"]
 marker = os.environ["MARKER"]
 known_markers = {m for m in os.environ.get("KNOWN_MARKERS", marker).split(",") if m}
-old_sender_fragment = ".ai-pad/hooks/sender.sh"
+# 旧版安装器写过不带 marker 的 hook：命令指向 BitCat 自己的 sender 即视为可清理，
+# 否则重装会在同一事件里追加第二份 hook。
+old_sender_fragments = (".ai-pad/hooks/sender.sh", ".bitcat/hooks/sender.sh")
 with open(path, "r", encoding="utf-8") as f:
     root = json.load(f)
 hooks = root.get("hooks", {})
@@ -460,7 +729,7 @@ def is_stale_hook(value):
     return (
         value.get("bitcat_marker") in known_markers
         or value.get("ai_pad_marker") in known_markers
-        or (isinstance(command, str) and old_sender_fragment in command)
+        or (isinstance(command, str) and any(f in command for f in old_sender_fragments))
     )
 for event, groups in list(hooks.items()):
     if not isinstance(groups, list):
@@ -492,6 +761,11 @@ PY
     ' "${HOME}/.codex/config.toml" > "$tmp"
     mv "$tmp" "${HOME}/.codex/config.toml"
   fi
+  for watcher in "${PI_CODING_AGENT_DIR:-${HOME}/.pi/agent}/extensions/bitcat-watch.ts" "${XDG_CONFIG_HOME:-${HOME}/.config}/opencode/plugins/bitcat-watch.js"; do
+    if [ -f "$watcher" ] && head -1 "$watcher" | grep -Eq "bitcat-(pi|opencode)-watch"; then
+      rm -f "$watcher"
+    fi
+  done
   rm -f "$SENDER"
   echo "removed BitCat remote hooks"
 }
@@ -504,6 +778,10 @@ send_self_test() {
       test_source="codex"
     elif [ -d "${HOME}/.claude" ]; then
       test_source="claude_code"
+    elif [ -d "${HOME}/.pi" ]; then
+      test_source="pi"
+    elif [ -d "${XDG_CONFIG_HOME:-${HOME}/.config}/opencode" ]; then
+      test_source="opencode"
     else
       test_source="codex"
     fi
@@ -515,21 +793,49 @@ import json, os
 source = os.environ.get("BITCAT_SOURCE", "codex")
 machine = os.environ.get("MACHINE", "remote")
 cwd = os.environ.get("CWD", "")
+sid = "bitcat-remote-self-test-" + machine
+# 自测用「收尾」事件，让卡片落到 Done，而不是永久停在 working 占位。
+if source == "pi":
+    payload = {
+        "schema": "bitcat-pi-watch/1",
+        "event": "agent_settled",
+        "session_id": sid,
+        "cwd": cwd,
+        "data": {"type": "agent_settled"},
+    }
+elif source == "opencode":
+    payload = {
+        "schema": "bitcat-opencode-watch/1",
+        "event": {
+            "id": "bitcat-self-test",
+            "type": "session.idle",
+            "properties": {"sessionID": sid},
+        },
+        "directory": cwd,
+    }
+else:
+    payload = {
+        "session_id": sid,
+        "hook_event_name": "Stop",
+        "cwd": cwd,
+        "last_assistant_message": "BitCat remote hook self-test",
+    }
 print(json.dumps({
   "schema": "bitcat.agent-hook.v1",
   "source": source,
   "machine": machine,
-  "payload": {
-    "session_id": "bitcat-remote-self-test-" + machine,
-    "hook_event_name": "UserPromptSubmit",
-    "cwd": cwd,
-    "prompt": "BitCat remote hook self-test"
-  }
+  "payload": payload,
 }, separators=(",", ":")))
 PY
 )"
   else
-    envelope="$(printf '{"schema":"bitcat.agent-hook.v1","source":"%s","machine":"%s","payload":{"session_id":"bitcat-remote-self-test-%s","hook_event_name":"UserPromptSubmit","cwd":"%s","prompt":"BitCat remote hook self-test"}}' "$test_source" "$MACHINE" "$MACHINE" "$cwd")"
+    case "$test_source" in
+      pi|opencode)
+        echo "remote self-test: skipped, python3 is required to build the $test_source payload" >&2
+        return 0
+        ;;
+    esac
+    envelope="$(printf '{"schema":"bitcat.agent-hook.v1","source":"%s","machine":"%s","payload":{"session_id":"bitcat-remote-self-test-%s","hook_event_name":"Stop","cwd":"%s","last_assistant_message":"BitCat remote hook self-test"}}' "$test_source" "$MACHINE" "$MACHINE" "$cwd")"
   fi
   [ -n "$envelope" ] || {
     echo "remote self-test: skipped, could not build payload" >&2
@@ -559,13 +865,19 @@ if [ "$UNINSTALL" = "1" ]; then
   exit 0
 fi
 
-write_sender
+case "$SOURCE" in
+  claude_code|codex|all) write_sender ;;
+esac
 case "$SOURCE" in
   claude_code) install_claude ;;
   codex) install_codex ;;
+  pi) install_pi ;;
+  opencode) install_opencode ;;
   all)
     install_claude
     install_codex
+    install_pi
+    install_opencode
     ;;
 esac
 

@@ -306,14 +306,14 @@
             <div class="pet-selection-layout">
               <figure class="pet-stage">
                 <button id="pet-preview-play" class="pet-preview-play" type="button" aria-label="拨弄小猫，切换预览动作" aria-describedby="pet-preview-hint" disabled><canvas id="pet-large-preview" width="192" height="192" aria-hidden="true"></canvas></button>
-                <figcaption id="pet-preview-name">默认</figcaption>
+                <figcaption id="pet-preview-name">狸花猫</figcaption>
                 <span id="pet-preview-state" class="pet-preview-state" role="status" aria-live="polite">正在加载</span>
                 <span id="pet-preview-hint">点按换动作，拖起后松开放下</span>
               </figure>
             <div class="pet-asset-field">
               <div id="a-pet-asset-picker" class="pet-asset-picker" role="listbox" aria-label="选择猫咪"></div>
-              <input id="a-pet-asset" class="hidden" type="text" placeholder="/__fixtures__/pets/cat-tabby" spellcheck="false" />
-              <small>选择后预览，保存后出现在桌面。像素猫为试用画风，选“默认”可恢复原版。</small>
+              <input id="a-pet-asset" class="hidden" type="text" placeholder="/__fixtures__/pets/cat-pixel-tabby" spellcheck="false" />
+              <small>选择后预览，保存后出现在桌面。仅展示像素猫，也可填写自定义地址。</small>
             </div>
             </div>
             <div class="settings-card compact embedded">
@@ -335,7 +335,7 @@
           <div class="section-panel">
             <div class="section-head">
               <div>
-                <h3>陪伴时长</h3>
+                <h3>陪伴统计</h3>
               </div>
             </div>
             <div class="settings-card compact embedded">
@@ -461,7 +461,7 @@
               </details>
             <div class="setting-row switch-row">
               <div class="setting-copy">
-                <label for="a-music-enabled">音乐模式</label>
+                <label for="a-music-enabled">音乐舞动</label>
                 <span>允许跟随系统音乐舞动</span>
               </div>
               <input id="a-music-enabled" type="checkbox" />
@@ -538,15 +538,15 @@
             </div>
           </div>
 
-          <div class="expert-subnav" role="tablist">
-            <button class="expert-subnav-item active" data-expert="prompts" type="button">提示词</button>
-            <button class="expert-subnav-item" data-expert="agent-watch" type="button">编程助手看管</button>
-            <button class="expert-subnav-item" data-expert="actions" type="button">按键与动作</button>
-            <button class="expert-subnav-item" data-expert="permissions" type="button">权限明细</button>
-            <button class="expert-subnav-item" data-expert="diagnostics" type="button">诊断与日志</button>
+          <div class="expert-subnav" role="tablist" aria-label="专家模式功能">
+            <button id="expert-tab-prompts" class="expert-subnav-item active" data-expert="prompts" type="button" role="tab" aria-selected="true" aria-controls="expert-panel-prompts" tabindex="0">提示词</button>
+            <button id="expert-tab-agent-watch" class="expert-subnav-item" data-expert="agent-watch" type="button" role="tab" aria-selected="false" aria-controls="expert-panel-agent-watch" tabindex="-1">编程助手看管</button>
+            <button id="expert-tab-actions" class="expert-subnav-item" data-expert="actions" type="button" role="tab" aria-selected="false" aria-controls="expert-panel-actions" tabindex="-1">按键与动作</button>
+            <button id="expert-tab-permissions" class="expert-subnav-item" data-expert="permissions" type="button" role="tab" aria-selected="false" aria-controls="expert-panel-permissions" tabindex="-1">权限明细</button>
+            <button id="expert-tab-diagnostics" class="expert-subnav-item" data-expert="diagnostics" type="button" role="tab" aria-selected="false" aria-controls="expert-panel-diagnostics" tabindex="-1">诊断与日志</button>
           </div>
 
-          <div class="expert-page" data-expert-pane="prompts">
+          <div id="expert-panel-prompts" class="expert-page" data-expert-pane="prompts" role="tabpanel" aria-labelledby="expert-tab-prompts" tabindex="0">
             <p class="hint">留空使用内置默认值；保存前会自动备份当前版本</p>
 
             <div class="section-panel">
@@ -631,7 +631,7 @@
             </details>
           </div>
 
-          <div class="expert-page hidden" data-expert-pane="agent-watch">
+          <div id="expert-panel-agent-watch" class="expert-page hidden" data-expert-pane="agent-watch" role="tabpanel" aria-labelledby="expert-tab-agent-watch" tabindex="0">
             <div class="section-panel">
               <div class="section-head">
                 <div>
@@ -771,7 +771,7 @@
             </details>
           </div>
 
-          <div class="expert-page hidden" data-expert-pane="actions">
+          <div id="expert-panel-actions" class="expert-page hidden" data-expert-pane="actions" role="tabpanel" aria-labelledby="expert-tab-actions" tabindex="0">
             <p class="hint">热键与动作改动重启后生效</p>
 
             <div class="section-panel">
@@ -824,7 +824,7 @@
             </div>
           </div>
 
-          <div class="expert-page hidden" data-expert-pane="permissions">
+          <div id="expert-panel-permissions" class="expert-page hidden" data-expert-pane="permissions" role="tabpanel" aria-labelledby="expert-tab-permissions" tabindex="0">
             <div class="section-panel permission-gate-panel">
               <div class="section-head">
                 <div>
@@ -989,7 +989,7 @@
             </div>
           </div>
 
-          <div class="expert-page hidden" data-expert-pane="diagnostics">
+          <div id="expert-panel-diagnostics" class="expert-page hidden" data-expert-pane="diagnostics" role="tabpanel" aria-labelledby="expert-tab-diagnostics" tabindex="0">
             <div class="section-panel">
               <div class="section-head">
                 <div>
@@ -1076,7 +1076,7 @@
     </footer>
 
     <!-- D1 三步信任向导：首次启动时全屏覆盖，完成前每次启动都会回来 -->
-    <div id="onboarding-wizard" class="onboarding-wizard hidden" role="dialog" aria-modal="true" aria-label="第一次见面">
+    <div id="onboarding-wizard" class="onboarding-wizard hidden" role="dialog" aria-modal="true" aria-label="第一次见面" aria-hidden="true" tabindex="-1">
       <div class="wizard-card">
         <div class="wizard-progress" aria-hidden="true"><span data-dot="1"></span><span data-dot="2"></span><span data-dot="3"></span></div>
 
@@ -1141,7 +1141,7 @@
 
     <div id="confirm-layer" class="confirm-layer hidden" aria-hidden="true">
       <div class="confirm-island" role="dialog" aria-modal="true" aria-labelledby="confirm-title" aria-describedby="confirm-message">
-        <span class="confirm-dot" aria-hidden="true"></span>
+        <span id="confirm-dot" class="confirm-dot" aria-hidden="true">!</span>
         <div class="confirm-copy">
           <strong id="confirm-title">确认操作</strong>
           <span id="confirm-message"></span>
@@ -1155,6 +1155,7 @@
   </div>
   <script src="/js/agent_sources.js"></script>
   <script src="/js/agent_icons.js"></script>
+  <script src="/js/ui_state.js"></script>
   <script src="/js/settings.js"></script>
 </body>
 </html>

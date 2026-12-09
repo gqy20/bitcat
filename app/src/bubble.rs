@@ -68,14 +68,6 @@ impl RectI {
             h: (self.h - margin * 2).max(1),
         }
     }
-
-    #[cfg(test)]
-    fn intersects(self, other: Self) -> bool {
-        self.x < other.right()
-            && self.right() > other.x
-            && self.y < other.bottom()
-            && self.bottom() > other.y
-    }
 }
 
 /// 气泡放置结果：位置、高度、箭头偏移、是否在宠物上方。
@@ -130,12 +122,11 @@ fn compute_bubble_placement(
     let fits_above = desired_h <= space_above;
     let fits_below = desired_h <= space_below;
 
-    let (above_pet, available_h) = if fits_above || (!fits_below && space_above >= space_below) {
-        (true, space_above)
-    } else {
-        (false, space_below)
-    };
-    let h = desired_h.min(available_h.max(1));
+    let above_pet = fits_above || (!fits_below && space_above >= space_below);
+    // 前端已经根据内容请求窗口高度，Rust 只负责屏幕安全区内定位，不再按宠物
+    // 一侧的剩余空间裁窗。否则聊天输入框会落到背景外，且 cmd_enter_chat 与
+    // resize 的时序竞态会让窗口反复在完整/裁短之间跳动。
+    let h = desired_h;
     let raw_y = if above_pet {
         pet.y - pet_gap - h
     } else {
@@ -1098,7 +1089,7 @@ mod tests {
     }
 
     #[test]
-    fn test_bubble_placement_clamps_bottom_for_tall_bubble() {
+    fn test_bubble_placement_clamps_to_screen_for_oversized_bubble() {
         let placement = compute_bubble_placement(
             RectI {
                 x: 0,
@@ -1113,38 +1104,17 @@ mod tests {
                 h: 128,
             },
             420,
-            680,
+            1000,
             1.25,
         );
 
-        assert!(placement.y >= 15);
-        let pet = RectI {
-            x: 700,
-            y: 200,
-            w: 128,
-            h: 128,
-        };
-        let bubble = RectI {
-            x: placement.x,
-            y: placement.y,
-            w: 420,
-            h: placement.h,
-        };
-
-        assert!(placement.h < 680);
+        assert_eq!(placement.h, 930);
         assert!(placement.y >= 15);
         assert!(placement.y + placement.h <= 960 - 15);
-        assert!(!bubble.intersects(pet));
     }
 
     #[test]
-    fn test_bubble_placement_avoids_pet_when_both_sides_are_tight() {
-        let pet = RectI {
-            x: 700,
-            y: 400,
-            w: 128,
-            h: 128,
-        };
+    fn test_bubble_placement_preserves_height_when_both_sides_are_tight() {
         let placement = compute_bubble_placement(
             RectI {
                 x: 0,
@@ -1152,20 +1122,45 @@ mod tests {
                 w: 1536,
                 h: 960,
             },
-            pet,
+            RectI {
+                x: 700,
+                y: 400,
+                w: 128,
+                h: 128,
+            },
             420,
             680,
             1.25,
         );
-        let bubble = RectI {
-            x: placement.x,
-            y: placement.y,
-            w: 420,
-            h: placement.h,
-        };
 
-        assert!(placement.h < 680);
-        assert!(!bubble.intersects(pet));
+        assert_eq!(placement.h, 680);
+        assert!(placement.y >= 15);
+        assert!(placement.y + placement.h <= 960 - 15);
+    }
+
+    #[test]
+    fn test_bubble_placement_preserves_chat_height_when_pet_is_centered() {
+        let placement = compute_bubble_placement(
+            RectI {
+                x: 0,
+                y: 0,
+                w: 1536,
+                h: 960,
+            },
+            RectI {
+                x: 700,
+                y: 400,
+                w: 128,
+                h: 128,
+            },
+            400,
+            440,
+            1.0,
+        );
+
+        assert_eq!(placement.h, 440);
+        assert!(placement.y >= 12);
+        assert!(placement.y + placement.h <= 960 - 12);
     }
 
     #[test]

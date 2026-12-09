@@ -16,8 +16,8 @@ make test           # 完整 workspace（core + app，app 首次编译较慢）
 make nextest        # 同 make test
 
 # 前端测试（Vitest + jsdom）
-cd app/frontend && npx vitest run     # 运行全部前端测试
-cd app/frontend && npx vitest         # 监听模式
+cd app/frontend && pnpm vitest run     # 运行全部前端测试
+cd app/frontend && pnpm vitest         # 监听模式
 
 # Arena 3D 角色资源（Blender 固定安装在 D:/tools）
 & "D:\tools\Blender\Blender_5.1\blender.exe" --background --python app/frontend/scripts/generate_arena_glb.py -- --out-dir app/frontend/assets/arena --variant all
@@ -133,7 +133,7 @@ Invoke-WebRequest -Uri "http://127.0.0.1:$port/settings.html" -UseBasicParsing -
 
 ## 架构
 
-Rust workspace（`core` + `app` + `xtask`），Tauri 2.0 多窗口桌面应用。无 npm 打包，前端是纯静态 HTML/JS/CSS。
+Rust workspace（`core` + `app` + `xtask`），Tauri 2.0 多窗口桌面应用。无前端打包器，pnpm 仅管理测试/工具依赖；前端是纯静态 HTML/JS/CSS。
 
 ### Workspace 结构
 
@@ -169,7 +169,7 @@ SDL2 手柄输入 → gamepad_loop() [80ms tick, lib.rs]
 
 - **pet** — 128×128 透明窗口，Canvas 像素精灵动画
 - **bubble** — 动态高度透明窗口，AI 流式文本渲染。前端可拖拽调整，Rust follower 会跟随宠物定位
-- **panel** — 默认 480×360 玻璃面板，2×2 网格，方向键导航，布局来自 `config/panel_action.yml`
+- **panel** — 默认 360×290 紧凑玻璃面板，主视图 1 个主推游戏 + 1 个游戏库入口，方向键导航，布局来自 `config/panel_action.yml`
 - **voice** — 280×40 录音条，textarea 接收 IME 注入（预创建在屏幕外）
 - **settings** — 1040×720 设置窗口，覆盖层配置、记忆/提醒审查、用量统计和 Agent Watch 管理
 - **game** — 透明置顶小游戏窗口，支持 Snake / Memory / Catch / Battle / Gomoku / Arena / Beads / Invasion
@@ -253,7 +253,7 @@ AI Agent 通过 `create_reminder` / `list_reminders` / `cancel_reminder` Tool �
 
 ## 产品与用户界面规范
 
-**任何用户可见的改动（窗口界面、设置项、文案、通知、默认值、入口数量）必须先读 [docs/product/design-spec.md](docs/product/design-spec.md)**——那是验收标准；判断基准（为什么）见 [docs/roadmap.md](docs/roadmap.md) 的「产品视角」节。硬规则摘要：
+**任何用户可见的改动（窗口界面、设置项、文案、通知、默认值、入口数量）必须先读 [docs/product/design-spec.md](docs/product/design-spec.md)**——那是验收标准；判断基准（为什么）见 [docs/roadmap.md](docs/roadmap.md) 的「产品视角」节。前端 token、组件配方与实现规则见 [docs/DESIGN.md](docs/DESIGN.md)。硬规则摘要：
 
 - **三时刻模型**：陪伴(~95%)/互动/照料(<1% 但决定信任与留存)；改动先声明属于哪个时刻。照料时刻围绕四个疑问组织：它在偷看屏幕吗 / 记住了我什么 / 花了多少钱 / 刚才干了什么。
 - **设置页已落地 4+1 信息架构（F1，2026-09-09）**：四个疑问分区 + 折叠专家模式，用户区控件 ≤20 且 zero-sum（加一个必须移除一个）；新设置项一律归入对应疑问分区或专家模式。
