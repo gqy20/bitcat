@@ -1,9 +1,9 @@
 //! AI 工具调用安全策略钩子
 //!
-//! 拦截 Agent 的 shell 工具调用，通过黑名单模式阻止危险命令（rm -rf、format、shutdown 等）。
-//! 非 shell 工具直接放行。作为 rig AgentHook 注册到 Agent 流水线中。
+//! 在工具执行前读取权限设置，并检查 shell 调用的危险操作规则。
+//! 通过 rig 的派发钩子阻止未授权调用，并把原因作为工具结果交给模型。
 
-use rig::agent::hook::{AgentHook, HookContext, ToolCall, ToolCallAction};
+use rig::agent::hook::{AgentHook, DispatchAction, DispatchEvent, HookContext};
 use tracing::{info, warn};
 
 use crate::logging::log_preview;
@@ -19,38 +19,38 @@ pub const PERMISSION_DISABLED_REASON: &str =
 pub struct PermissionHook;
 
 impl AgentHook for PermissionHook {
-    async fn on_tool_call(&self, _ctx: &HookContext, event: ToolCall<'_>) -> ToolCallAction {
-        let tool_name = event.tool_name;
-        let args = event.args;
-        let cmd_lower = args.to_lowercase();
+    async fn on_dispatch(&self, _ctx: &HookContext, event: DispatchEvent<'_>) -> DispatchAction {
+        let (Some(tool_name), Some(args)) = (event.tool_name(), event.tool_args()) else {
+            return DispatchAction::Proceed;
+        };
 
         if let Some(reason) = disabled_by_settings(tool_name) {
             warn!(tool = %tool_name, reason = %reason, "tool call blocked by permission settings");
-            return ToolCallAction::Skip(reason);
+            return DispatchAction::skip(reason);
         }
 
         match tool_name {
             "shell" => {
                 let command_preview = log_preview(args, 120);
-                if is_dangerous_command(&cmd_lower) {
+                if is_dangerous_command(args) {
                     warn!(
                         command_chars = args.chars().count(),
                         command_preview = %command_preview,
                         "tool call blocked by policy"
                     );
-                    ToolCallAction::Skip(POLICY_BLOCK_REASON.into())
+                    DispatchAction::skip(POLICY_BLOCK_REASON)
                 } else {
                     info!(
                         command_chars = args.chars().count(),
                         command_preview = %command_preview,
                         "shell tool call allowed"
                     );
-                    ToolCallAction::Run
+                    DispatchAction::Proceed
                 }
             }
             _ => {
                 info!(tool = %tool_name, "非 shell 工具调用放行");
-                ToolCallAction::Run
+                DispatchAction::Proceed
             }
         }
     }

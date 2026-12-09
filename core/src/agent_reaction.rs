@@ -9,8 +9,8 @@ use crate::pet_event::PetMood;
 use crate::token_tracker::{
     TokenCategory, TokenRecord, TokenUsage, new_session_id, record_token_usage,
 };
-use rig::client::AgentClientExt;
-use rig::providers::anthropic;
+use rig::extractor::ExtractorBuilder;
+use rig::providers::anthropic::AnthropicConfig;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use tracing::{debug, warn};
@@ -192,20 +192,16 @@ pub async fn extract_agent_reaction(
     ai_reply: &str,
     tool_events: &[String],
 ) -> Result<AgentReaction, String> {
-    let http_client = rig::http_client::ReqwestClient::builder()
+    let http_client = rig::rig_reqwest::reqwest::Client::builder()
         .no_proxy()
         .build()
         .map_err(|e| format!("failed to create HTTP client: {e}"))?;
-    let client = anthropic::Client::builder()
-        .api_key(&ai_config.api_key)
-        .base_url(&ai_config.base_url)
-        .http_client(http_client)
-        .build()
-        .map_err(|e| format!("failed to create Anthropic reaction client: {e}"))?;
-
-    let extractor = client
-        .extractor::<AgentReaction>(ai_config.model.as_str())
-        .preamble(REACTION_PREAMBLE)
+    let model = AnthropicConfig::new(ai_config.api_key.as_str())
+        .with_base_url(&ai_config.base_url)
+        .connect(rig::http_client::ReqwestClient::from(http_client))
+        .completion(ai_config.model.as_str());
+    let extractor = ExtractorBuilder::<AgentReaction>::new(model)
+        .append_preamble(REACTION_PREAMBLE)
         .max_tokens(1024)
         .retries(1)
         .build();
@@ -221,11 +217,11 @@ pub async fn extract_agent_reaction(
 
     let start = std::time::Instant::now();
     let response = extractor
-        .extract_with_usage(input)
+        .extract(input)
         .await
         .map_err(|e| format!("failed to extract AgentReaction: {e}"))?;
     let elapsed = start.elapsed();
-    let reaction = response.data.sanitized(ai_reply);
+    let reaction = response.output.sanitized(ai_reply);
     debug!(
         mood = ?reaction.mood,
         memory_candidates = reaction.memory_candidates.len(),

@@ -12,8 +12,8 @@ use crate::ai_config::AiConfig;
 use crate::token_tracker::{
     TokenCategory, TokenRecord, TokenUsage, new_session_id, record_token_usage,
 };
-use rig::client::AgentClientExt;
-use rig::providers::anthropic;
+use rig::extractor::ExtractorBuilder;
+use rig::providers::anthropic::AnthropicConfig;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -311,33 +311,30 @@ pub async fn generate_summary(
         "开始生成屏幕摘要"
     );
 
-    let http_client = rig::http_client::ReqwestClient::builder()
+    let http_client = rig::rig_reqwest::reqwest::Client::builder()
         .no_proxy()
         .build()
         .map_err(|e| format!("创建摘要 HTTP 客户端失败: {e}"))?;
-    let client = anthropic::Client::builder()
-        .api_key(&ai_config.api_key)
-        .base_url(&ai_config.base_url)
-        .http_client(http_client)
-        .build()
-        .map_err(|e| format!("创建 Anthropic 摘要 Client 失败: {e}"))?;
-    let extractor = client
-        .extractor::<StructuredSummary>(ai_config.model.as_str())
-        .preamble(&config.prompt)
+    let model = AnthropicConfig::new(ai_config.api_key.as_str())
+        .with_base_url(&ai_config.base_url)
+        .connect(rig::http_client::ReqwestClient::from(http_client))
+        .completion(ai_config.model.as_str());
+    let extractor = ExtractorBuilder::<StructuredSummary>::new(model)
+        .append_preamble(&config.prompt)
         .max_tokens(1024)
         .retries(1)
         .build();
 
     let start = std::time::Instant::now();
     let response = extractor
-        .extract_with_usage(format!("以下是截图观察记录：\n{user_content}"))
+        .extract(format!("以下是截图观察记录：\n{user_content}"))
         .await
         .map_err(|e| format!("生成结构化屏幕摘要失败: {e}"))?;
 
     let elapsed = start.elapsed();
     info!(
         elapsed_ms = elapsed.as_millis(),
-        activities = response.data.activities.len(),
+        activities = response.output.activities.len(),
         "屏幕摘要生成完成"
     );
 
@@ -351,7 +348,7 @@ pub async fn generate_summary(
         .with_elapsed_ms(elapsed.as_millis() as u64),
     );
 
-    Ok(response.data)
+    Ok(response.output)
 }
 
 // ---- 测试 ----

@@ -95,7 +95,7 @@ Rust workspace（`core` + `app` + `xtask`），Tauri 2.0 多窗口桌面应用�
 
 | Crate | 职责 | 关键依赖 |
 |-------|------|----------|
-| **core**（`bitcat-core`） | 纯逻辑，零 UI 依赖，可独立单测 | rig 0.42 facade(AI), serde_yaml, windows-sys |
+| **core**（`bitcat-core`） | 纯逻辑，零 UI 依赖，可独立单测 | rig 0.47 facade(AI), serde_yaml, windows-sys |
 | **app**（`bitcat-app`） | Tauri 2.0 壳：窗口管理、手柄循环、IPC、托盘 | tauri 2, sdl2(bundled + static-link), tokio |
 | **xtask** | 仓库维护工具：portable zip 打包等项目级命令 | zip |
 
@@ -163,7 +163,7 @@ app 层通过 `SharedPetEventBus` 统一发送 `pet-event`，集中处理去重�
 
 AI 连接字段优先级：`~/.bitcat/app_settings.json` 覆盖层 > exe 同目录 `.env` > `~/.claude/settings.json` > 进程环境变量 > 默认值，各字段独立回退。GLM 型号继承的尾部 `[1m]` 只在请求时移除，不改写来源文件或其他模型名。当前通过 rig `AgentBuilder` 注册 16 个内置 Tool：`launch_program` / `shell` / `read_file` / `get_time` / `recent_screenshots` / `search_memory` / `remember` / `create_reminder` / `list_reminders` / `cancel_reminder` / `send_hotkey` / `read_clipboard` / `force_foreground` / `perform_dance` / `play_dance` / `start_game`。`max_tokens` 默认 256K。
 
-主对话使用 `stream_prompt().max_turns(MAX_AGENT_TURNS)`。`PetAgent::chat_stream()` 将 rig 的 `MultiTurnStreamItem` 拆成三类 app 可消费事件：`Text` 流式写入 bubble；`Tool` 携带 `ToolRuntimeEvent` 表达 planned / blocked / finished / failed；`Status` 从文本 delta 和 tool-call item 派生 `AiWriting` / `ToolPreparing`。`PermissionHook` 同时检查六类操作工具的用户授权与危险 shell 命令，通过 rig 0.42 事件化 `AgentHook` 的 `ToolCallAction::Skip` 返回可解释结果。
+主对话使用 `prompt(...).max_turns(MAX_AGENT_TURNS).stream()`。`PetAgent::chat_stream()` 将 rig 的 `MultiTurnStreamItem` 拆成三类 app 可消费事件：`Text` 流式写入 bubble；`Tool` 携带 `ToolRuntimeEvent` 表达 planned / blocked / finished / failed；`Status` 从文本 delta 和 tool-call item 派生 `AiWriting` / `ToolPreparing`。`PermissionHook` 同时检查六类操作工具的用户授权与危险 shell 命令，在 rig `AgentHook::on_dispatch` 中通过 `DispatchAction::skip` 把拦截原因返回给模型。
 
 正文完成先同步保存短期上下文，再交给 `chat_reaction` 的单一有界后台 worker 用 rig `Extractor<AgentReaction>` 提取最终 `PetMood`、可选 speech 和 `memory_candidates`，不等待提取就可执行下一句。提取超时 8 秒，失败 fallback 到 `Idle`；新请求已接收、请求被停止或距正文完成超过 10 秒时不再发布旧反应。自动画像聚合也由该 worker 空闲时运行，`aggregation_interval_min` 单位为分钟，0 关闭；失败按同一间隔冷却重试。
 

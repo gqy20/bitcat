@@ -8,10 +8,10 @@
 //! 并调用本模块的 [`analyze_screenshot`] 完成 API 交互，结果经
 //! [`screen_summary`](crate::screen_summary) 聚合后注入 AI prompt 上下文。
 
-use rig::client::AgentClientExt;
 use rig::completion::Message;
+use rig::extractor::ExtractorBuilder;
 use rig::message::{ImageDetail, ImageMediaType, UserContent};
-use rig::providers::anthropic;
+use rig::providers::anthropic::AnthropicConfig;
 use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize};
 
@@ -274,19 +274,16 @@ pub async fn analyze_screenshot(
         "视觉分析请求"
     );
 
-    let http_client = rig::http_client::ReqwestClient::builder()
+    let http_client = rig::rig_reqwest::reqwest::Client::builder()
         .no_proxy()
         .build()
         .map_err(|e| format!("创建视觉 HTTP 客户端失败: {e}"))?;
-    let client = anthropic::Client::builder()
-        .api_key(&config.api_key)
-        .base_url(&config.base_url)
-        .http_client(http_client)
-        .build()
-        .map_err(|e| format!("创建 Anthropic 视觉 Client 失败: {e}"))?;
-    let extractor = client
-        .extractor::<VisionAnalysis>(model)
-        .preamble(&prompt)
+    let completion = AnthropicConfig::new(config.api_key.as_str())
+        .with_base_url(&config.base_url)
+        .connect(rig::http_client::ReqwestClient::from(http_client))
+        .completion(model);
+    let extractor = ExtractorBuilder::<VisionAnalysis>::new(completion)
+        .append_preamble(&prompt)
         .max_tokens(vision_config.vision_max_tokens.unwrap_or(1024) as u64)
         .retries(1)
         .build();
@@ -304,12 +301,12 @@ pub async fn analyze_screenshot(
 
     let start = std::time::Instant::now();
     let response = extractor
-        .extract_with_usage(message)
+        .extract(message)
         .await
         .map_err(|e| format!("生成结构化视觉分析失败: {e}"))?;
     let elapsed = start.elapsed();
 
-    let analysis = response.data.normalized();
+    let analysis = response.output.normalized();
 
     info!(
         elapsed_ms = elapsed.as_millis(),

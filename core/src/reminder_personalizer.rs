@@ -11,8 +11,8 @@ use crate::reminder::{ReminderRecord, ReminderSchedule};
 use crate::token_tracker::{
     TokenCategory, TokenRecord, TokenUsage, new_session_id, record_token_usage,
 };
-use rig::client::AgentClientExt;
-use rig::providers::anthropic;
+use rig::extractor::ExtractorBuilder;
+use rig::providers::anthropic::AnthropicConfig;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use tracing::debug;
@@ -74,20 +74,16 @@ pub async fn personalize_reminder_notification(
     ai_config: &AiConfig,
     reminder: &ReminderRecord,
 ) -> Result<ReminderNotificationCopy, String> {
-    let http_client = rig::http_client::ReqwestClient::builder()
+    let http_client = rig::rig_reqwest::reqwest::Client::builder()
         .no_proxy()
         .build()
         .map_err(|e| format!("创建 HTTP 客户端失败: {e}"))?;
-    let client = anthropic::Client::builder()
-        .api_key(&ai_config.api_key)
-        .base_url(&ai_config.base_url)
-        .http_client(http_client)
-        .build()
-        .map_err(|e| format!("创建 Anthropic reminder Client 失败: {e}"))?;
-
-    let extractor = client
-        .extractor::<ReminderNotificationCopy>(ai_config.model.as_str())
-        .preamble(&PromptsConfig::load().reminder_personalizer.preamble)
+    let model = AnthropicConfig::new(ai_config.api_key.as_str())
+        .with_base_url(&ai_config.base_url)
+        .connect(rig::http_client::ReqwestClient::from(http_client))
+        .completion(ai_config.model.as_str());
+    let extractor = ExtractorBuilder::<ReminderNotificationCopy>::new(model)
+        .append_preamble(&PromptsConfig::load().reminder_personalizer.preamble)
         .max_tokens(512)
         .retries(0)
         .build();
@@ -95,11 +91,11 @@ pub async fn personalize_reminder_notification(
     let input = reminder_copy_input(reminder);
     let start = std::time::Instant::now();
     let response = extractor
-        .extract_with_usage(input)
+        .extract(input)
         .await
         .map_err(|e| format!("生成提醒文案失败: {e}"))?;
     let elapsed = start.elapsed();
-    let copy = response.data.sanitized(reminder);
+    let copy = response.output.sanitized(reminder);
     debug!(
         reminder_id = %reminder.id,
         elapsed_ms = elapsed.as_millis(),
