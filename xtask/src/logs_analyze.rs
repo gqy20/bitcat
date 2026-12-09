@@ -84,7 +84,7 @@ fn read_bundle(zip_path: &Path) -> Result<Bundle> {
 
     for idx in 0..archive.len() {
         let mut entry = archive.by_index(idx)?;
-        let name = entry.name().to_string();
+        let name = entry.name()?.into_owned();
         let mut text = String::new();
         entry.read_to_string(&mut text)?;
         if name == "manifest.json" {
