@@ -174,7 +174,7 @@ AI 连接字段优先级：`~/.bitcat/app_settings.json` 覆盖层 > exe 同目�
 
 AI Agent 通过 `create_reminder` / `list_reminders` / `cancel_reminder` Tool 管理确定性的提醒任务。完成、稍后和删除由通知窗口与设置页提供，不暴露为 Agent Tool。提醒持久化到系统数据目录下的 `bitcat/reminders/reminders.json`（Windows 通常是 `%APPDATA%/bitcat/reminders/reminders.json`），格式是当前版本的 JSON 数组；不要在主路径里静默兼容旧格式、BOM 或半写入文件，解析失败应明确暴露并写入诊断日志。
 
-提醒写入使用临时文件 + 原子替换，Windows 下通过 `MoveFileExW(MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)` 刷盘替换。调度器每 5 秒扫描到期提醒，通过统一通知窗口弹出；通知窗口和设置页的完成、稍后、取消、删除操作都会更新 store，并 emit `reminders-updated` 让设置页刷新。`create_reminder` 工具创建失败时必须告诉模型“提醒没有创建成功”，避免 AI 口头承诺但本地没有任务。失败时交给模型的是一句可转述的原因（记录读不出来 / 存储写不进去 / 内容或时间没通过检查），不带系统错误码。
+提醒写入使用临时文件 + 原子替换，Windows 下通过 `MoveFileExW(MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)` 刷盘替换。调度器每 5 秒扫描到期提醒，通过统一通知窗口弹出；通知窗口和设置页的完成、稍后、取消、删除操作都会更新 store，并 emit `reminders-updated` 让设置页刷新。`create_reminder` 工具创建失败时必须告诉模型“提醒没有创建成功”，避免 AI 口头承诺但本地没有任务。存储失败时交给模型的是一句可转述的原因（记录读不出来 / 存储写不进去），不带系统错误码；参数校验失败时保留具体原因，让模型能改正参数或向用户确认。
 
 `list_reminders` 对同名提醒追加 `AMBIGUOUS` 标记和提示，要求模型先按时间让用户选择；`cancel_reminder` 的 `user_confirmed_multiple` 只有用户明确要求取消多条时才为 true，否则一次请求只取消一条。取消已结束的提醒不改 store 也不记事件。`delay_minutes` / `interval_minutes` 的 schema 要求数字，解析时也接受数字字符串，因为部分网关模型会发 `"15"`。智能体创建或取消提醒成功后都会 emit `reminders-updated`。
 

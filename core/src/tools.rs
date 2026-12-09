@@ -464,31 +464,60 @@ pub fn execute_create_reminder(args: &CreateReminderArgs) -> ToolResult {
             "Created reminder {}: {} at {}",
             reminder.id, reminder.title, reminder.next_fire_at
         )),
-        Err(e) => ToolResult::err(format!(
-            "Reminder was NOT created. Tell the user, in their language, that the reminder was not created because {} , and that they can try again later. Never say it was set.",
-            reminder_failure_summary(&e)
-        )),
+        Err(e) => ToolResult::err(reminder_failure_message(&e)),
     }
 }
 
-/// Group a storage or validation failure into one sentence that is safe to relay.
-fn reminder_failure_summary(error: &str) -> &'static str {
-    if error.contains("read reminders failed") || error.contains("parse reminders failed") {
-        "本机的提醒记录暂时读不出来"
+/// The tool result for a failed creation.
+///
+/// A validation message stays specific so the model can correct its arguments.
+/// A storage failure collapses to [`reminder_failure_summary`]: an OS error code
+/// neither helps the model nor belongs in the bubble.
+fn reminder_failure_message(error: &str) -> String {
+    match classify_reminder_failure(error) {
+        ReminderFailure::ReadStore | ReminderFailure::WriteStore => format!(
+            "Reminder was NOT created because {}. Tell the user, in their language, that the reminder was not created because of this and that they can try again later. Never say it was set.",
+            reminder_failure_summary(error)
+        ),
+        ReminderFailure::Validation => format!(
+            "Reminder was NOT created because {error}. Correct the arguments and retry only when the user's request already gives the answer; otherwise ask the user. Tell them, in their language, that the reminder is not set yet. Never say it was set."
+        ),
+    }
+}
+
+/// Where a reminder creation failed: the store, or the arguments.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReminderFailure {
+    ReadStore,
+    WriteStore,
+    Validation,
+}
+
+fn classify_reminder_failure(error: &str) -> ReminderFailure {
+    const READ_FAILURES: [&str; 2] = ["read reminders failed", "parse reminders failed"];
+    const WRITE_FAILURES: [&str; 6] = [
+        "reminder dir failed",
+        "write reminders failed",
+        "replace reminder file failed",
+        "temp reminder file failed",
+        "serialize reminders failed",
+        "reminder path has no parent",
+    ];
+    if READ_FAILURES.iter().any(|marker| error.contains(marker)) {
+        ReminderFailure::ReadStore
+    } else if WRITE_FAILURES.iter().any(|marker| error.contains(marker)) {
+        ReminderFailure::WriteStore
     } else {
-        const WRITE_FAILURES: [&str; 6] = [
-            "reminder dir failed",
-            "write reminders failed",
-            "replace reminder file failed",
-            "temp reminder file failed",
-            "serialize reminders failed",
-            "reminder path has no parent",
-        ];
-        if WRITE_FAILURES.iter().any(|marker| error.contains(marker)) {
-            "本机的提醒存储暂时写不进去"
-        } else {
-            "提醒的内容或时间没有通过检查"
-        }
+        ReminderFailure::Validation
+    }
+}
+
+/// One sentence about a failure that is safe to relay to the user.
+fn reminder_failure_summary(error: &str) -> &'static str {
+    match classify_reminder_failure(error) {
+        ReminderFailure::ReadStore => "本机的提醒记录暂时读不出来",
+        ReminderFailure::WriteStore => "本机的提醒存储暂时写不进去",
+        ReminderFailure::Validation => "提醒的内容或时间没有通过检查",
     }
 }
 
@@ -1240,6 +1269,23 @@ mod tests {
     fn reminder_failure_summary_hides_system_details(#[case] error: &str, #[case] expected: &str) {
         assert_eq!(reminder_failure_summary(error), expected);
         assert!(!expected.contains("os error"));
+    }
+
+    #[test]
+    fn validation_failures_keep_their_reason_for_the_model() {
+        let message = reminder_failure_message("time must be RFC3339 or YYYY-MM-DD HH:MM");
+        assert!(message.contains("YYYY-MM-DD HH:MM"));
+        assert!(message.contains("ask the user"));
+        assert!(!message.contains("try again later"));
+    }
+
+    #[test]
+    fn storage_failures_hide_system_details_from_the_model() {
+        let message = reminder_failure_message("create reminder dir failed: os error 183");
+        assert!(message.contains("本机的提醒存储暂时写不进去"));
+        assert!(message.contains("try again later"));
+        assert!(!message.contains("os error"));
+        assert!(!message.contains("ask the user"));
     }
 
     // ---- perform_dance 工具测试 ----

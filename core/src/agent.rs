@@ -2215,15 +2215,84 @@ mod tests {
         let body: Value = serde_json::from_slice(&requests[2].body).unwrap();
         let results = body["messages"].as_array().unwrap().last().unwrap()["content"].to_string();
         assert!(results.contains(crate::reminder::UNCONFIRMED_NEXT_CANCEL_REASON));
+        // A validation failure hands the model the exact reason, so a corrected call follows.
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(reply(
+                json!({"type":"tool_use","id":"toolu_bad_time","name":"create_reminder","input":{}}),
+                json!({"type":"input_json_delta","partial_json":
+                    json!({"title":"开会","schedule_kind":"once","at":"明天九点"}).to_string()}),
+                "tool_use",
+            ))
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(reply(
+                json!({"type":"tool_use","id":"toolu_good_time","name":"create_reminder","input":{}}),
+                json!({"type":"input_json_delta","partial_json":
+                    json!({"title":"开会","schedule_kind":"once","delay_minutes":15}).to_string()}),
+                "tool_use",
+            ))
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(reply(
+                json!({"type":"text","text":""}),
+                json!({"type":"text_delta","text":"已经设好了。"}),
+                "end_turn",
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let pet = PetAgent::from_config(AiConfig::new(
+            "test-key",
+            server.uri(),
+            Some("test-model".into()),
+            Some(256),
+        ))
+        .unwrap();
+        let mut phases = Vec::new();
+        let answer = pet
+            .chat_stream("提醒我开会", |evt| {
+                if let AgentStreamEvent::Tool { event } = evt {
+                    phases.push(event.phase);
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(answer, "已经设好了。");
+        assert_eq!(
+            phases,
+            [
+                ToolPhase::Planned,
+                ToolPhase::Failed,
+                ToolPhase::Planned,
+                ToolPhase::Finished
+            ]
+        );
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 3);
+        let body: Value = serde_json::from_slice(&requests[1].body).unwrap();
+        let feedback = body["messages"].as_array().unwrap().last().unwrap()["content"].to_string();
+        assert!(feedback.contains("YYYY-MM-DD HH:MM"));
+        assert!(feedback.contains("ask the user"));
+        assert!(!feedback.contains("try again later"));
         let audit = std::fs::read_to_string(reminder_events_path().unwrap()).unwrap();
         let events: Vec<Value> = audit
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
         for (kind, count) in [
-            ("created", 6),
+            ("created", 7),
             ("cancelled", 4),
-            ("create_failed", 1),
+            ("create_failed", 2),
             ("store_write_failed", 1),
         ] {
             assert_eq!(
