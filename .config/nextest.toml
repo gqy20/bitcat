@@ -24,6 +24,11 @@ serial-env = { max-threads = 1 }
 filter = 'test(/from_env/) + test(/env_overrides/)'
 test-group = 'serial-env'
 
+# 真实模型提醒验收按“模型数 × 轮数”串行调用本机网关，整体以分钟计，不套用 60s 终止。
+[[profile.default.overrides]]
+filter = 'test(~live_reminder_acceptance)'
+slow-timeout = { period = "120s" }
+
 # ---- CI profile ----
 [profile.ci]
 fail-fast = true

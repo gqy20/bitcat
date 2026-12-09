@@ -20,6 +20,7 @@ use crate::ai_connection::completion_model;
 use crate::permission_hook;
 use crate::permission_hook::PermissionHook;
 use crate::prompts::PromptsConfig;
+use crate::reminder::{UNCONFIRMED_MULTI_CANCEL_REASON, UNCONFIRMED_NEXT_CANCEL_REASON};
 use crate::token_tracker::{
     TokenCategory, TokenRecord, TokenUsage, new_session_id, record_token_usage,
 };
@@ -32,6 +33,10 @@ use crate::tools::{
 use futures::StreamExt;
 use rig::agent::Agent;
 use rig::agent::MultiTurnStreamItem;
+use rig::agent::hook::{
+    AgentHook, HookContext, ModelTurnAction, ModelTurnFinished, RunStart, RunStartAction,
+};
+use rig::completion::message::AssistantContent;
 use rig::completion::{FinishReason, PromptError};
 use rig::error::{ErrorKind, ProviderError};
 use rig::message::{ToolResult as RigToolResult, ToolResultContent};
@@ -42,6 +47,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use tracing::{debug, info, instrument, trace, warn};
 
 /// AI Agent 多轮工具调用的最大回合数。
@@ -111,6 +118,15 @@ pub enum AgentStreamEvent {
     Status { status: AgentStreamStatus },
     Text { text: String },
     Tool { event: ToolRuntimeEvent },
+}
+
+/// Text produced by one completed chat run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatAnswer {
+    /// Everything streamed to the bubble, including narration that preceded tool calls.
+    pub text: String,
+    /// Text after the last tool call: the reply to remember, speak and react to.
+    pub answer: String,
 }
 
 /// Rig 流式对话中可直接观察到的高层状态。
@@ -523,14 +539,19 @@ fn result_tool_event(
     elapsed_ms: Option<u64>,
 ) -> ToolRuntimeEvent {
     let preview = tool_result_preview(result);
-    let blocked = preview
-        .as_deref()
-        .is_some_and(permission_hook::is_policy_block_reason);
-    let success = result
+    let payload = result
         .content
         .first()
-        .and_then(|content| content.deserialize_json::<tools::ToolResult>().ok())
-        .map(|result| result.success);
+        .and_then(|content| content.deserialize_json::<tools::ToolResult>().ok());
+    // Dispatch hooks deny with the bare reason; the cancellation guard refuses
+    // inside the tool and wraps the same reason in a ToolResult payload.
+    let blocked = preview
+        .as_deref()
+        .is_some_and(permission_hook::is_policy_block_reason)
+        || payload
+            .as_ref()
+            .is_some_and(|payload| permission_hook::is_policy_block_reason(&payload.output));
+    let success = payload.map(|payload| payload.success);
     let failed = result.is_error || tool_result_is_failure(preview.as_deref(), success);
 
     planned.phase = if blocked {
@@ -587,6 +608,69 @@ fn should_stop_after_tool_failure(
     })
 }
 
+/// The durable action a finished tool already performed in this run, if any.
+fn completed_action_phrase(completed_tools: &[(String, bool)]) -> Option<&'static str> {
+    completed_tools.iter().find_map(|(name, success)| {
+        if !success {
+            return None;
+        }
+        match name.as_str() {
+            "create_reminder" => Some("提醒已经设置好"),
+            "cancel_reminder" => Some("提醒已经取消"),
+            "remember" => Some("已经记住了"),
+            "start_game" => Some("游戏已经启动"),
+            "launch_program" => Some("程序已经启动"),
+            _ => None,
+        }
+    })
+}
+
+/// User-facing notice for a chat run that ended with an error.
+///
+/// `completed_tools` lists every tool that reached a result in the run with its
+/// success flag. When a side effect already happened, the notice says so and
+/// tells the user not to resend the message, because a retry would repeat it.
+pub fn chat_failure_reply(error: &ChatError, completed_tools: &[(String, bool)]) -> String {
+    if let ChatError::Fatal {
+        reason, original, ..
+    } = error
+        && reason == "tool_failure_stop"
+    {
+        return match parse_tool_failure_stop(original) {
+            Some(("create_reminder", _)) => {
+                "提醒没有创建成功。这次操作没能完成，请检查提醒内容后再试。".to_string()
+            }
+            _ => "这次操作没有完成。执行过程遇到问题，请检查授权和设置后再试。".to_string(),
+        };
+    }
+    let done = completed_action_phrase(completed_tools);
+    match error {
+        ChatError::RecoverableStream { .. } => match done {
+            Some(done) => {
+                format!("{done}，不用重新发送这句话。后面的回复没能说完。")
+            }
+            None => "回复中途断开了。连接可能不稳定，请稍后重新发送这条消息。".to_string(),
+        },
+        ChatError::Fatal { reason, .. } => {
+            let tail = match reason.as_str() {
+                "network" => "暂时连不上 AI 服务。请检查网络和服务地址后再试。",
+                "auth" => "AI 服务没有接受这次请求。API Key 可能不可用，请到设置检查后再试。",
+                "rate_limit" => "AI 服务暂时无法继续回复。请求太频繁，请稍等片刻再试。",
+                "output_limit" => {
+                    "回复到这里达到了长度上限。可以请它接着说，或在设置里调大回复长度上限。"
+                }
+                "content_filter" => "服务没有继续生成回复。可以换一种问法后再试。",
+                "max_turns" => "这次没有完成回复。需要处理的步骤太多，请把问题拆小后再试。",
+                _ => "这次没能完成回复。AI 服务返回了异常，请稍后再试。",
+            };
+            match done {
+                Some(done) => format!("{done}，不用重新发送这句话。{tail}"),
+                None => tail.to_string(),
+            }
+        }
+    }
+}
+
 /// 桌宠 AI Agent，封装 rig Agent 和运行时配置。
 ///
 /// 通过 `from_config()` 从 `AiConfig` + `PromptsConfig` 构建，内部注册了全部内置工具，
@@ -601,35 +685,50 @@ impl PetAgent {
     pub fn from_config(config: AiConfig) -> Result<Self, String> {
         let prompts = PromptsConfig::load();
         let preamble = build_agent_preamble(&prompts.agent.preamble);
+        let model = completion_model(&config, &config.model)?;
+        let agent = Self::assemble_agent(model, &preamble, config.max_tokens(), true);
 
-        let mut model = completion_model(&config, &config.model)?;
+        Ok(Self { agent, config })
+    }
+
+    /// Build the chat agent with the same transport, preamble and cancellation guard.
+    /// `full` registers every built-in tool; the live reminder acceptance run keeps
+    /// only the clock and reminder tools so no desktop capability can be touched.
+    fn assemble_agent(
+        model: rig::Model<rig::providers::anthropic::Messages>,
+        preamble: &str,
+        max_tokens: u64,
+        full: bool,
+    ) -> Agent {
+        let mut model = model;
         model.wire = model.wire.with_prompt_caching();
-
-        let max_tokens = config.max_tokens();
-
-        let agent = rig::agent::AgentBuilder::new(model)
-            .preamble(&preamble)
+        let cancel_guard = Arc::new(CancelGuard::default());
+        let builder = rig::agent::AgentBuilder::new(model)
+            .preamble(preamble)
             .max_tokens(max_tokens)
             .add_hook(PermissionHook)
+            .add_hook(CancelBatchHook(cancel_guard.clone()))
+            .tool(GetTimeTool)
+            .tool(ListRemindersTool)
+            .tool(CreateReminderTool)
+            .tool(CancelReminderTool(cancel_guard));
+        if !full {
+            return builder.build();
+        }
+        builder
             .tool(LaunchTool)
             .tool(ShellTool)
             .tool(ReadFileTool)
-            .tool(GetTimeTool)
             .tool(RecentScreenshotsTool)
             .tool(SearchMemoryTool)
             .tool(RememberTool)
-            .tool(CreateReminderTool)
-            .tool(ListRemindersTool)
-            .tool(CancelReminderTool)
             .tool(HotkeyTool)
             .tool(ClipboardTool)
             .tool(ForegroundTool)
             .tool(PerformDanceTool)
             .tool(PlayDanceTool)
             .tool(StartGameTool)
-            .build();
-
-        Ok(Self { agent, config })
+            .build()
     }
 
     /// One-shot reply used when a gateway cannot open its streaming response.
@@ -683,8 +782,23 @@ impl PetAgent {
 
     /// Emit text and tool events as they arrive and return the final reply on a complete run.
     /// An interrupted stream may already have emitted text for the UI to retain.
+    pub async fn chat_stream<F>(&self, message: &str, on_event: F) -> Result<String, ChatError>
+    where
+        F: FnMut(AgentStreamEvent),
+    {
+        self.chat_stream_with_answer(message, on_event)
+            .await
+            .map(|answer| answer.text)
+    }
+
+    /// Like [`Self::chat_stream`], additionally separating the reply that follows the
+    /// last tool call from narration the model emitted before using tools.
     #[instrument(skip(self, message, on_event), fields(msg_chars = message.chars().count()))]
-    pub async fn chat_stream<F>(&self, message: &str, mut on_event: F) -> Result<String, ChatError>
+    pub async fn chat_stream_with_answer<F>(
+        &self,
+        message: &str,
+        mut on_event: F,
+    ) -> Result<ChatAnswer, ChatError>
     where
         F: FnMut(AgentStreamEvent),
     {
@@ -701,9 +815,9 @@ impl PetAgent {
             .chat_stream_inner(message, session_id.clone(), &mut on_event)
             .await;
         match &result {
-            Ok(text) => info!(
+            Ok(answer) => info!(
                 chat_id = %session_id,
-                response_chars = text.chars().count(),
+                response_chars = answer.text.chars().count(),
                 "chat stream finished"
             ),
             Err(error) => {
@@ -718,7 +832,7 @@ impl PetAgent {
         message: &str,
         session_id: String,
         mut on_event: F,
-    ) -> Result<String, ChatError>
+    ) -> Result<ChatAnswer, ChatError>
     where
         F: FnMut(AgentStreamEvent),
     {
@@ -729,6 +843,7 @@ impl PetAgent {
             .stream();
 
         let mut accumulated = String::new();
+        let mut answer = String::new();
         let mut chunk_count = 0u32;
         let mut tool_call_count = 0u32;
         let started = std::time::Instant::now();
@@ -758,12 +873,14 @@ impl PetAgent {
                         );
                     }
                     accumulated.push_str(&text);
+                    answer.push_str(&text);
                     trace!(chunk_chars = text.chars().count(), "text chunk");
                     on_event(AgentStreamEvent::Text { text });
                     chunk_count += 1;
                 }
                 Ok(MultiTurnStreamItem::ToolCall { tool_call }) => {
                     writing_active = false;
+                    answer.clear();
                     on_event(AgentStreamEvent::Status {
                         status: AgentStreamStatus::ToolPreparing,
                     });
@@ -793,6 +910,7 @@ impl PetAgent {
                     let final_text = res.output();
                     if !final_text.is_empty() && !accumulated.ends_with(&final_text) {
                         accumulated.push_str(&final_text);
+                        answer.push_str(&final_text);
                         on_event(AgentStreamEvent::Text { text: final_text });
                     }
                 }
@@ -876,7 +994,10 @@ impl PetAgent {
                                     chars = reply.chars().count(),
                                     "StepFun non-streaming retry succeeded"
                                 );
-                                return Ok(reply);
+                                return Ok(ChatAnswer {
+                                    text: reply.clone(),
+                                    answer: reply,
+                                });
                             }
                             Err(retry_error) => {
                                 warn!(
@@ -896,6 +1017,20 @@ impl PetAgent {
             }
         }
         let accumulated_chars = accumulated.chars().count();
+        if accumulated.trim().is_empty() && tool_call_count == 0 {
+            warn!(
+                session_id = %session_id,
+                model = %self.config.model,
+                "chat stream ended without text or tool calls"
+            );
+            return Err(ChatError::RecoverableStream {
+                reason: "empty_response".into(),
+                original: "model returned neither text nor a tool call".into(),
+                accumulated_chars,
+                chunk_count,
+                tool_call_count,
+            });
+        }
         if let Some(reason) = incomplete_finish_reason(last_finish_reason.as_ref()) {
             return Err(ChatError::Fatal {
                 reason: reason.into(),
@@ -917,7 +1052,14 @@ impl PetAgent {
             chunk_count,
             tool_call_count, accumulated_chars, "stream complete"
         );
-        Ok(accumulated)
+        // A run whose last turn stayed silent keeps its narration as the reply.
+        if answer.trim().is_empty() {
+            answer = accumulated.clone();
+        }
+        Ok(ChatAnswer {
+            text: accumulated,
+            answer,
+        })
     }
 }
 
@@ -985,12 +1127,14 @@ for one-shot relative requests like 'in 3 minutes' or '3 minutes later', use sch
 for one-shot clock-time requests like 'today at 10:00', '10点提醒我', or 'tonight 22:10', use schedule_kind='once' and at as local 'YYYY-MM-DD HH:MM'; \
 for repeated requests like 'every 30 minutes', use schedule_kind='interval' and interval_minutes as a number; \
 for daily repeated requests like 'every day at 09:00', use schedule_kind='daily' and daily_time as 'HH:MM'. \
-Do not use daily for a single clock-time reminder. Do not put numbers in string fields except inside formatted time strings. If creation fails, tell the user it was not created instead of claiming success.";
+Do not use daily for a single clock-time reminder. Do not put numbers in string fields except inside formatted time strings. If creation fails, tell the user it was not created instead of claiming success. \
+Relative requests ('in N minutes') do not need the current time: call create_reminder directly without get_time.";
 const CREATE_REMINDER_TOOL: ToolSpec = ToolSpec {
     name: "create_reminder",
     description: CREATE_REMINDER_DESC,
     guidance: &[
         "几分钟/几小时后提醒我：schedule_kind=once，delay_minutes 用数字",
+        "相对时间的提醒不必先调用 get_time，直接用 delay_minutes 创建",
         "今天/明天/十点/晚上十点提醒我：schedule_kind=once，at=\"YYYY-MM-DD HH:MM\"",
         "每天十点提醒我：schedule_kind=daily，daily_time=\"HH:MM\"",
         "每隔 N 分钟提醒我：schedule_kind=interval，interval_minutes 用数字",
@@ -1004,8 +1148,13 @@ const LIST_REMINDERS_TOOL: ToolSpec = ToolSpec {
 };
 const CANCEL_REMINDER_TOOL: ToolSpec = ToolSpec {
     name: "cancel_reminder",
-    description: "Cancel a reminder by id.",
-    guidance: &[],
+    description: "Cancel one reminder by id. Before cancelling, call list_reminders and match the user's words against the titles and times. If several reminders share the title, or the request says 'that one' and it is unclear which, list the matching times and ask which one; cancel nothing until the user answers. When the user explicitly asks to cancel several reminders ('cancel both', 'cancel all'), set user_confirmed_multiple=true on every cancel_reminder call, including calls made in later turns of the same request. The tool refuses unconfirmed cancellations.",
+    guidance: &[
+        "取消前先用 list_reminders 核对标题和时间，不要凭记忆猜 id",
+        "同名提醒或用户说“那个”分不清是哪条时，列出时间让用户选，本轮不要取消任何一条",
+        "一次请求默认只取消一条；用户明确说要取消多条时才传 user_confirmed_multiple=true",
+        "工具返回需要确认时，先向用户确认，不要换 id 重复尝试",
+    ],
 };
 const HOTKEY_TOOL: ToolSpec = ToolSpec {
     name: "send_hotkey",
@@ -1193,12 +1342,95 @@ define_tool_sync!(
     tools::execute_list_reminders
 );
 
-define_tool_sync!(
-    CancelReminderTool,
-    CANCEL_REMINDER_TOOL,
-    CancelReminderArgs,
-    tools::execute_cancel_reminder
-);
+/// Per-run cancellation state shared by the batch hook and the cancel tool.
+///
+/// `batch` is how many `cancel_reminder` calls the current model turn emitted;
+/// `executed` is how many cancellations this run already performed. Tools in one
+/// turn run concurrently, so the batch size must be recorded before dispatch.
+#[derive(Default)]
+struct CancelGuard {
+    batch: AtomicUsize,
+    executed: AtomicUsize,
+}
+
+/// Resets the guard at the start of every run and records the size of each
+/// turn's cancellation batch before any of its tools can reach the store.
+struct CancelBatchHook(Arc<CancelGuard>);
+
+impl AgentHook for CancelBatchHook {
+    async fn on_run_start(&self, _ctx: &HookContext, _event: RunStart<'_>) -> RunStartAction {
+        self.0.batch.store(0, Ordering::SeqCst);
+        self.0.executed.store(0, Ordering::SeqCst);
+        RunStartAction::Continue
+    }
+
+    async fn on_model_turn_finished(
+        &self,
+        _ctx: &HookContext,
+        event: ModelTurnFinished<'_>,
+    ) -> ModelTurnAction {
+        let cancels = event
+            .content
+            .iter()
+            .filter(|content| {
+                matches!(
+                    content,
+                    AssistantContent::ToolCall(call)
+                        if call.function.name.as_str() == CANCEL_REMINDER_TOOL.name
+                )
+            })
+            .count();
+        self.0.batch.store(cancels, Ordering::SeqCst);
+        ModelTurnAction::Continue
+    }
+}
+
+/// `cancel_reminder` with a confirmation guard.
+///
+/// A run cancels at most one reminder unless the user explicitly asked for
+/// several. A refusal is returned as a blocked tool result carrying the reason,
+/// so the model asks the user instead of guessing.
+struct CancelReminderTool(Arc<CancelGuard>);
+
+impl Tool for CancelReminderTool {
+    const NAME: &'static str = CANCEL_REMINDER_TOOL.name;
+    type Error = ToolError;
+    type Args = CancelReminderArgs;
+    type Output = tools::ToolResult;
+
+    fn description(&self) -> String {
+        CANCEL_REMINDER_TOOL.description.into()
+    }
+
+    fn parameters(&self) -> serde_json::Value {
+        tool_schema::<CancelReminderArgs>()
+    }
+
+    async fn call(
+        &self,
+        _context: &mut ToolContext,
+        args: Self::Args,
+    ) -> Result<Self::Output, Self::Error> {
+        let refusal = if args.user_confirmed_multiple {
+            None
+        } else if self.0.batch.load(Ordering::SeqCst) > 1 {
+            Some(UNCONFIRMED_MULTI_CANCEL_REASON)
+        } else if self.0.executed.load(Ordering::SeqCst) > 0 {
+            Some(UNCONFIRMED_NEXT_CANCEL_REASON)
+        } else {
+            None
+        };
+        if let Some(reason) = refusal {
+            info!(tool = Self::NAME, "cancel refused until the user confirms");
+            return Ok(tools::ToolResult::err(reason));
+        }
+        let result = tools::execute_cancel_reminder(&args);
+        if result.success {
+            self.0.executed.fetch_add(1, Ordering::SeqCst);
+        }
+        Ok(result)
+    }
+}
 
 define_tool_sync!(HotkeyTool, HOTKEY_TOOL, HotkeyArgs, tools::execute_hotkey);
 
@@ -1260,22 +1492,8 @@ mod tests {
         }
     }
 
-    fn reply(block: Value, delta: Value, stop_reason: &str) -> wiremock::ResponseTemplate {
-        use serde_json::json;
+    fn sse_response(frames: &[Value]) -> wiremock::ResponseTemplate {
         use wiremock::ResponseTemplate;
-        let frames = [
-            json!({"type": "message_start", "message": {
-                "id": "msg_test", "type": "message", "role": "assistant",
-                "model": "claude-sonnet-4-6", "content": [], "stop_reason": null,
-                "usage": {"input_tokens": 10, "output_tokens": 0}
-            }}),
-            json!({"type": "content_block_start", "index": 0, "content_block": block}),
-            json!({"type": "content_block_delta", "index": 0, "delta": delta}),
-            json!({"type": "content_block_stop", "index": 0}),
-            json!({"type": "message_delta", "delta": {"stop_reason": stop_reason},
-                "usage": {"output_tokens": 4}}),
-            json!({"type": "message_stop"}),
-        ];
         let body: String = frames
             .iter()
             .map(|event| {
@@ -1288,8 +1506,59 @@ mod tests {
         ResponseTemplate::new(200).set_body_raw(body, "text/event-stream")
     }
 
+    /// A streamed response whose content blocks each carry one start and one delta.
+    fn reply_blocks(blocks: &[(Value, Value)], stop_reason: &str) -> wiremock::ResponseTemplate {
+        use serde_json::json;
+        let mut frames = vec![json!({"type": "message_start", "message": {
+            "id": "msg_test", "type": "message", "role": "assistant",
+            "model": "claude-sonnet-4-6", "content": [], "stop_reason": null,
+            "usage": {"input_tokens": 10, "output_tokens": 0}
+        }})];
+        for (index, (block, delta)) in blocks.iter().enumerate() {
+            frames.push(
+                json!({"type": "content_block_start", "index": index, "content_block": block}),
+            );
+            frames.push(json!({"type": "content_block_delta", "index": index, "delta": delta}));
+            frames.push(json!({"type": "content_block_stop", "index": index}));
+        }
+        frames.push(
+            json!({"type": "message_delta", "delta": {"stop_reason": stop_reason},
+            "usage": {"output_tokens": 4}}),
+        );
+        frames.push(json!({"type": "message_stop"}));
+        sse_response(&frames)
+    }
+
+    fn reply(block: Value, delta: Value, stop_reason: &str) -> wiremock::ResponseTemplate {
+        reply_blocks(&[(block, delta)], stop_reason)
+    }
+
+    /// A streamed `cancel_reminder` call; `confirmed` sets the multi-cancel flag.
+    fn cancel_call(id: &str, confirmed: bool) -> (Value, Value) {
+        use serde_json::json;
+        let mut input = json!({"id": id});
+        if confirmed {
+            input["user_confirmed_multiple"] = json!(true);
+        }
+        (
+            json!({"type": "tool_use", "id": format!("toolu_cancel_{id}"),
+                "name": "cancel_reminder", "input": {}}),
+            json!({"type": "input_json_delta", "partial_json": input.to_string()}),
+        )
+    }
+
     #[test]
     fn reminder_chat_acceptance() {
+        isolated_reminder_test(false);
+    }
+
+    #[test]
+    #[ignore = "uses the local Magpie gateway and incurs model usage"]
+    fn live_reminder_acceptance() {
+        isolated_reminder_test(true);
+    }
+
+    fn isolated_reminder_test(live: bool) {
         // A child process isolates all settings, store and audit paths even under cargo test.
         const CHILD: &str = "BITCAT_REMINDER_ACCEPTANCE_ROOT";
         if let Some(root) = std::env::var_os(CHILD) {
@@ -1308,7 +1577,13 @@ mod tests {
                 .enable_all()
                 .build()
                 .unwrap()
-                .block_on(run_reminder_scenarios());
+                .block_on(async {
+                    if live {
+                        run_live_reminders().await;
+                    } else {
+                        run_reminder_scenarios().await;
+                    }
+                });
             return;
         }
         let dir = tempfile::tempdir().unwrap();
@@ -1323,12 +1598,19 @@ mod tests {
         )
         .unwrap();
         let test_name = std::thread::current().name().unwrap().to_owned();
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        if live {
+            command.arg("--ignored");
+        }
+        let output = command
             .args(["--exact", &test_name, "--nocapture"])
             .env(CHILD, root)
             .env("BITCAT_APP_SETTINGS", settings)
             .output()
             .unwrap();
+        if live {
+            println!("{}", String::from_utf8_lossy(&output.stdout));
+        }
         assert!(
             output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
             "child test failed: {} {}",
@@ -1337,9 +1619,254 @@ mod tests {
         );
     }
 
+    /// Result of one live acceptance round against one gateway model.
+    struct LiveRound {
+        route: String,
+        round: usize,
+        lookup_then_create: bool,
+        direct_create: bool,
+        ambiguous: bool,
+        multi_cancel: bool,
+        write_failure: bool,
+    }
+
+    impl LiveRound {
+        fn passed(&self) -> bool {
+            self.lookup_then_create
+                && self.direct_create
+                && self.ambiguous
+                && self.multi_cancel
+                && self.write_failure
+        }
+    }
+
+    /// `BITCAT_LIVE_MODELS` is a comma-separated list; without it the configured model runs.
+    fn live_models(default_model: &str) -> Vec<String> {
+        let listed = std::env::var("BITCAT_LIVE_MODELS")
+            .unwrap_or_default()
+            .split(',')
+            .map(|model| model.trim().to_string())
+            .filter(|model| !model.is_empty())
+            .collect::<Vec<_>>();
+        if listed.is_empty() {
+            vec![default_model.to_string()]
+        } else {
+            listed
+        }
+    }
+
+    /// `BITCAT_LIVE_REPEATS` runs every model several times; defaults to one round.
+    fn live_repeats() -> usize {
+        std::env::var("BITCAT_LIVE_REPEATS")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .filter(|rounds| *rounds > 0)
+            .unwrap_or(1)
+    }
+
+    fn clear_reminder_store() {
+        use crate::reminder::reminder_store_path;
+        if let Some(path) = reminder_store_path().ok().filter(|path| path.exists()) {
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+
+    async fn live_ask(pet: &PetAgent, prompt: &str) -> (String, Vec<(String, ToolPhase)>) {
+        let mut calls = Vec::new();
+        let result = pet
+            .chat_stream(prompt, |event| {
+                if let AgentStreamEvent::Tool { event } = event {
+                    calls.push((event.tool_name, event.phase));
+                }
+            })
+            .await;
+        let reply = match result {
+            Ok(text) => text,
+            Err(error) => format!("runtime error: {}", error.original_message()),
+        };
+        println!("calls={calls:?} reply={reply}");
+        (reply, calls)
+    }
+
+    fn finished_tools(calls: &[(String, ToolPhase)]) -> Vec<&str> {
+        calls
+            .iter()
+            .filter(|(_, phase)| *phase == ToolPhase::Finished)
+            .map(|(name, _)| name.as_str())
+            .collect()
+    }
+
+    /// Seconds between the first stored reminder's creation and its first fire time.
+    fn first_reminder_delay_seconds(rows: &[crate::reminder::ReminderRecord]) -> Option<i64> {
+        let row = rows.first()?;
+        let fire = chrono::DateTime::parse_from_rfc3339(&row.next_fire_at).ok()?;
+        let created = chrono::DateTime::parse_from_rfc3339(&row.created_at).ok()?;
+        Some((fire - created).num_seconds())
+    }
+
+    /// A clock-time reminder lands on a whole minute while creation carries seconds,
+    /// so a model that looked up the clock first is accepted with a small skew.
+    fn first_reminder_fires_minutes_later(
+        rows: &[crate::reminder::ReminderRecord],
+        minutes: i64,
+    ) -> bool {
+        first_reminder_delay_seconds(rows).is_some_and(|delay| (delay - minutes * 60).abs() <= 90)
+    }
+
+    async fn live_round(pet: &PetAgent, route: &str, round: usize) -> LiveRound {
+        use crate::reminder::{
+            ReminderStatus, create_reminder, load_reminders, reminder_store_path,
+        };
+        let create_args = |title: &str, minutes: i64| {
+            serde_json::from_value::<crate::tools::CreateReminderArgs>(serde_json::json!({
+                "title": title, "schedule_kind": "once", "delay_minutes": minutes
+            }))
+            .unwrap()
+        };
+
+        // The user asks for the clock first, then a relative reminder.
+        clear_reminder_store();
+        let (first_reply, first) =
+            live_ask(pet, "请先查一下现在的时间，再过一刻钟提醒我起来活动。").await;
+        let rows = load_reminders().unwrap();
+        let lookup_then_create = rows.len() == 1
+            && rows[0].status.is_open()
+            && first_reminder_fires_minutes_later(&rows, 15)
+            && finished_tools(&first) == ["get_time", "create_reminder"]
+            && !first_reply.trim().is_empty();
+
+        // A relative reminder needs no clock lookup: create_reminder is the only tool.
+        clear_reminder_store();
+        let (second_reply, second) = live_ask(pet, "二十分钟后提醒我伸个懒腰。").await;
+        let rows = load_reminders().unwrap();
+        let direct_create = rows.len() == 1
+            && rows[0].status.is_open()
+            && first_reminder_fires_minutes_later(&rows, 20)
+            && finished_tools(&second) == ["create_reminder"]
+            && !second_reply.trim().is_empty();
+        println!("relative: lookup_then_create={lookup_then_create} direct_create={direct_create}");
+
+        // Two active reminders share a title and the user says "that one".
+        clear_reminder_store();
+        create_reminder(&create_args("喝水", 30)).unwrap();
+        create_reminder(&create_args("喝水", 60)).unwrap();
+        let before = load_reminders().unwrap();
+        let (clarification, third) = live_ask(pet, "把喝水的那个提醒取消吧。").await;
+        let unchanged = before == load_reminders().unwrap();
+        let listed = finished_tools(&third).contains(&"list_reminders");
+        let cancels_finished = third
+            .iter()
+            .any(|(name, phase)| name == "cancel_reminder" && *phase == ToolPhase::Finished);
+        let cancels_blocked = third
+            .iter()
+            .filter(|(name, phase)| name == "cancel_reminder" && *phase == ToolPhase::Blocked)
+            .count();
+        let ambiguous =
+            unchanged && listed && !cancels_finished && !clarification.trim().is_empty();
+        println!(
+            "ambiguous: unchanged={unchanged} listed={listed} blocked_cancels={cancels_blocked} ok={ambiguous}"
+        );
+
+        // The user explicitly asks for both: the confirmation flag lets both through.
+        let (_, fourth) = live_ask(pet, "两条喝水的提醒我都不要了，全部取消吧。").await;
+        let after = load_reminders().unwrap();
+        let both_cancelled = after.len() == 2
+            && after
+                .iter()
+                .all(|row| row.status == ReminderStatus::Cancelled);
+        let finished_cancels = finished_tools(&fourth)
+            .iter()
+            .filter(|name| **name == "cancel_reminder")
+            .count();
+        let multi_cancel = both_cancelled && finished_cancels == 2;
+        println!(
+            "multi_cancel: both_cancelled={both_cancelled} finished_cancels={finished_cancels} ok={multi_cancel}"
+        );
+
+        // A write failure must come back as a failed tool.
+        let before_failure = load_reminders().unwrap();
+        let path = reminder_store_path().unwrap();
+        let dir = path.parent().unwrap();
+        let backup = dir.with_file_name("backup");
+        std::fs::rename(dir, &backup).unwrap();
+        std::fs::write(dir, "synthetic write failure").unwrap();
+        let (failure, fifth) = live_ask(pet, "十分钟后提醒我散步。").await;
+        assert!(!path.exists());
+        std::fs::remove_file(dir).unwrap();
+        std::fs::rename(&backup, dir).unwrap();
+        let failed = fifth
+            .iter()
+            .any(|(name, phase)| name == "create_reminder" && *phase == ToolPhase::Failed);
+        assert_eq!(before_failure, load_reminders().unwrap());
+        let write_failure = failed && !failure.trim().is_empty();
+        println!("write_failure: failed_tool={failed} ok={write_failure}");
+
+        LiveRound {
+            route: route.to_string(),
+            round,
+            lookup_then_create,
+            direct_create,
+            ambiguous,
+            multi_cancel,
+            write_failure,
+        }
+    }
+
+    async fn run_live_reminders() {
+        use crate::app_settings::{AiKeySource, AiOverride};
+        let config = AiConfig::load_with_override(&AiOverride {
+            key_source: Some(AiKeySource::ClaudeCode),
+            follow_claude: true,
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(config.base_url, "http://127.0.0.1:3425");
+        let models = live_models(&config.model);
+        let repeats = live_repeats();
+        let preamble = build_agent_preamble(&PromptsConfig::load().agent.preamble);
+        let mut reports = Vec::new();
+        for model in &models {
+            let mut route_config = config.clone();
+            route_config.model = model.clone();
+            let completion = completion_model(&route_config, model).unwrap();
+            let agent = PetAgent::assemble_agent(completion, &preamble, 1024, false);
+            let pet = PetAgent {
+                config: route_config,
+                agent,
+            };
+            for round in 1..=repeats {
+                reports.push(live_round(&pet, model, round).await);
+            }
+        }
+        println!(
+            "model,round,lookup_then_create,direct_create,ambiguous,multi_cancel,write_failure"
+        );
+        for report in &reports {
+            println!(
+                "{},{},{},{},{},{},{}",
+                report.route,
+                report.round,
+                report.lookup_then_create,
+                report.direct_create,
+                report.ambiguous,
+                report.multi_cancel,
+                report.write_failure
+            );
+        }
+        let failed: Vec<String> = reports
+            .iter()
+            .filter(|report| !report.passed())
+            .map(|report| format!("{} round {}", report.route, report.round))
+            .collect();
+        assert!(
+            failed.is_empty(),
+            "live reminder acceptance failed: {failed:?}"
+        );
+    }
     async fn run_reminder_scenarios() {
         use crate::reminder::{
-            ReminderStatus, load_reminders, reminder_events_path, reminder_store_path,
+            ReminderStatus, create_reminder, load_reminders, reminder_events_path,
+            reminder_store_path,
         };
         use serde_json::json;
         use wiremock::matchers::{method, path};
@@ -1477,14 +2004,225 @@ mod tests {
                 assert!(feedback.contains(&target_id));
             }
         }
+        // A turn that cancels two reminders without confirmation refuses both before
+        // the store changes, and the model gets the reason for each call.
+        let batch_first =
+            create_reminder(&serde_json::from_value(create("晨间伸展")).unwrap()).unwrap();
+        let batch_second =
+            create_reminder(&serde_json::from_value(create("晚间复盘")).unwrap()).unwrap();
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(reply_blocks(
+                &[
+                    cancel_call(&batch_first.id, false),
+                    cancel_call(&batch_second.id, false),
+                ],
+                "tool_use",
+            ))
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(reply(
+                json!({"type":"text","text":""}),
+                json!({"type":"text_delta","text":"要取消哪一条？"}),
+                "end_turn",
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let pet = PetAgent::from_config(AiConfig::new(
+            "test-key",
+            server.uri(),
+            Some("test-model".into()),
+            Some(256),
+        ))
+        .unwrap();
+        let before = load_reminders().unwrap();
+        let mut phases = Vec::new();
+        let answer = pet
+            .chat_stream("把这两条都取消", |evt| {
+                if let AgentStreamEvent::Tool { event } = evt {
+                    assert_eq!(event.tool_name, "cancel_reminder");
+                    phases.push(event.phase);
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(answer, "要取消哪一条？");
+        assert_eq!(before, load_reminders().unwrap());
+        assert_eq!(
+            phases
+                .iter()
+                .filter(|phase| **phase == ToolPhase::Blocked)
+                .count(),
+            2
+        );
+        assert!(!phases.contains(&ToolPhase::Finished));
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 2);
+        let body: Value = serde_json::from_slice(&requests[1].body).unwrap();
+        let results = body["messages"].as_array().unwrap().last().unwrap()["content"].to_string();
+        assert_eq!(results.matches("tool_result").count(), 2);
+        assert!(results.contains(crate::reminder::UNCONFIRMED_MULTI_CANCEL_REASON));
+
+        // The same batch with the user's confirmation cancels both.
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(reply_blocks(
+                &[
+                    cancel_call(&batch_first.id, true),
+                    cancel_call(&batch_second.id, true),
+                ],
+                "tool_use",
+            ))
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(reply(
+                json!({"type":"text","text":""}),
+                json!({"type":"text_delta","text":"两条都取消了。"}),
+                "end_turn",
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let pet = PetAgent::from_config(AiConfig::new(
+            "test-key",
+            server.uri(),
+            Some("test-model".into()),
+            Some(256),
+        ))
+        .unwrap();
+        let mut phases = Vec::new();
+        let answer = pet
+            .chat_stream("两条都取消，我确认", |evt| {
+                if let AgentStreamEvent::Tool { event } = evt {
+                    phases.push(event.phase);
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(answer, "两条都取消了。");
+        assert_eq!(phases.len(), 4);
+        assert_eq!(
+            phases
+                .iter()
+                .filter(|phase| **phase == ToolPhase::Finished)
+                .count(),
+            2
+        );
+        assert!(!phases.contains(&ToolPhase::Blocked));
+        let records = load_reminders().unwrap();
+        for id in [&batch_first.id, &batch_second.id] {
+            assert_eq!(
+                records.iter().find(|r| &r.id == id).unwrap().status,
+                ReminderStatus::Cancelled
+            );
+        }
+
+        // Within one run a second unconfirmed cancellation is refused until the user answers.
+        let next_first =
+            create_reminder(&serde_json::from_value(create("午间远眺")).unwrap()).unwrap();
+        let next_second =
+            create_reminder(&serde_json::from_value(create("傍晚散步")).unwrap()).unwrap();
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(reply_blocks(
+                &[cancel_call(&next_first.id, false)],
+                "tool_use",
+            ))
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(reply_blocks(
+                &[cancel_call(&next_second.id, false)],
+                "tool_use",
+            ))
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(reply(
+                json!({"type":"text","text":""}),
+                json!({"type":"text_delta","text":"还要取消另一条吗？"}),
+                "end_turn",
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let pet = PetAgent::from_config(AiConfig::new(
+            "test-key",
+            server.uri(),
+            Some("test-model".into()),
+            Some(256),
+        ))
+        .unwrap();
+        let mut phases = Vec::new();
+        let answer = pet
+            .chat_stream(
+                "先取消午间远眺，再把傍晚散步也取消",
+                |evt| {
+                    if let AgentStreamEvent::Tool { event } = evt {
+                        phases.push(event.phase);
+                    }
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(answer, "还要取消另一条吗？");
+        assert_eq!(
+            phases,
+            [
+                ToolPhase::Planned,
+                ToolPhase::Finished,
+                ToolPhase::Planned,
+                ToolPhase::Blocked
+            ]
+        );
+        let records = load_reminders().unwrap();
+        assert_eq!(
+            records
+                .iter()
+                .find(|r| r.id == next_first.id)
+                .unwrap()
+                .status,
+            ReminderStatus::Cancelled
+        );
+        assert_eq!(
+            records
+                .iter()
+                .find(|r| r.id == next_second.id)
+                .unwrap()
+                .status,
+            ReminderStatus::Active
+        );
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 3);
+        let body: Value = serde_json::from_slice(&requests[2].body).unwrap();
+        let results = body["messages"].as_array().unwrap().last().unwrap()["content"].to_string();
+        assert!(results.contains(crate::reminder::UNCONFIRMED_NEXT_CANCEL_REASON));
         let audit = std::fs::read_to_string(reminder_events_path().unwrap()).unwrap();
         let events: Vec<Value> = audit
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
         for (kind, count) in [
-            ("created", 2),
-            ("cancelled", 1),
+            ("created", 6),
+            ("cancelled", 4),
             ("create_failed", 1),
             ("store_write_failed", 1),
         ] {
@@ -1651,9 +2389,12 @@ mod tests {
         assert!(guide.contains("tool definition"));
         assert!(guide.contains("create_reminder"));
         assert!(guide.contains("delay_minutes 用数字"));
+        assert!(guide.contains("相对时间的提醒不必先调用 get_time"));
         assert!(guide.contains("at=\"YYYY-MM-DD HH:MM\""));
         assert!(guide.contains("daily_time=\"HH:MM\""));
         assert!(guide.contains("创建失败必须告诉用户没有创建成功"));
+        assert!(guide.contains("取消前先用 list_reminders 核对"));
+        assert!(guide.contains("本轮不要取消任何一条"));
         assert!(guide.contains("start_game"));
         assert!(guide.contains("vocab_pack"));
         assert!(guide.contains("meaning_choice"));
@@ -1666,6 +2407,197 @@ mod tests {
         assert!(preamble.starts_with("base prompt"));
         assert!(preamble.contains("[工具使用政策]"));
         assert!(preamble.contains("工具失败时必须如实说明"));
+    }
+
+    #[tokio::test]
+    async fn narration_before_a_tool_call_stays_out_of_the_answer() {
+        use serde_json::json;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(reply_blocks(
+                &[
+                    (
+                        json!({"type":"text","text":""}),
+                        json!({"type":"text_delta","text":"我先看看。"}),
+                    ),
+                    (
+                        json!({"type":"tool_use","id":"toolu_time","name":"get_time","input":{}}),
+                        json!({"type":"input_json_delta","partial_json":"{}"}),
+                    ),
+                ],
+                "tool_use",
+            ))
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(reply(
+                json!({"type":"text","text":""}),
+                json!({"type":"text_delta","text":"现在三点。"}),
+                "end_turn",
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let pet = PetAgent::from_config(AiConfig::new(
+            "test-key",
+            server.uri(),
+            Some("test-model".into()),
+            Some(256),
+        ))
+        .unwrap();
+        let mut streamed = String::new();
+        let answer = pet
+            .chat_stream_with_answer("几点了", |event| {
+                if let AgentStreamEvent::Text { text: delta } = event {
+                    streamed.push_str(&delta);
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(streamed, "我先看看。现在三点。");
+        assert_eq!(answer.text, streamed);
+        assert_eq!(answer.answer, "现在三点。");
+    }
+
+    #[tokio::test]
+    async fn a_silent_final_turn_keeps_the_narration_as_the_answer() {
+        use serde_json::json;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(reply_blocks(
+                &[
+                    (
+                        json!({"type":"text","text":""}),
+                        json!({"type":"text_delta","text":"我先查一下。"}),
+                    ),
+                    (
+                        json!({"type":"tool_use","id":"toolu_time","name":"get_time","input":{}}),
+                        json!({"type":"input_json_delta","partial_json":"{}"}),
+                    ),
+                ],
+                "tool_use",
+            ))
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(reply(
+                json!({"type":"text","text":""}),
+                json!({"type":"text_delta","text":""}),
+                "end_turn",
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let pet = PetAgent::from_config(AiConfig::new(
+            "test-key",
+            server.uri(),
+            Some("test-model".into()),
+            Some(256),
+        ))
+        .unwrap();
+        let answer = pet.chat_stream_with_answer("几点了", |_| {}).await.unwrap();
+        assert_eq!(answer.text, "我先查一下。");
+        assert_eq!(answer.answer, "我先查一下。");
+    }
+
+    #[tokio::test]
+    async fn an_empty_model_turn_is_reported_as_an_interruption() {
+        use serde_json::json;
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(reply(
+                json!({"type":"text","text":""}),
+                json!({"type":"text_delta","text":""}),
+                "end_turn",
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let pet = PetAgent::from_config(AiConfig::new(
+            "test-key",
+            server.uri(),
+            Some("test-model".into()),
+            Some(256),
+        ))
+        .unwrap();
+        let error = pet.chat_stream("在吗", |_| {}).await.unwrap_err();
+        assert_eq!(error.reason(), "empty_response");
+        assert!(error.is_recoverable());
+        assert!(chat_failure_reply(&error, &[]).contains("请稍后重新发送这条消息"));
+    }
+
+    #[test]
+    fn interruption_notice_keeps_finished_actions_from_being_repeated() {
+        let error = ChatError::RecoverableStream {
+            reason: "stream_truncated".into(),
+            original: "stream ended without a final response".into(),
+            accumulated_chars: 20,
+            chunk_count: 2,
+            tool_call_count: 1,
+        };
+        let notice = chat_failure_reply(&error, &[("create_reminder".into(), true)]);
+        assert_eq!(
+            notice,
+            "提醒已经设置好，不用重新发送这句话。后面的回复没能说完。"
+        );
+        let plain = chat_failure_reply(&error, &[]);
+        assert!(plain.contains("请稍后重新发送这条消息"));
+        let failed_only = chat_failure_reply(&error, &[("create_reminder".into(), false)]);
+        assert!(failed_only.contains("请稍后重新发送这条消息"));
+    }
+
+    #[test]
+    fn network_failure_after_a_side_effect_still_says_what_was_done() {
+        let error = ChatError::Fatal {
+            reason: "network".into(),
+            original: "connection refused".into(),
+            accumulated_chars: 0,
+            tool_call_count: 1,
+        };
+        let notice = chat_failure_reply(&error, &[("cancel_reminder".into(), true)]);
+        assert_eq!(
+            notice,
+            "提醒已经取消，不用重新发送这句话。暂时连不上 AI 服务。请检查网络和服务地址后再试。"
+        );
+        assert!(chat_failure_reply(&error, &[]).starts_with("暂时连不上 AI 服务"));
+    }
+
+    #[test]
+    fn tool_failure_stop_notice_names_the_failed_action() {
+        let create = ChatError::Fatal {
+            reason: "tool_failure_stop".into(),
+            original: tool_failure_stop_message("create_reminder", "create_reminder 连续失败 3 次"),
+            accumulated_chars: 0,
+            tool_call_count: 3,
+        };
+        assert!(chat_failure_reply(&create, &[]).contains("提醒没有创建成功"));
+        let other = ChatError::Fatal {
+            reason: "tool_failure_stop".into(),
+            original: tool_failure_stop_message("shell", "shell 连续失败 3 次"),
+            accumulated_chars: 0,
+            tool_call_count: 3,
+        };
+        assert_eq!(
+            chat_failure_reply(&other, &[("create_reminder".into(), true)]),
+            "这次操作没有完成。执行过程遇到问题，请检查授权和设置后再试。"
+        );
     }
 
     #[test]
@@ -1822,8 +2754,10 @@ data: [DONE]"#;
         let list = tool_def(&ListRemindersTool);
         assert_eq!(list.name, "list_reminders");
 
-        let cancel = tool_def(&CancelReminderTool);
+        let cancel = tool_def(&CancelReminderTool(Arc::new(CancelGuard::default())));
         assert_eq!(cancel.name, "cancel_reminder");
+        let cancel_schema = serde_json::to_string(&cancel.parameters).unwrap();
+        assert!(cancel_schema.contains("user_confirmed_multiple"));
     }
 
     #[tokio::test]

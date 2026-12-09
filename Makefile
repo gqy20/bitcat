@@ -11,7 +11,7 @@
 # 环境要求: cmake, $env:CMAKE_POLICY_VERSION_MINIMUM="3.5"（SDL2 编译）
 
 .PHONY: build release dist dist-upx test test-core test-app test-fast nextest run check clippy clean \
-        install-hooks \
+        install-hooks test-live-reminders \
         py-test all
 
 export CMAKE_POLICY_VERSION_MINIMUM = 3.5
@@ -73,6 +73,11 @@ test-app:
 # 最快反馈：core + 跳过 proptest（proptest 默认每块 256 cases）
 test-fast:
 	cargo run -p xtask -- test-fast
+
+# 真实模型提醒验收：经本机网关调用模型（产生用量）。
+# BITCAT_LIVE_MODELS 逗号分隔模型，BITCAT_LIVE_REPEATS 每个模型跑几轮。
+test-live-reminders:
+	cargo run -p xtask -- test-live-reminders
 
 nextest: test
 

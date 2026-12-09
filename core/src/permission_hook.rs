@@ -89,9 +89,12 @@ fn is_dangerous_command(cmd: &str) -> bool {
     dangerous.iter().any(|pattern| cmd_lower.contains(pattern))
 }
 
-/// 判断工具结果是否来自 PermissionHook 的安全策略拦截。
+/// 判断工具结果是否来自 PermissionHook 的安全策略拦截或提醒取消的确认守卫。
 pub fn is_policy_block_reason(text: &str) -> bool {
-    text == POLICY_BLOCK_REASON || text == PERMISSION_DISABLED_REASON
+    text == POLICY_BLOCK_REASON
+        || text == PERMISSION_DISABLED_REASON
+        || text == crate::reminder::UNCONFIRMED_MULTI_CANCEL_REASON
+        || text == crate::reminder::UNCONFIRMED_NEXT_CANCEL_REASON
 }
 
 fn disabled_by_settings(tool_name: &str) -> Option<String> {
@@ -135,5 +138,16 @@ mod tests {
             Some(PERMISSION_DISABLED_REASON)
         );
         assert!(disabled_by_permissions("get_time", &permissions).is_none());
+    }
+
+    #[test]
+    fn cancel_guard_reasons_count_as_blocks() {
+        assert!(is_policy_block_reason(
+            crate::reminder::UNCONFIRMED_MULTI_CANCEL_REASON
+        ));
+        assert!(is_policy_block_reason(
+            crate::reminder::UNCONFIRMED_NEXT_CANCEL_REASON
+        ));
+        assert!(!is_policy_block_reason("reminder not found"));
     }
 }

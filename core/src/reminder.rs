@@ -136,14 +136,67 @@ pub struct CreateReminderArgs {
     #[serde(default)]
     pub at: Option<String>,
     /// Relative delay in minutes for one-shot reminders like "in 3 minutes". JSON number, not a string.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_minutes")]
     pub delay_minutes: Option<u32>,
     /// Interval in minutes for repeated interval reminders like "every 30 minutes". JSON number, not a string.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_minutes")]
     pub interval_minutes: Option<u32>,
     /// Local clock time for daily repeated reminders only, such as "09:00". Do not use for one-shot reminders.
     #[serde(default)]
     pub daily_time: Option<String>,
+}
+
+/// Read a minute count from either a JSON number or a numeric string.
+///
+/// The schema asks for a number, but some gateway models send `"15"`. Rejecting
+/// the whole call over that spelling would lose a valid reminder, so the string
+/// form is accepted when it parses as a whole, non-negative count.
+fn deserialize_minutes<'de, D>(deserializer: D) -> Result<Option<u32>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct MinutesVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for MinutesVisitor {
+        type Value = Option<u32>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a whole number of minutes or null")
+        }
+
+        fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<Self::Value, E> {
+            u32::try_from(value)
+                .map(Some)
+                .map_err(|_| E::custom("minutes are too large"))
+        }
+
+        fn visit_i64<E: serde::de::Error>(self, value: i64) -> Result<Self::Value, E> {
+            u32::try_from(value)
+                .map(Some)
+                .map_err(|_| E::custom("minutes must not be negative"))
+        }
+
+        fn visit_f64<E: serde::de::Error>(self, value: f64) -> Result<Self::Value, E> {
+            if value < 0.0 || value.fract() != 0.0 || value > u32::MAX as f64 {
+                return Err(E::custom("minutes must be a whole, non-negative number"));
+            }
+            Ok(Some(value as u32))
+        }
+
+        fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+            value
+                .trim()
+                .parse::<u32>()
+                .map(Some)
+                .map_err(|_| E::custom("minutes must be a whole, non-negative number"))
+        }
+    }
+
+    deserializer.deserialize_any(MinutesVisitor)
 }
 
 /// Agent-facing arguments for listing reminders.
@@ -159,6 +212,9 @@ pub struct ListRemindersArgs {
 pub struct CancelReminderArgs {
     /// Reminder id returned by create_reminder or list_reminders.
     pub id: String,
+    /// True only when the user explicitly asked to cancel several reminders in this request.
+    #[serde(default)]
+    pub user_confirmed_multiple: bool,
 }
 
 /// Return the reminder store path under the user's data directory.
@@ -219,6 +275,24 @@ pub fn cancel_reminder(id: &str) -> Result<ReminderRecord, String> {
 pub fn cancel_reminder_with_source(id: &str, ui_source: &str) -> Result<ReminderRecord, String> {
     let path = reminder_store_path()?;
     cancel_reminder_in_path(&path, id, ui_source)
+}
+
+/// Whether a cancel request changed the store or found the reminder already inactive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CancelOutcome {
+    Cancelled,
+    AlreadyInactive,
+}
+
+/// Tool result returned when one model step requests several unconfirmed cancellations.
+pub const UNCONFIRMED_MULTI_CANCEL_REASON: &str = "一次要取消多条提醒，但这次请求没有标记用户已明确确认全部取消。如果用户这句话里明确要求取消多条，请给每个 cancel_reminder 传 user_confirmed_multiple=true 后重试；否则列出这些提醒的时间让用户选择，确认前不要取消任何一条。";
+/// Tool result returned when a later cancellation in the same request lacks user confirmation.
+pub const UNCONFIRMED_NEXT_CANCEL_REASON: &str = "这次请求已经取消了一条提醒，继续取消下一条前需要用户确认。如果用户这句话里明确要求取消多条，请给 cancel_reminder 传 user_confirmed_multiple=true 后重试；否则先向用户确认，确认前不要继续取消。";
+
+/// Cancel an active reminder on behalf of the agent. Completed or already cancelled
+/// reminders are returned unchanged so the caller can report that nothing changed.
+pub fn cancel_reminder_if_active(id: &str) -> Result<(ReminderRecord, CancelOutcome), String> {
+    cancel_reminder_checked_in_path(&reminder_store_path()?, id, "agent")
 }
 
 /// Permanently delete a reminder record by id.
@@ -447,17 +521,28 @@ fn cancel_reminder_in_path(
     id: &str,
     ui_source: &str,
 ) -> Result<ReminderRecord, String> {
+    cancel_reminder_checked_in_path(path, id, ui_source).map(|(reminder, _)| reminder)
+}
+
+fn cancel_reminder_checked_in_path(
+    path: &Path,
+    id: &str,
+    ui_source: &str,
+) -> Result<(ReminderRecord, CancelOutcome), String> {
     let mut reminders = load_reminders_from_path(path)?;
     let now = Local::now();
     let Some(reminder) = reminders.iter_mut().find(|r| r.id == id) else {
         return Err(format!("reminder not found: {id}"));
     };
+    if !reminder.status.is_open() {
+        return Ok((reminder.clone(), CancelOutcome::AlreadyInactive));
+    }
     reminder.status = ReminderStatus::Cancelled;
     reminder.updated_at = to_rfc3339(now);
     let updated = reminder.clone();
     save_reminders_to_path(path, &reminders)?;
     record_reminder_event("cancelled", &updated, None, Some(ui_source));
-    Ok(updated)
+    Ok((updated, CancelOutcome::Cancelled))
 }
 
 fn delete_reminder_in_path(
@@ -1061,6 +1146,79 @@ mod tests {
 
         let cancelled = cancel_reminder_in_path(&path, &reminder.id, "test").unwrap();
         assert_eq!(cancelled.status, ReminderStatus::Cancelled);
+    }
+
+    #[test]
+    fn cancelling_an_inactive_reminder_changes_nothing() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("reminders.json");
+        let reminder = create_reminder_in_path(
+            &path,
+            &CreateReminderArgs {
+                title: "Already handled".into(),
+                message: None,
+                schedule_kind: CreateReminderKind::Once,
+                at: Some("2026-05-21 12:00".into()),
+                delay_minutes: None,
+                interval_minutes: None,
+                daily_time: None,
+            },
+            fixed_now(),
+        )
+        .unwrap();
+        cancel_reminder_in_path(&path, &reminder.id, "test").unwrap();
+        let before = std::fs::read(&path).unwrap();
+
+        let (unchanged, outcome) =
+            cancel_reminder_checked_in_path(&path, &reminder.id, "test").unwrap();
+
+        assert_eq!(outcome, CancelOutcome::AlreadyInactive);
+        assert_eq!(unchanged.status, ReminderStatus::Cancelled);
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+
+    #[test]
+    fn reminder_minutes_accept_numbers_and_numeric_strings() {
+        let args: CreateReminderArgs = serde_json::from_value(serde_json::json!({
+            "title": "喝水",
+            "schedule_kind": "once",
+            "delay_minutes": "15",
+            "interval_minutes": "30",
+        }))
+        .unwrap();
+        assert_eq!(args.delay_minutes, Some(15));
+        assert_eq!(args.interval_minutes, Some(30));
+
+        let args: CreateReminderArgs = serde_json::from_value(serde_json::json!({
+            "title": "喝水", "schedule_kind": "once", "delay_minutes": 20.0
+        }))
+        .unwrap();
+        assert_eq!(args.delay_minutes, Some(20));
+
+        let args: CreateReminderArgs = serde_json::from_value(serde_json::json!({
+            "title": "喝水", "schedule_kind": "once", "delay_minutes": null
+        }))
+        .unwrap();
+        assert_eq!(args.delay_minutes, None);
+
+        for invalid in [
+            serde_json::json!("soon"),
+            serde_json::json!("-5"),
+            serde_json::json!(1.5),
+        ] {
+            let error = serde_json::from_value::<CreateReminderArgs>(serde_json::json!({
+                "title": "喝水", "schedule_kind": "once", "delay_minutes": invalid
+            }))
+            .unwrap_err();
+            assert!(error.to_string().contains("minutes"), "{error}");
+        }
+
+        // The schema still asks the model for a number; only parsing is lenient.
+        let schema = serde_json::to_value(schemars::schema_for!(CreateReminderArgs)).unwrap();
+        assert_eq!(
+            schema["properties"]["delay_minutes"]["type"],
+            serde_json::json!(["integer", "null"])
+        );
     }
 
     #[test]

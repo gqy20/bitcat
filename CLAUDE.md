@@ -14,6 +14,7 @@ make test-core      # 只跑 core crate（跳过 SDL2/Tauri 编译，~20s）
 make test-app       # 只跑 app crate
 make test           # 完整 workspace（core + app，app 首次编译较慢）
 make nextest        # 同 make test
+make test-live-reminders  # 真实模型提醒验收（本机网关，产生用量；BITCAT_LIVE_MODELS / BITCAT_LIVE_REPEATS）
 
 # 前端测试（Vitest + jsdom）
 cd app/frontend && pnpm vitest run     # 运行全部前端测试
@@ -163,17 +164,23 @@ app 层通过 `SharedPetEventBus` 统一发送 `pet-event`，集中处理去重�
 
 AI 连接字段优先级：`~/.bitcat/app_settings.json` 覆盖层 > exe 同目录 `.env` > `~/.claude/settings.json` > 进程环境变量 > 默认值，各字段独立回退。通过设置切换服务后，手动密钥仅在其原地址使用；选择本机 Magpie 或 Claude Code 中转时，由所选服务提供凭据。设置按地址保留手动连接，按来源保留 Magpie 和 Claude Code 连接。模型与路由组支持搜索和手填，Claude Code 可显式跟随当前地址与模型。能力检测按需发送文字、流式、工具格式或合成图片请求。GLM 型号继承的尾部 `[1m]` 只在请求时移除，不改写来源文件或其他模型名。当前通过 rig `AgentBuilder` 注册 16 个内置 Tool：`launch_program` / `shell` / `read_file` / `get_time` / `recent_screenshots` / `search_memory` / `remember` / `create_reminder` / `list_reminders` / `cancel_reminder` / `send_hotkey` / `read_clipboard` / `force_foreground` / `perform_dance` / `play_dance` / `start_game`。官方服务未配置型号时使用 `claude-sonnet-5-5`，聊天单次输出默认 8192，已有显式模型和兼容服务按原配置解析。已知官方型号的出参按 Rig 模型上限限制。新对话读取最新连接配置。
 
-主对话使用 `prompt(...).max_turns(MAX_AGENT_TURNS).stream()`。`PetAgent::chat_stream()` 将 rig 的 `MultiTurnStreamItem` 拆成三类 app 可消费事件：`Text` 流式写入 bubble；`Tool` 携带 `ToolRuntimeEvent` 表达 planned / blocked / finished / failed；`Status` 从文本 delta 和 tool-call item 派生 `AiWriting` / `ToolPreparing`。`PermissionHook` 同时检查六类操作工具的用户授权与危险 shell 命令，在 rig `AgentHook::on_dispatch` 中通过 `DispatchAction::skip` 把拦截原因返回给模型。
+主对话使用 `prompt(...).max_turns(MAX_AGENT_TURNS).stream()`。`PetAgent::chat_stream()` 将 rig 的 `MultiTurnStreamItem` 拆成三类 app 可消费事件：`Text` 流式写入 bubble；`Tool` 携带 `ToolRuntimeEvent` 表达 planned / blocked / finished / failed；`Status` 从文本 delta 和 tool-call item 派生 `AiWriting` / `ToolPreparing`。`PermissionHook` 同时检查六类操作工具的用户授权与危险 shell 命令，在 rig `AgentHook::on_dispatch` 中通过 `DispatchAction::skip` 把拦截原因返回给模型。`CancelBatchHook` 在每次 run 开始时重置取消守卫，在每个模型回合结束时记录该回合的 `cancel_reminder` 数量；`CancelReminderTool` 对未确认的多条取消、以及同一次请求里的第二次取消返回拦截原因，并归为 `ToolPhase::Blocked`，让模型先向用户确认。
 
-正文完成先同步保存短期上下文，再交给 `chat_reaction` 的单一有界后台 worker 用 rig `Extractor<AgentReaction>` 提取最终 `PetMood`、可选 speech 和 `memory_candidates`，不等待提取就可执行下一句。提取超时 8 秒，失败 fallback 到 `Idle`；新请求已接收、请求被停止或距正文完成超过 10 秒时不再发布旧反应。自动画像聚合也由该 worker 空闲时运行，`aggregation_interval_min` 单位为分钟，0 关闭；失败按同一间隔冷却重试。
+`chat_stream_with_answer` 把最后一次工具调用之后的正文作为 `answer`；气泡保留全部流式文字，短期记忆、朗读和情绪收尾只用 `answer`，工具调用前的过渡文字（如“我先查一下”）不进入这些后续环节。正文完成先同步保存短期上下文，再交给 `chat_reaction` 的单一有界后台 worker 用 rig `Extractor<AgentReaction>` 提取最终 `PetMood`、可选 speech 和 `memory_candidates`，不等待提取就可执行下一句。提取超时 8 秒，失败 fallback 到 `Idle`；新请求已接收、请求被停止或距正文完成超过 10 秒时不再发布旧反应。自动画像聚合也由该 worker 空闲时运行，`aggregation_interval_min` 单位为分钟，0 关闭；失败按同一间隔冷却重试。
+
+对话以错误结束时的用户提示由 `chat_failure_reply` 生成。本次已有成功的副作用工具（提醒创建或取消、记住、启动程序或游戏）时，提示会说明该动作已完成、不用重新发送这句话，避免用户重试造成重复提醒；其余错误按类别给出连接、认证、限流、长度上限等原因；既无文字也无工具调用的空回复按 `empty_response` 中断处理。
 
 ### 程序化提醒
 
 AI Agent 通过 `create_reminder` / `list_reminders` / `cancel_reminder` Tool 管理确定性的提醒任务。完成、稍后和删除由通知窗口与设置页提供，不暴露为 Agent Tool。提醒持久化到系统数据目录下的 `bitcat/reminders/reminders.json`（Windows 通常是 `%APPDATA%/bitcat/reminders/reminders.json`），格式是当前版本的 JSON 数组；不要在主路径里静默兼容旧格式、BOM 或半写入文件，解析失败应明确暴露并写入诊断日志。
 
-提醒写入使用临时文件 + 原子替换，Windows 下通过 `MoveFileExW(MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)` 刷盘替换。调度器每 5 秒扫描到期提醒，通过统一通知窗口弹出；通知窗口和设置页的完成、稍后、取消、删除操作都会更新 store，并 emit `reminders-updated` 让设置页刷新。`create_reminder` 工具创建失败时必须告诉模型“提醒没有创建成功”，避免 AI 口头承诺但本地没有任务。
+提醒写入使用临时文件 + 原子替换，Windows 下通过 `MoveFileExW(MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)` 刷盘替换。调度器每 5 秒扫描到期提醒，通过统一通知窗口弹出；通知窗口和设置页的完成、稍后、取消、删除操作都会更新 store，并 emit `reminders-updated` 让设置页刷新。`create_reminder` 工具创建失败时必须告诉模型“提醒没有创建成功”，避免 AI 口头承诺但本地没有任务。失败时交给模型的是一句可转述的原因（记录读不出来 / 存储写不进去 / 内容或时间没通过检查），不带系统错误码。
+
+`list_reminders` 对同名提醒追加 `AMBIGUOUS` 标记和提示，要求模型先按时间让用户选择；`cancel_reminder` 的 `user_confirmed_multiple` 只有用户明确要求取消多条时才为 true，否则一次请求只取消一条。取消已结束的提醒不改 store 也不记事件。`delay_minutes` / `interval_minutes` 的 schema 要求数字，解析时也接受数字字符串，因为部分网关模型会发 `"15"`。智能体创建或取消提醒成功后都会 emit `reminders-updated`。
 
 提醒事件写入 `~/.bitcat/logs/reminder_events.jsonl`，生命周期包括 `created` / `create_failed` / `fired` / `completed` / `snoozed` / `cancelled` / `deleted`，存储异常包括 `store_read_failed` / `store_write_failed`。事件记录应保留 `reminder_id`、`source`、`ui_source`、`store_path`、`error`、`file_size`、`head_bytes` 等诊断字段，便于复盘 Hook、通知和设置页之间的问题。
+
+真实模型验收入口：`make test-live-reminders`（或 `cargo run -p xtask -- test-live-reminders`），运行 `agent::tests::live_reminder_acceptance`，经本机 Magpie 调用模型并产生用量；`BITCAT_LIVE_MODELS` 逗号分隔模型，`BITCAT_LIVE_REPEATS` 指定每个模型的轮数。场景覆盖先查时间再建提醒、相对时间直接建提醒、同名提醒取消前先确认、明确要求取消多条、写入失败如实报告。结果记录在 `docs/research/reminder-agent-acceptance-2026-12-09.md`。
 
 ### 截图观察系统
 

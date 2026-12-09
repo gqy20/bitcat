@@ -465,8 +465,30 @@ pub fn execute_create_reminder(args: &CreateReminderArgs) -> ToolResult {
             reminder.id, reminder.title, reminder.next_fire_at
         )),
         Err(e) => ToolResult::err(format!(
-            "Reminder was NOT created. Tell the user it failed and include this reason: {e}"
+            "Reminder was NOT created. Tell the user, in their language, that the reminder was not created because {} , and that they can try again later. Never say it was set.",
+            reminder_failure_summary(&e)
         )),
+    }
+}
+
+/// Group a storage or validation failure into one sentence that is safe to relay.
+fn reminder_failure_summary(error: &str) -> &'static str {
+    if error.contains("read reminders failed") || error.contains("parse reminders failed") {
+        "本机的提醒记录暂时读不出来"
+    } else {
+        const WRITE_FAILURES: [&str; 6] = [
+            "reminder dir failed",
+            "write reminders failed",
+            "replace reminder file failed",
+            "temp reminder file failed",
+            "serialize reminders failed",
+            "reminder path has no parent",
+        ];
+        if WRITE_FAILURES.iter().any(|marker| error.contains(marker)) {
+            "本机的提醒存储暂时写不进去"
+        } else {
+            "提醒的内容或时间没有通过检查"
+        }
     }
 }
 
@@ -475,17 +497,31 @@ pub fn execute_list_reminders(args: &ListRemindersArgs) -> ToolResult {
     match crate::reminder::list_reminders(args) {
         Ok(reminders) if reminders.is_empty() => ToolResult::ok("No reminders found."),
         Ok(reminders) => {
-            let lines = reminders
-                .iter()
-                .map(|r| {
-                    format!(
-                        "{} | {:?} | {} | next {}",
-                        r.id, r.status, r.title, r.next_fire_at
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join("\n");
-            ToolResult::ok(lines)
+            let mut title_counts = std::collections::HashMap::new();
+            for reminder in &reminders {
+                *title_counts.entry(&reminder.title).or_insert(0usize) += 1;
+            }
+            let mut lines = Vec::new();
+            if title_counts.values().any(|count| *count > 1) {
+                lines.push(
+                    "NOTE: some reminders share a title. For a singular request such as 'that one', list the matching times and ask which one before calling cancel_reminder."
+                        .to_string(),
+                );
+            }
+            for reminder in &reminders {
+                let mut line = format!(
+                    "{} | {:?} | {} | next {}",
+                    reminder.id, reminder.status, reminder.title, reminder.next_fire_at
+                );
+                if let Some(count) = title_counts
+                    .get(&reminder.title)
+                    .filter(|count| **count > 1)
+                {
+                    line.push_str(&format!(" | AMBIGUOUS: {count} reminders share this title"));
+                }
+                lines.push(line);
+            }
+            ToolResult::ok(lines.join("\n"))
         }
         Err(e) => ToolResult::err(format!("failed to list reminders: {e}")),
     }
@@ -493,12 +529,22 @@ pub fn execute_list_reminders(args: &ListRemindersArgs) -> ToolResult {
 
 /// Cancel a persisted reminder.
 pub fn execute_cancel_reminder(args: &CancelReminderArgs) -> ToolResult {
-    match crate::reminder::cancel_reminder(&args.id) {
-        Ok(reminder) => ToolResult::ok(format!(
-            "Cancelled reminder {}: {}",
+    use crate::reminder::CancelOutcome;
+    match crate::reminder::cancel_reminder_if_active(&args.id) {
+        Ok((reminder, CancelOutcome::Cancelled)) => ToolResult::ok(format!(
+            "Cancelled reminder {}: {}. Tell the user it is cancelled.",
             reminder.id, reminder.title
         )),
-        Err(e) => ToolResult::err(format!("failed to cancel reminder: {e}")),
+        Ok((reminder, CancelOutcome::AlreadyInactive)) => ToolResult::ok(format!(
+            "No change: reminder {} ({}) was already {}. Tell the user it was already {}; do not claim a new cancellation.",
+            reminder.id,
+            reminder.title,
+            reminder.status.as_str(),
+            reminder.status.as_str()
+        )),
+        Err(e) => ToolResult::err(format!(
+            "Reminder was NOT cancelled: {e}. Tell the user, in their language, that it could not be cancelled; never claim it was cancelled."
+        )),
     }
 }
 
@@ -1173,6 +1219,27 @@ mod tests {
             "权限不足: denied"
         );
         assert_eq!(ToolError::Timeout.to_string(), "超时");
+    }
+
+    #[rstest::rstest]
+    #[case("read reminders failed: denied", "本机的提醒记录暂时读不出来")]
+    #[case("parse reminders failed: eof", "本机的提醒记录暂时读不出来")]
+    #[case(
+        "create reminder dir failed: os error 183",
+        "本机的提醒存储暂时写不进去"
+    )]
+    #[case(
+        "replace reminder file failed: os error 5",
+        "本机的提醒存储暂时写不进去"
+    )]
+    #[case(
+        "once reminder requires at or delay_minutes",
+        "提醒的内容或时间没有通过检查"
+    )]
+    #[case("daily_time must be HH:MM", "提醒的内容或时间没有通过检查")]
+    fn reminder_failure_summary_hides_system_details(#[case] error: &str, #[case] expected: &str) {
+        assert_eq!(reminder_failure_summary(error), expected);
+        assert!(!expected.contains("os error"));
     }
 
     // ---- perform_dance 工具测试 ----

@@ -22,9 +22,7 @@ use crate::pet_event_bus::SharedPetEventBus;
 use crate::tts;
 use crate::voice;
 use bitcat_core::action::{ActionConfig, ActionDef};
-use bitcat_core::agent::{
-    parse_tool_failure_stop, AgentStreamEvent, ChatError, PetAgent, ToolPhase,
-};
+use bitcat_core::agent::{chat_failure_reply, AgentStreamEvent, ChatError, PetAgent, ToolPhase};
 use bitcat_core::bridge::{handle_button_press, PetCommand};
 use bitcat_core::device::button_name;
 use bitcat_core::hotkey;
@@ -1288,10 +1286,13 @@ fn run_ai_chat_request(
     let prefix_for_log = prefix.clone();
     let tool_summaries = std::sync::Arc::new(Mutex::new(Vec::<String>::new()));
     let tool_summaries_for_stream = tool_summaries.clone();
+    // Every tool that reached a result, with its success flag, for the interruption notice.
+    let tool_outcomes = Arc::new(Mutex::new(Vec::<(String, bool)>::new()));
+    let tool_outcomes_for_stream = tool_outcomes.clone();
     emit_pet_event(app, PetEvent::ai_thinking());
     let stream_result = rt.block_on(cancel_state.run_until_cancelled(
         chat_generation,
-        agent.chat_stream(&enriched_msg, move |event| match event {
+        agent.chat_stream_with_answer(&enriched_msg, move |event| match event {
             AgentStreamEvent::Text { text } => {
                 if cancel_for_stream.is_cancelled(chat_generation) {
                     return;
@@ -1322,6 +1323,11 @@ fn run_ai_chat_request(
                     emit_pet_event(&app_for_chunks, pet_event);
                 }
                 if event.phase != ToolPhase::Planned {
+                    let succeeded =
+                        event.phase == ToolPhase::Finished && event.success != Some(false);
+                    if let Ok(mut outcomes) = tool_outcomes_for_stream.lock() {
+                        outcomes.push((event.tool_name.clone(), succeeded));
+                    }
                     if let Ok(mut summaries) = tool_summaries_for_stream.lock() {
                         let preview = event.result_preview.as_deref().unwrap_or("");
                         summaries.push(format!(
@@ -1334,8 +1340,10 @@ fn run_ai_chat_request(
                         ));
                     }
                 }
-                if event.tool_name == "create_reminder"
-                    && event.phase == ToolPhase::Finished
+                if matches!(
+                    event.tool_name.as_str(),
+                    "create_reminder" | "cancel_reminder"
+                ) && event.phase == ToolPhase::Finished
                     && event.success == Some(true)
                 {
                     let _ = app_for_chunks.emit_to("settings", "reminders-updated", ());
@@ -1391,7 +1399,10 @@ fn run_ai_chat_request(
     };
 
     match stream_result {
-        Ok(reply) => {
+        Ok(answer) => {
+            // Narration that preceded tool calls stays in the bubble only; memory,
+            // speech and the mood reaction keep the reply that followed the last tool.
+            let reply = answer.answer;
             let completed_at = std::time::Instant::now();
             let _ = bubble::finalize_bubble(app, chat_generation);
             // 短期记忆：短锁写入
@@ -1448,48 +1459,12 @@ fn run_ai_chat_request(
                 "{log_prefix} AI 对话流错误"
             );
 
-            let tool_failure = match &e {
-                ChatError::Fatal {
-                    reason, original, ..
-                } if reason == "tool_failure_stop" => parse_tool_failure_stop(original),
-                _ => None,
-            };
-            let user_reply = if let Some((tool_name, _detail)) = tool_failure {
-                if tool_name == "create_reminder" {
-                    "提醒没有创建成功。这次操作没能完成，请检查提醒内容后再试。".to_string()
-                } else {
-                    "这次操作没有完成。执行过程遇到问题，请检查授权和设置后再试。".to_string()
-                }
-            } else {
-                // 根据 ChatError 分类生成用户友好消息
-                match &e {
-                    ChatError::RecoverableStream { .. } => {
-                        // 部分恢复：模型说了些话但没说完
-                        "回复中途断开了。连接可能不稳定，请稍后重新发送这条消息。".to_string()
-                    }
-                    ChatError::Fatal { reason, .. } => match reason.as_str() {
-                        "network" => "暂时连不上 AI 服务。请检查网络和服务地址后再试。".to_string(),
-                        "auth" => {
-                            "AI 服务没有接受这次请求。API Key 可能不可用，请到设置检查后再试。"
-                                .to_string()
-                        }
-                        "rate_limit" => {
-                            "AI 服务暂时无法继续回复。请求太频繁，请稍等片刻再试。".to_string()
-                        }
-                        "output_limit" => {
-                            "回复到这里达到了长度上限。可以请它接着说，或在设置里调大回复长度上限。"
-                                .to_string()
-                        }
-                        "content_filter" => {
-                            "服务没有继续生成回复。可以换一种问法后再试。".to_string()
-                        }
-                        "max_turns" => {
-                            "这次没有完成回复。需要处理的步骤太多，请把问题拆小后再试。".to_string()
-                        }
-                        _ => "这次没能完成回复。AI 服务返回了异常，请稍后再试。".to_string(),
-                    },
-                }
-            };
+            // A finished side effect must not be repeated by resending the message.
+            let outcomes = tool_outcomes
+                .lock()
+                .map(|outcomes| outcomes.clone())
+                .unwrap_or_default();
+            let user_reply = chat_failure_reply(&e, &outcomes);
             finish_chat_feedback(app, chat_generation, &format!("\n\n{user_reply}"));
             emit_pet_event(
                 app,

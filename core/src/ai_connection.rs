@@ -323,6 +323,18 @@ pub enum Probe {
     Image,
 }
 
+impl Probe {
+    /// Stable lowercase name for usage records and logs.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Text => "text",
+            Self::Stream => "stream",
+            Self::Tool => "tool",
+            Self::Image => "image",
+        }
+    }
+}
+
 fn probe_body(config: &AiConfig, probe: Probe) -> serde_json::Value {
     use serde_json::json;
     let mut body = request_body(&config.model, is_official_endpoint(&config.base_url));

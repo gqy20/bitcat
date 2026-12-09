@@ -44,6 +44,7 @@ fn main() -> Result<()> {
             ["-p", "bitcat-core", "-E", "not test(/prop_/)"],
             Some(("PROPTEST_CASES", "32")),
         ),
+        Some("test-live-reminders") => run_live_reminders(),
         Some("audit-usage") => {
             let mut days = 0u32;
             let mut iter = args.peekable();
@@ -294,6 +295,37 @@ fn nextest_available() -> bool {
         .unwrap_or(false)
 }
 
+/// 真实模型的提醒验收：经本机网关调用模型，产生用量，所以测试默认 `#[ignore]`。
+///
+/// 模型与轮数由测试自己读取：`BITCAT_LIVE_MODELS` 逗号分隔模型，
+/// `BITCAT_LIVE_REPEATS` 每个模型跑几轮。
+fn run_live_reminders() -> Result<()> {
+    copy_config_cmd(PathBuf::from("core"))?;
+    if !nextest_available() {
+        return Err(
+            "test-live-reminders 需要 cargo-nextest（安装：cargo install cargo-nextest --locked）"
+                .into(),
+        );
+    }
+    let status = Command::new("cargo")
+        .args([
+            "nextest",
+            "run",
+            "-p",
+            "bitcat-core",
+            "--run-ignored",
+            "only",
+            "--no-capture",
+            "-E",
+            "test(~live_reminder_acceptance)",
+        ])
+        .status()?;
+    if !status.success() {
+        return Err(format!("cargo nextest failed with status: {status}").into());
+    }
+    Ok(())
+}
+
 fn parse_package_args(args: Vec<String>) -> Result<PackageOptions> {
     let mut version = None;
     let mut target = None;
@@ -506,6 +538,7 @@ xtask commands:
   prepare-exe --out-dir <path>
   clean-dist
   test | test-core | test-app | test-fast
+  test-live-reminders          真实模型提醒验收（本机网关，产生用量；BITCAT_LIVE_MODELS / BITCAT_LIVE_REPEATS）
   audit-usage [--days N]        F2 功能使用审计：读 ~/.bitcat/logs/ 埋点出报告
   logs analyze <zip>            分析其他设备导出的诊断包（多源合并 + chat 链路）
 

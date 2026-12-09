@@ -1070,14 +1070,15 @@ pub async fn cmd_settings_test_ai(
         Err(_) => return Ok(ConnectionCheck::local(ConnectionStatus::MissingKey)),
     };
     use bitcat_core::ai_connection::{check_capability, Probe};
-    let result = check_capability(&config, capability.unwrap_or(Probe::Text)).await;
+    let probe = capability.unwrap_or(Probe::Text);
+    let result = check_capability(&config, probe).await;
     info!(status = ?result.status, elapsed_ms = result.elapsed_ms, "[settings] AI connection check");
     if let Some(usage) = result.usage.clone() {
         use bitcat_core::token_tracker::{new_session_id, record_token_usage, TokenCategory};
         record_token_usage(
             &TokenRecord::new(new_session_id(), TokenCategory::Chat, &config.model, usage)
                 .with_elapsed_ms(result.elapsed_ms)
-                .with_extra("connection_check"),
+                .with_extra(format!("connection_check:{}", probe.as_str())),
         );
     }
     Ok(result)
