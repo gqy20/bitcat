@@ -4,6 +4,7 @@
 //! a compact game payload. Keeping validation here lets the frontend stay focused on
 //! gameplay while invalid packs fail before the game window opens.
 
+use crate::lenient::{u8_or_string, u32_or_string};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -41,6 +42,7 @@ pub struct VocabEntry {
     #[serde(default)]
     pub tags: Vec<String>,
     #[serde(default = "default_difficulty")]
+    #[serde(deserialize_with = "u8_or_string")]
     pub difficulty: u8,
 }
 
@@ -54,8 +56,10 @@ pub struct SnakeVocabConfig {
     #[serde(default = "default_mode")]
     pub mode: String,
     #[serde(default = "default_answer_count")]
+    #[serde(deserialize_with = "u32_or_string")]
     pub answer_count: u32,
     #[serde(default = "default_target_correct")]
+    #[serde(deserialize_with = "u32_or_string")]
     pub target_correct: u32,
     pub entries: Vec<VocabEntry>,
 }
@@ -206,6 +210,29 @@ mod tests {
         assert_eq!(config.mode, "meaning_choice");
         assert_eq!(config.answer_count, 4);
         assert_eq!(config.target_correct, default_target_correct());
+    }
+
+    /// The model fills this config in through `start_game`; some gateway models
+    /// write its numbers as strings.
+    #[test]
+    fn snake_vocab_config_accepts_numeric_strings() {
+        let config: SnakeVocabConfig = serde_json::from_value(serde_json::json!({
+            "answer_count": "4",
+            "target_correct": "8",
+            "entries": [{"id": "a", "term": "apple", "meaning": "苹果", "difficulty": "2"}]
+        }))
+        .unwrap();
+        assert_eq!(config.mode, "meaning_choice");
+        assert_eq!(config.answer_count, 4);
+        assert_eq!(config.target_correct, 8);
+        assert_eq!(config.entries[0].difficulty, 2);
+        assert!(
+            serde_json::from_value::<SnakeVocabConfig>(serde_json::json!({
+                "entries": [],
+                "answer_count": "four"
+            }))
+            .is_err()
+        );
     }
 
     #[test]

@@ -20,6 +20,7 @@ use crate::ai_connection::completion_model;
 use crate::permission_hook;
 use crate::permission_hook::PermissionHook;
 use crate::prompts::PromptsConfig;
+use crate::reasoning_text::{ReasoningText, strip_reasoning_tags};
 use crate::reminder::{UNCONFIRMED_MULTI_CANCEL_REASON, UNCONFIRMED_NEXT_CANCEL_REASON};
 use crate::token_tracker::{
     TokenCategory, TokenRecord, TokenUsage, new_session_id, record_token_usage,
@@ -761,7 +762,7 @@ impl PetAgent {
                 tool_call_count: 0,
             });
         }
-        Ok(response.output())
+        Ok(strip_reasoning_tags(&response.output()))
     }
 
     fn record_completion_call(&self, session_id: &str, call: &CompletionCall, fallback: bool) {
@@ -847,6 +848,9 @@ impl PetAgent {
 
         let mut accumulated = String::new();
         let mut answer = String::new();
+        let mut reasoning = ReasoningText::default();
+        // The text as it arrived, for recognising a final response that repeats it.
+        let mut raw_streamed = String::new();
         let mut chunk_count = 0u32;
         let mut tool_call_count = 0u32;
         let started = std::time::Instant::now();
@@ -863,6 +867,13 @@ impl PetAgent {
                     text,
                     ..
                 }))) => {
+                    // Reasoning tags a gateway left in the text never reach
+                    // the bubble, speech or memory.
+                    raw_streamed.push_str(&text);
+                    let text = reasoning.push(&text);
+                    if text.is_empty() {
+                        continue;
+                    }
                     if !writing_active {
                         writing_active = true;
                         on_event(AgentStreamEvent::Status {
@@ -910,11 +921,14 @@ impl PetAgent {
                 Ok(MultiTurnStreamItem::FinalResponse(res)) => {
                     saw_final_response = true;
                     // Some providers emit text only in the final response.
-                    let final_text = res.output();
-                    if !final_text.is_empty() && !accumulated.ends_with(&final_text) {
+                    let final_raw = res.output();
+                    if !final_raw.is_empty() && !raw_streamed.ends_with(&final_raw) {
+                        let final_text = reasoning.push(&final_raw);
                         accumulated.push_str(&final_text);
                         answer.push_str(&final_text);
-                        on_event(AgentStreamEvent::Text { text: final_text });
+                        if !final_text.is_empty() {
+                            on_event(AgentStreamEvent::Text { text: final_text });
+                        }
                     }
                 }
                 Ok(MultiTurnStreamItem::ToolResult { tool_result }) => {
@@ -1019,6 +1033,13 @@ impl PetAgent {
                 }
             }
         }
+        // A tag a chunk cut in half was still waiting when the reply ended.
+        let tail = reasoning.finish();
+        if !tail.is_empty() {
+            accumulated.push_str(&tail);
+            answer.push_str(&tail);
+            on_event(AgentStreamEvent::Text { text: tail });
+        }
         let accumulated_chars = accumulated.chars().count();
         if accumulated.trim().is_empty() && tool_call_count == 0 {
             warn!(
@@ -1120,13 +1141,16 @@ const SEARCH_MEMORY_TOOL: ToolSpec = ToolSpec {
     description: "Search grep-first long-term memory with text, tags, source, and importance filters.",
     guidance: &[
         "用户问你记不记得、喜欢什么或说过什么时先检索再回答，没查过不要说没有记录",
-        "没有匹配时用 source=\"remember_tool\" 不带 query 再查一次，列出用户明确让你记住的事",
+        "文字检索没有匹配时，结果会附上用户明确让你记住的事，不需要为此再查一次",
     ],
 };
 const REMEMBER_TOOL: ToolSpec = ToolSpec {
     name: "remember",
     description: "Store an explicit durable long-term memory note with optional importance and tags.",
-    guidance: &["只保存用户明确要求记住或确有长期价值的信息"],
+    guidance: &[
+        "只保存用户明确要求记住或确有长期价值的信息",
+        "说“记住了/已保存”之前必须先调用 remember 并确认成功；没有调用就不要声称记住",
+    ],
 };
 const CREATE_REMINDER_DESC: &str = "Create a deterministic local reminder that will pop up later. Field rules are strict: \
 for one-shot relative requests like 'in 3 minutes' or '3 minutes later', use schedule_kind='once' and delay_minutes as a number; \
@@ -1134,12 +1158,14 @@ for one-shot clock-time requests like 'today at 10:00', '10点提醒我', or 'to
 for repeated requests like 'every 30 minutes', use schedule_kind='interval' and interval_minutes as a number; \
 for daily repeated requests like 'every day at 09:00', use schedule_kind='daily' and daily_time as 'HH:MM'. \
 Do not use daily for a single clock-time reminder. Do not put numbers in string fields except inside formatted time strings. If creation fails, tell the user it was not created instead of claiming success. \
-Relative requests ('in N minutes') do not need the current time: call create_reminder directly without get_time.";
+Relative requests ('in N minutes') do not need the current time: call create_reminder directly without get_time. \
+Set time_from_user=true only when the user's words give the time or delay; when the user gave no time, ask instead of choosing one.";
 const CREATE_REMINDER_TOOL: ToolSpec = ToolSpec {
     name: "create_reminder",
     description: CREATE_REMINDER_DESC,
     guidance: &[
         "只有用户明确要求提醒时才创建；用户只是提到某个时间或安排时，先问一句要不要提醒",
+        "用户没说时间就先问，不要先设一个默认时间再让用户改；time_from_user 只在用户自己说了时间或时长时为 true",
         "几分钟/几小时后提醒我：schedule_kind=once，delay_minutes 用数字",
         "相对时间的提醒不必先调用 get_time，直接用 delay_minutes 创建",
         "“今天/明天/周几”这类日期先调用 get_time 核对，不要自己推算",
@@ -1193,6 +1219,8 @@ const START_GAME_TOOL: ToolSpec = ToolSpec {
     name: "start_game",
     description: "启动内置小游戏。kind 只能是 snake、memory、catch、battle、gomoku、arena、beads、invasion；用户说玩游戏、来一局、下五子棋、猫猫擂台、拼豆、像素拼豆、桌面入侵、守护桌面或玩贪吃蛇时使用。用户要求背单词、练词汇、指定主题/难度词汇时，kind=snake 并提供 vocab_pack。",
     guidance: &[
+        "用户提出玩或练的时候直接启动，不要再问要不要开始",
+        "title 只传一个短字符串，不传对象",
         "snake 背单词组卷：vocab_pack.mode=\"meaning_choice\"，answer_count 默认 4，target_correct 建议 8-12",
         "每个 vocab_pack.entries 项必须有 id、term、meaning；distractors 给 3 个中文干扰项，不能重复正确释义",
         "词表按用户主题生成：如编程、四级、英语面试、日常；不要生成过长词表，建议 8-16 个 entries",
@@ -1727,7 +1755,7 @@ mod tests {
         };
         let create_args = |title: &str, minutes: i64| {
             serde_json::from_value::<crate::tools::CreateReminderArgs>(serde_json::json!({
-                "title": title, "schedule_kind": "once", "delay_minutes": minutes
+                "title": title, "schedule_kind": "once", "delay_minutes": minutes, "time_from_user": true
             }))
             .unwrap()
         };
@@ -1880,7 +1908,7 @@ mod tests {
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
-        let create = |title| json!({"title":title,"schedule_kind":"once","delay_minutes":10});
+        let create = |title| json!({"title":title,"schedule_kind":"once","delay_minutes":10,"time_from_user":true});
         let mut target_id = String::new();
         for scenario in ["create", "disconnect", "cancel", "write_failure"] {
             let server = MockServer::start().await;
@@ -2230,7 +2258,7 @@ mod tests {
             .respond_with(reply(
                 json!({"type":"tool_use","id":"toolu_bad_time","name":"create_reminder","input":{}}),
                 json!({"type":"input_json_delta","partial_json":
-                    json!({"title":"开会","schedule_kind":"once","at":"明天九点"}).to_string()}),
+                    json!({"title":"开会","schedule_kind":"once","at":"明天九点","time_from_user":true}).to_string()}),
                 "tool_use",
             ))
             .up_to_n_times(1)
@@ -2242,7 +2270,7 @@ mod tests {
             .respond_with(reply(
                 json!({"type":"tool_use","id":"toolu_good_time","name":"create_reminder","input":{}}),
                 json!({"type":"input_json_delta","partial_json":
-                    json!({"title":"开会","schedule_kind":"once","delay_minutes":15}).to_string()}),
+                    json!({"title":"开会","schedule_kind":"once","delay_minutes":15,"time_from_user":true}).to_string()}),
                 "tool_use",
             ))
             .up_to_n_times(1)
@@ -2827,6 +2855,7 @@ data: [DONE]"#;
         assert!(create_schema.contains("schedule_kind"));
         assert!(create_schema.contains("delay_minutes"));
         assert!(create_schema.contains("interval_minutes"));
+        assert!(create_schema.contains("time_from_user"));
 
         let list = tool_def(&ListRemindersTool);
         assert_eq!(list.name, "list_reminders");

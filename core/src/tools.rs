@@ -15,6 +15,7 @@ use crate::action::launch_program;
 use crate::agent_reaction::MemoryCandidate;
 use crate::dance::{DanceDef, DanceStep};
 use crate::game_request::{StartGameKind, StartGameRequest, request_start_game};
+use crate::lenient::{f64_or_string, isize_or_string, optional_u8, optional_u32, optional_usize};
 use crate::logging::log_preview;
 use crate::memory::{LongTermMemory, LongTermMemoryQuery};
 use crate::minigame::{GameDef, validate_game_def};
@@ -66,6 +67,8 @@ fn shell_timeout() -> Duration {
 const MAX_OUTPUT_CHARS: usize = 8000;
 const DEFAULT_MEMORY_TOOL_BUDGET_CHARS: usize = 12_000;
 const DEFAULT_LONG_TERM_MEMORY_MAX_ENTRIES: usize = 200;
+/// Notes listed when a text search matches nothing, most important and newest first.
+const EXPLICIT_NOTES_FALLBACK_LIMIT: usize = 5;
 
 // ---- Tool 参数定义 ----
 
@@ -131,7 +134,10 @@ impl GetTimeFormat {
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
 pub struct RecentScreenshotsArgs {
     /// 返回的记录数量，默认 3。
-    #[serde(default = "default_screenshot_count")]
+    #[serde(
+        default = "default_screenshot_count",
+        deserialize_with = "optional_u32"
+    )]
     pub count: Option<u32>,
 }
 
@@ -143,6 +149,7 @@ fn default_screenshot_count() -> Option<u32> {
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
 pub struct SearchMemoryArgs {
     /// Text query used for explainable keyword retrieval.
+    #[serde(default)]
     pub query: String,
     /// Optional tags that every returned entry must contain.
     #[serde(default)]
@@ -151,13 +158,13 @@ pub struct SearchMemoryArgs {
     #[serde(default)]
     pub source: Option<String>,
     /// Optional minimum importance from 1 to 5.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "optional_u8")]
     pub min_importance: Option<u8>,
     /// Character budget for returned memory context.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "optional_usize")]
     pub limit_chars: Option<usize>,
     /// Maximum number of memory entries to return. Defaults to 20.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "optional_usize")]
     pub limit: Option<usize>,
 }
 
@@ -167,7 +174,7 @@ pub struct RememberArgs {
     /// Durable memory text to store.
     pub text: String,
     /// Optional importance from 1 to 5. Defaults to 4.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "optional_u8")]
     pub importance: Option<u8>,
     /// Optional review/search tags.
     #[serde(default)]
@@ -402,6 +409,11 @@ pub fn execute_recent_screenshots(
 }
 
 /// Search an already-loaded long-term memory store with structured filters.
+///
+/// A text search that matches nothing also lists the notes the user explicitly
+/// asked to remember: the wording of a question ("喜欢什么饮料") need not share a
+/// word with what was remembered ("我不喝咖啡"), and a plain "no match" let
+/// models answer that nothing was remembered.
 pub fn execute_search_memory(args: &SearchMemoryArgs, store: &LongTermMemory) -> ToolResult {
     let query = args.query.trim();
     if query.is_empty() && args.tags.is_empty() && args.source.is_none() {
@@ -413,29 +425,48 @@ pub fn execute_search_memory(args: &SearchMemoryArgs, store: &LongTermMemory) ->
         .unwrap_or(DEFAULT_MEMORY_TOOL_BUDGET_CHARS)
         .clamp(200, DEFAULT_MEMORY_TOOL_BUDGET_CHARS);
     let limit = args.limit.unwrap_or(20).clamp(1, 50);
+    let source = args.source.as_ref().and_then(|s| {
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        }
+    });
     let result = store.search_results_with(
         &LongTermMemoryQuery {
             text: query.to_string(),
             tags: normalize_memory_tags(&args.tags),
-            source: args.source.as_ref().and_then(|s| {
-                let trimmed = s.trim();
-                if trimmed.is_empty() {
-                    None
-                } else {
-                    Some(trimmed.to_string())
-                }
-            }),
+            source: source.clone(),
             min_importance: args.min_importance.map(|v| v.clamp(1, 5)),
         },
         budget,
         limit,
     );
 
-    if result.is_empty() {
-        ToolResult::ok("No matching long-term memory found.")
-    } else {
-        ToolResult::ok(result)
+    if !result.is_empty() {
+        return ToolResult::ok(result);
     }
+    // Only a plain text search falls back. A search narrowed by tags or source
+    // was looking for something specific and keeps its plain "no match".
+    if !query.is_empty() && args.tags.is_empty() && source.is_none() {
+        let explicit = store.search_results_with(
+            &LongTermMemoryQuery {
+                text: String::new(),
+                tags: Vec::new(),
+                source: Some("remember_tool".to_string()),
+                min_importance: None,
+            },
+            budget,
+            EXPLICIT_NOTES_FALLBACK_LIMIT,
+        );
+        if !explicit.is_empty() {
+            return ToolResult::ok(format!(
+                "No long-term memory matched `{query}`. Notes the user explicitly asked you to remember:\n{explicit}Use them only when they answer the question; otherwise tell the user you have no record."
+            ));
+        }
+    }
+    ToolResult::ok("No matching long-term memory found.")
 }
 
 /// Search the persisted long-term memory store.
@@ -500,7 +531,7 @@ pub fn execute_remember(args: &RememberArgs) -> ToolResult {
         Err(e) => {
             debug!(error = %e, "remember could not update the store");
             ToolResult::err(
-                "The note was NOT saved because the local memory file cannot be updated right now. Tell the user, in their language, that it was not saved; never claim you will remember it.",
+                "The note was NOT saved because the local memory file cannot be updated right now. Start by telling the user, in their language, that it was not saved. Do not say 记住了, 记下了 or 已保存, not even to take it back afterwards, and never claim you will remember it.",
             )
         }
     }
@@ -527,6 +558,9 @@ fn reminder_failure_message(error: &str) -> String {
         ReminderFailure::ReadStore | ReminderFailure::WriteStore => format!(
             "Reminder was NOT created because {}. Tell the user, in their language, that the reminder was not created because of this and that they can try again later. Never say it was set.",
             reminder_failure_summary(error)
+        ),
+        ReminderFailure::Validation if error == crate::reminder::TIME_NOT_FROM_USER => format!(
+            "Reminder was NOT created because {error}. Ask the user when they want to be reminded; do not choose a time yourself. If the user's own words did give the time, call create_reminder again with time_from_user=true. Tell them, in their language, that the reminder is not set yet. Never say it was set."
         ),
         ReminderFailure::Validation => format!(
             "Reminder was NOT created because {error}. Correct the arguments and retry only when the user's request already gives the answer; otherwise ask the user. Tell them, in their language, that the reminder is not set yet. Never say it was set."
@@ -655,19 +689,32 @@ pub struct HotkeyArgs {
     /// 按键列表，如 ["ctrl", "alt", "tab"]。
     pub keys: Vec<String>,
     /// 按键保持时间（秒），默认 0。
-    #[serde(default)]
+    #[serde(default, deserialize_with = "f64_or_string")]
     pub hold: f64,
 }
 
 /// 模拟键盘快捷键
 pub fn execute_hotkey(args: &HotkeyArgs) -> ToolResult {
-    debug!(keys = ?args.keys, hold = args.hold, "AI 模拟快捷键");
+    let hold = clamp_hotkey_hold(args.hold);
+    debug!(keys = ?args.keys, hold, "AI 模拟快捷键");
     let key_refs: Vec<&str> = args.keys.iter().map(|s| s.as_str()).collect();
-    match crate::hotkey::trigger_hotkey(&key_refs, args.hold) {
+    match crate::hotkey::trigger_hotkey(&key_refs, hold) {
         Ok(()) => ToolResult::ok(format!("已发送快捷键: {}", args.keys.join("+"))),
         Err(e) => ToolResult::err(format!(
             "The shortcut was NOT sent: {e}. Tell the user, in their language, that the keys were not pressed; never say they were."
         )),
+    }
+}
+
+/// Longest key hold one call may wait, so a tool call cannot stall the chat loop.
+const MAX_HOTKEY_HOLD_SECS: f64 = 10.0;
+
+/// Bring a hold length into the range the tool actually waits.
+fn clamp_hotkey_hold(hold: f64) -> f64 {
+    if hold.is_finite() {
+        hold.clamp(0.0, MAX_HOTKEY_HOLD_SECS)
+    } else {
+        0.0
     }
 }
 
@@ -693,6 +740,7 @@ pub fn execute_clipboard(_args: &ClipboardArgs) -> ToolResult {
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
 pub struct ForegroundArgs {
     /// 目标窗口的句柄（整数）。
+    #[serde(deserialize_with = "isize_or_string")]
     pub hwnd: isize,
 }
 
@@ -720,10 +768,10 @@ pub struct PerformDanceArgs {
     /// 步骤，建议 3-8 步。
     pub steps: Vec<DanceStep>,
     /// 轮数：空/1 单次，0 无限，>=2 固定轮。
-    #[serde(default)]
+    #[serde(default, deserialize_with = "optional_u32")]
     pub loops: Option<u32>,
     /// 播放上限毫秒。
-    #[serde(default)]
+    #[serde(default, deserialize_with = "optional_u32")]
     pub duration_ms: Option<u32>,
 }
 
@@ -801,10 +849,10 @@ pub struct PlayDanceArgs {
     /// 舞蹈名。
     pub name: String,
     /// 轮数：空/1 单次，0 无限，>=2 固定轮。
-    #[serde(default)]
+    #[serde(default, deserialize_with = "optional_u32")]
     pub loops: Option<u32>,
     /// 播放上限毫秒。
-    #[serde(default)]
+    #[serde(default, deserialize_with = "optional_u32")]
     pub duration_ms: Option<u32>,
 }
 
@@ -1212,6 +1260,48 @@ mod tests {
     }
 
     #[test]
+    fn search_without_a_match_lists_what_the_user_asked_to_remember() {
+        let mut store = LongTermMemory {
+            entries: Vec::new(),
+        };
+        execute_remember_into(
+            &RememberArgs {
+                text: "我不喝咖啡".into(),
+                importance: None,
+                tags: Vec::new(),
+            },
+            &mut store,
+            10,
+        );
+        let search = |query: &str, source: Option<&str>| {
+            execute_search_memory(
+                &SearchMemoryArgs {
+                    query: query.into(),
+                    tags: Vec::new(),
+                    source: source.map(str::to_string),
+                    min_importance: None,
+                    limit_chars: None,
+                    limit: None,
+                },
+                &store,
+            )
+        };
+
+        // The question shares no word with the note that answers it.
+        let miss = search("喜欢的饮料", None);
+        assert!(miss.success);
+        assert!(
+            miss.output
+                .starts_with("No long-term memory matched `喜欢的饮料`")
+        );
+        assert!(miss.output.contains("我不喝咖啡"));
+
+        // A search narrowed by source keeps its plain "no match".
+        let narrowed = search("喜欢的饮料", Some("agent_reaction"));
+        assert_eq!(narrowed.output, "No matching long-term memory found.");
+    }
+
+    #[test]
     fn test_execute_remember_into_normalizes_tags_and_importance() {
         let mut store = LongTermMemory {
             entries: Vec::new(),
@@ -1422,6 +1512,14 @@ mod tests {
     }
 
     #[test]
+    fn a_time_the_user_did_not_give_tells_the_model_to_ask_or_set_the_flag() {
+        let message = reminder_failure_message(crate::reminder::TIME_NOT_FROM_USER);
+        assert!(message.contains("Ask the user when they want to be reminded"));
+        assert!(message.contains("time_from_user=true"));
+        assert!(!message.contains("try again later"));
+    }
+
+    #[test]
     fn storage_failures_hide_system_details_from_the_model() {
         let message = reminder_failure_message("create reminder dir failed: os error 183");
         assert!(message.contains("本机的提醒存储暂时写不进去"));
@@ -1520,6 +1618,105 @@ mod tests {
         let def = build_start_game_def(&args).unwrap().unwrap();
         assert_eq!(def.title, "编程词汇");
         assert_eq!(def.snake_vocab.unwrap().target_correct, 3);
+    }
+
+    /// Some gateway models write numbers as strings. Every numeric field a model
+    /// fills in must accept both spellings and keep advertising a number.
+    #[test]
+    fn tool_numbers_accept_numbers_or_numeric_strings() {
+        let search: SearchMemoryArgs = serde_json::from_value(serde_json::json!({
+            "source": "remember_tool",
+            "min_importance": "3",
+            "limit_chars": "2000",
+            "limit": "5"
+        }))
+        .unwrap();
+        assert!(
+            search.query.is_empty(),
+            "a source-only search needs no query"
+        );
+        assert_eq!(search.min_importance, Some(3));
+        assert_eq!(search.limit_chars, Some(2000));
+        assert_eq!(search.limit, Some(5));
+
+        let remember: RememberArgs = serde_json::from_value(serde_json::json!({
+            "text": "不喝咖啡",
+            "importance": "4"
+        }))
+        .unwrap();
+        assert_eq!(remember.importance, Some(4));
+
+        let screenshots: RecentScreenshotsArgs =
+            serde_json::from_value(serde_json::json!({"count": "5"})).unwrap();
+        assert_eq!(screenshots.count, Some(5));
+
+        let hotkey: HotkeyArgs = serde_json::from_value(serde_json::json!({
+            "keys": ["alt", "tab"],
+            "hold": "0.5"
+        }))
+        .unwrap();
+        assert_eq!(hotkey.hold, 0.5);
+
+        let foreground: ForegroundArgs =
+            serde_json::from_value(serde_json::json!({"hwnd": "12345"})).unwrap();
+        assert_eq!(foreground.hwnd, 12345);
+
+        let dance: PerformDanceArgs = serde_json::from_value(serde_json::json!({
+            "name": "cheer",
+            "loops": "2",
+            "duration_ms": "8000",
+            "steps": [{"action": "jump", "duration_ms": "300", "repeat": "2"}]
+        }))
+        .unwrap();
+        assert_eq!(dance.loops, Some(2));
+        assert_eq!(dance.duration_ms, Some(8000));
+        assert_eq!(dance.steps[0].duration_ms, 300);
+        assert_eq!(dance.steps[0].repeat, 2);
+        assert!(dance_def_from_args(&dance).is_ok());
+
+        let play: PlayDanceArgs = serde_json::from_value(serde_json::json!({
+            "name": "spin",
+            "loops": "3",
+            "duration_ms": "5000"
+        }))
+        .unwrap();
+        assert_eq!(play.loops, Some(3));
+        assert_eq!(play.duration_ms, Some(5000));
+
+        // The schema still asks for numbers; only decoding is lenient.
+        let schema = serde_json::to_value(schemars::schema_for!(PerformDanceArgs)).unwrap();
+        assert_eq!(
+            schema["properties"]["loops"]["type"],
+            serde_json::json!(["integer", "null"])
+        );
+        assert_eq!(
+            schema["$defs"]["DanceStep"]["properties"]["duration_ms"]["type"],
+            serde_json::json!("integer")
+        );
+
+        // Values that are not numbers stay rejected.
+        assert!(
+            serde_json::from_value::<RememberArgs>(
+                serde_json::json!({"text": "x", "importance": "high"})
+            )
+            .is_err()
+        );
+        assert!(
+            serde_json::from_value::<PerformDanceArgs>(serde_json::json!({
+                "name": "cheer",
+                "steps": [{"action": "jump", "duration_ms": "soon"}]
+            }))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn hotkey_hold_is_bounded() {
+        assert_eq!(clamp_hotkey_hold(0.5), 0.5);
+        assert_eq!(clamp_hotkey_hold(600.0), MAX_HOTKEY_HOLD_SECS);
+        assert_eq!(clamp_hotkey_hold(-1.0), 0.0);
+        assert_eq!(clamp_hotkey_hold(f64::NAN), 0.0);
+        assert_eq!(clamp_hotkey_hold(f64::INFINITY), 0.0);
     }
 
     #[test]

@@ -3,6 +3,7 @@
 //! 舞蹈 = 按时间轴切换 sprite 动作帧的序列。AI 通过 perform_dance 工具
 //! 直接提交 DanceDef，序列化为 YAML 存入 ~/.bitcat/dances/。
 
+use crate::lenient::u32_or_string;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -35,10 +36,10 @@ pub struct DanceStep {
     /// 动作。
     pub action: DanceAction,
     /// 毫秒，80-5000。
-    #[serde(rename = "duration_ms")]
+    #[serde(rename = "duration_ms", deserialize_with = "u32_or_string")]
     pub duration_ms: u32,
     /// 重复，1-8。
-    #[serde(default = "default_repeat")]
+    #[serde(default = "default_repeat", deserialize_with = "u32_or_string")]
     pub repeat: u32,
 }
 
@@ -361,6 +362,15 @@ mod tests {
         let yaml = "action: jump\nduration_ms: 300";
         let step: DanceStep = serde_yaml::from_str(yaml).unwrap();
         assert_eq!(step.repeat, 1);
+    }
+
+    /// A model may write the numbers of a step as strings.
+    #[test]
+    fn dance_step_accepts_numeric_strings() {
+        let yaml = "action: jump\nduration_ms: \"300\"\nrepeat: \"2\"";
+        let step: DanceStep = serde_yaml::from_str(yaml).unwrap();
+        assert_eq!(step.duration_ms, 300);
+        assert_eq!(step.repeat, 2);
     }
 
     // === DanceDef 序列化/反序列化 ===

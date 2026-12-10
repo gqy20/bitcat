@@ -139,68 +139,23 @@ pub struct CreateReminderArgs {
     #[serde(default)]
     pub at: Option<String>,
     /// Relative delay in minutes for one-shot reminders like "in 3 minutes". JSON number, not a string.
-    #[serde(default, deserialize_with = "deserialize_minutes")]
+    #[serde(default, deserialize_with = "crate::lenient::optional_u32")]
     pub delay_minutes: Option<u32>,
     /// Interval in minutes for repeated interval reminders like "every 30 minutes". JSON number, not a string.
-    #[serde(default, deserialize_with = "deserialize_minutes")]
+    #[serde(default, deserialize_with = "crate::lenient::optional_u32")]
     pub interval_minutes: Option<u32>,
     /// Local clock time for daily repeated reminders only, such as "09:00". Do not use for one-shot reminders.
     #[serde(default)]
     pub daily_time: Option<String>,
+    /// True when the user's own words give this time or delay, even one you had to work out
+    /// ("明天九点", "next Monday", "20 minutes later"). Keep it false when the user gave no
+    /// time and you picked or guessed one: the reminder is then refused so that you ask instead.
+    #[serde(default)]
+    pub time_from_user: bool,
 }
 
-/// Read a minute count from either a JSON number or a numeric string.
-///
-/// The schema asks for a number, but some gateway models send `"15"`. Rejecting
-/// the whole call over that spelling would lose a valid reminder, so the string
-/// form is accepted when it parses as a whole, non-negative count.
-fn deserialize_minutes<'de, D>(deserializer: D) -> Result<Option<u32>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    struct MinutesVisitor;
-
-    impl<'de> serde::de::Visitor<'de> for MinutesVisitor {
-        type Value = Option<u32>;
-
-        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            formatter.write_str("a whole number of minutes or null")
-        }
-
-        fn visit_unit<E>(self) -> Result<Self::Value, E> {
-            Ok(None)
-        }
-
-        fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<Self::Value, E> {
-            u32::try_from(value)
-                .map(Some)
-                .map_err(|_| E::custom("minutes are too large"))
-        }
-
-        fn visit_i64<E: serde::de::Error>(self, value: i64) -> Result<Self::Value, E> {
-            u32::try_from(value)
-                .map(Some)
-                .map_err(|_| E::custom("minutes must not be negative"))
-        }
-
-        fn visit_f64<E: serde::de::Error>(self, value: f64) -> Result<Self::Value, E> {
-            if value < 0.0 || value.fract() != 0.0 || value > u32::MAX as f64 {
-                return Err(E::custom("minutes must be a whole, non-negative number"));
-            }
-            Ok(Some(value as u32))
-        }
-
-        fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
-            value
-                .trim()
-                .parse::<u32>()
-                .map(Some)
-                .map_err(|_| E::custom("minutes must be a whole, non-negative number"))
-        }
-    }
-
-    deserializer.deserialize_any(MinutesVisitor)
-}
+/// Validation error for a reminder whose time the user never mentioned.
+pub const TIME_NOT_FROM_USER: &str = "the user has not given this time";
 
 /// Agent-facing arguments for listing reminders.
 #[derive(Debug, Clone, Default, Deserialize, Serialize, JsonSchema)]
@@ -489,6 +444,9 @@ fn create_reminder_in_path(
     args: &CreateReminderArgs,
     now: DateTime<Local>,
 ) -> Result<ReminderRecord, String> {
+    if !args.time_from_user {
+        return Err(TIME_NOT_FROM_USER.to_string());
+    }
     let title = clean_required(&args.title, MAX_TITLE_CHARS, "title")?;
     let message = args
         .message
@@ -948,6 +906,7 @@ mod tests {
                 delay_minutes: None,
                 interval_minutes: Some(60),
                 daily_time: None,
+                time_from_user: true,
             },
             fixed_now(),
         )
@@ -973,6 +932,7 @@ mod tests {
                 delay_minutes: Some(3),
                 interval_minutes: None,
                 daily_time: None,
+                time_from_user: true,
             },
             fixed_now(),
         )
@@ -994,6 +954,7 @@ mod tests {
             delay_minutes: None,
             interval_minutes: None,
             daily_time: None,
+            time_from_user: true,
         };
 
         let error =
@@ -1022,6 +983,7 @@ mod tests {
                 delay_minutes: None,
                 interval_minutes: Some(60),
                 daily_time: None,
+                time_from_user: true,
             },
             fixed_now(),
         )
@@ -1051,6 +1013,7 @@ mod tests {
                 delay_minutes: None,
                 interval_minutes: None,
                 daily_time: None,
+                time_from_user: true,
             },
             fixed_now(),
         )
@@ -1081,6 +1044,7 @@ mod tests {
                 delay_minutes: None,
                 interval_minutes: None,
                 daily_time: None,
+                time_from_user: true,
             },
             fixed_now(),
         )
@@ -1115,6 +1079,7 @@ mod tests {
                 delay_minutes: None,
                 interval_minutes: None,
                 daily_time: None,
+                time_from_user: true,
             },
             fixed_now(),
         )
@@ -1153,6 +1118,7 @@ mod tests {
                 delay_minutes: None,
                 interval_minutes: None,
                 daily_time: None,
+                time_from_user: true,
             },
             fixed_now(),
         )
@@ -1179,6 +1145,7 @@ mod tests {
                 delay_minutes: None,
                 interval_minutes: None,
                 daily_time: None,
+                time_from_user: true,
             },
             fixed_now(),
         )
@@ -1202,6 +1169,7 @@ mod tests {
                 delay_minutes: None,
                 interval_minutes: None,
                 daily_time: None,
+                time_from_user: true,
             },
             fixed_now(),
         )
@@ -1246,11 +1214,12 @@ mod tests {
             serde_json::json!("-5"),
             serde_json::json!(1.5),
         ] {
-            let error = serde_json::from_value::<CreateReminderArgs>(serde_json::json!({
-                "title": "喝水", "schedule_kind": "once", "delay_minutes": invalid
-            }))
-            .unwrap_err();
-            assert!(error.to_string().contains("minutes"), "{error}");
+            assert!(
+                serde_json::from_value::<CreateReminderArgs>(serde_json::json!({
+                    "title": "喝水", "schedule_kind": "once", "delay_minutes": invalid
+                }))
+                .is_err()
+            );
         }
 
         // The schema still asks the model for a number; only parsing is lenient.
@@ -1259,6 +1228,37 @@ mod tests {
             schema["properties"]["delay_minutes"]["type"],
             serde_json::json!(["integer", "null"])
         );
+    }
+
+    #[test]
+    fn create_reminder_refuses_a_time_the_user_did_not_give() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("reminders.json");
+        let mut args = CreateReminderArgs {
+            title: "开会".into(),
+            message: None,
+            schedule_kind: CreateReminderKind::Once,
+            at: None,
+            delay_minutes: Some(30),
+            interval_minutes: None,
+            daily_time: None,
+            time_from_user: false,
+        };
+        assert_eq!(
+            create_reminder_in_path(&path, &args, fixed_now()).unwrap_err(),
+            TIME_NOT_FROM_USER
+        );
+        assert!(!path.exists(), "a refused reminder leaves nothing behind");
+
+        args.time_from_user = true;
+        assert!(create_reminder_in_path(&path, &args, fixed_now()).is_ok());
+
+        // A call that leaves the flag out is refused as well.
+        let args: CreateReminderArgs = serde_json::from_value(serde_json::json!({
+            "title": "喝水", "schedule_kind": "once", "delay_minutes": 5
+        }))
+        .unwrap();
+        assert!(!args.time_from_user);
     }
 
     #[test]
@@ -1275,6 +1275,7 @@ mod tests {
                 delay_minutes: None,
                 interval_minutes: None,
                 daily_time: None,
+                time_from_user: true,
             },
             fixed_now(),
         )
@@ -1300,6 +1301,7 @@ mod tests {
                 delay_minutes: None,
                 interval_minutes: Some(60),
                 daily_time: None,
+                time_from_user: true,
             },
             fixed_now(),
         )
