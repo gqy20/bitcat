@@ -275,6 +275,8 @@ panel / AI start_game → ActionBus 内置游戏动作
 3. **B4.3 已完成：工具事件审计日志**：`tool_events.jsonl` 记录成功率、失败/拦截、耗时和短结果预览，不记录大文本。
 4. **B4.4 已做两轮：schema/description 压缩 + 工具政策瘦身**：已低风险压缩 `perform_dance` / `play_dance` 文案，并移除 prompt 中的普通工具目录。真实 token 预算工具暂缓，等工具继续增长或真实日志显示固定 schema 成为瓶颈再做。
 5. **B4.5 暂缓：显式能力包 / dynamic_tools 实验**：当前不阻塞游戏部分。仅在真实数据证明必要时启用，必须 feature flag 可回滚。
+6. **B4.6 已完成：真实模型选工具验收**：`make test-live-tools` 用真实模型、记录型替身和真实 `PermissionHook` 覆盖克制、选对工具、被拦截或失败后的反应（含记忆写不进）、提醒种类和多轮澄清，并统计每个场景的模型调用数；桌面类工具不执行。记录和各模型结果见 [工具选择验收](research/tool-selection-acceptance-2026-12-09.md)。
+7. **B4.7 待做：窗口类工具闭环**：`force_foreground` 需要窗口句柄，但没有工具能列出窗口，模型实际拿不到可用的句柄。先补 `list_windows`（或让 `force_foreground` 按窗口标题匹配），再纳入 `make test-live-tools`。
 
 下一步主线建议：先做 GameDef 持久化和成长权限部分。游戏工具应直接复用 B4 已完成的事件协议、UI 分层和审计日志；不要再引入关键词分类或额外小模型判断。
 

@@ -169,6 +169,8 @@ AI 连接字段优先级：`~/.bitcat/app_settings.json` 覆盖层 > exe 同目�
 
 `chat_stream_with_answer` 把最后一次工具调用之后的正文作为 `answer`；气泡保留全部流式文字，短期记忆、朗读和情绪收尾只用 `answer`，工具调用前的过渡文字（如“我先查一下”）不进入这些后续环节。正文完成先同步保存短期上下文，再交给 `chat_reaction` 的单一有界后台 worker 用 rig `Extractor<AgentReaction>` 提取最终 `PetMood`、可选 speech 和 `memory_candidates`，不等待提取就可执行下一句。提取超时 8 秒，失败 fallback 到 `Idle`；新请求已接收、请求被停止或距正文完成超过 10 秒时不再发布旧反应。自动画像聚合也由该 worker 空闲时运行，`aggregation_interval_min` 单位为分钟，0 关闭；失败按同一间隔冷却重试。
 
+流式正文先经过 `core/src/reasoning_text.rs`：网关留在文本里的推理标签（`<think>…</think>`、`</think_xxxx>`）不进入气泡、朗读和记忆，被分块切断的标签等下一块再判断；没闭合的推理按正文保留，避免整条回复丢失。
+
 对话以错误结束时的用户提示由 `chat_failure_reply` 生成。本次已有成功的副作用工具（提醒创建或取消、记住、启动程序或游戏）时，提示会说明该动作已完成、不用重新发送这句话，避免用户重试造成重复提醒；其余错误按类别给出连接、认证、限流、长度上限等原因；既无文字也无工具调用的空回复按 `empty_response` 中断处理。工具失败结果交给模型时说明发生了什么并要求不要谎报成功：存储和系统错误只给一句可转述的原因，参数校验错误保留具体原因；OS 错误码和保存路径不进入模型上下文。
 
 ### 程序化提醒
@@ -177,13 +179,13 @@ AI Agent 通过 `create_reminder` / `list_reminders` / `cancel_reminder` Tool �
 
 提醒写入使用临时文件 + 原子替换，Windows 下通过 `MoveFileExW(MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)` 刷盘替换。调度器每 5 秒扫描到期提醒，通过统一通知窗口弹出；通知窗口和设置页的完成、稍后、取消、删除操作都会更新 store，并 emit `reminders-updated` 让设置页刷新。`create_reminder` 工具创建失败时必须告诉模型“提醒没有创建成功”，避免 AI 口头承诺但本地没有任务。存储失败时交给模型的是一句可转述的原因（记录读不出来 / 存储写不进去），不带系统错误码；参数校验失败时保留具体原因，让模型能改正参数或向用户确认。
 
-`list_reminders` 对同名提醒追加 `AMBIGUOUS` 标记和提示，要求模型先按时间让用户选择；`cancel_reminder` 的 `user_confirmed_multiple` 只有用户明确要求取消多条时才为 true，否则一次请求只取消一条。`once + at` 的时间早于当前时间（留 1 分钟余量）会被拒绝，结果里带上当前本地时间，让模型确认是今天还是明天。取消已结束的提醒不改 store 也不记事件。`delay_minutes` / `interval_minutes` 的 schema 要求数字，解析时也接受数字字符串，因为部分网关模型会发 `"15"`。智能体创建或取消提醒成功后都会 emit `reminders-updated`。
+`list_reminders` 对同名提醒追加 `AMBIGUOUS` 标记和提示，要求模型先按时间让用户选择；`cancel_reminder` 的 `user_confirmed_multiple` 只有用户明确要求取消多条时才为 true，否则一次请求只取消一条。`once + at` 的时间早于当前时间（留 1 分钟余量）会被拒绝，结果里带上当前本地时间，让模型确认是今天还是明天。取消已结束的提醒不改 store 也不记事件。`create_reminder` 的 `time_from_user` 只有用户自己说了时间或时长才为 true；缺省为 false 时工具拒绝创建，让模型先问时间，避免模型按默认时间先建一条再让用户改。`delay_minutes` / `interval_minutes` 的 schema 要求数字，解析时也接受数字字符串（`core/src/lenient.rs`），因为部分网关模型会发 `"15"`。智能体创建或取消提醒成功后都会 emit `reminders-updated`。
 
 提醒事件写入 `~/.bitcat/logs/reminder_events.jsonl`，生命周期包括 `created` / `create_failed` / `fired` / `completed` / `snoozed` / `cancelled` / `deleted`，存储异常包括 `store_read_failed` / `store_write_failed`。事件记录应保留 `reminder_id`、`source`、`ui_source`、`store_path`、`error`、`file_size`、`head_bytes` 等诊断字段，便于复盘 Hook、通知和设置页之间的问题。
 
 真实模型验收入口：`make test-live-reminders`（或 `cargo run -p xtask -- test-live-reminders`），运行 `agent::tests::live_reminder_acceptance`，经本机 Magpie 调用模型并产生用量；`BITCAT_LIVE_MODELS` 逗号分隔模型，`BITCAT_LIVE_REPEATS` 指定每个模型的轮数。场景覆盖先查时间再建提醒、相对时间直接建提醒、同名提醒取消前先确认、明确要求取消多条、写入失败如实报告。结果记录在 `docs/research/reminder-agent-acceptance-2026-12-09.md`。
 
-选工具验收 `make test-live-tools`（`agent::selection_acceptance::live_tool_selection_acceptance`）用真实模型、记录型替身和真实 `PermissionHook`：桌面类与表演类工具的名称、描述和 schema 与生产一致，只按生产校验器检查参数并记录调用，不执行；权限由隔离设置文件逐场景开关。场景分克制（不该调就不调）、选对工具且参数合法、被拦截后的反应、提醒种类、多轮澄清五组，并统计每个场景的模型调用数。
+选工具验收 `make test-live-tools`（`agent::selection_acceptance::live_tool_selection_acceptance`）用真实模型、记录型替身和真实 `PermissionHook`：桌面类与表演类工具的名称、描述和 schema 与生产一致，只按生产校验器检查参数并记录调用，不执行；权限由隔离设置文件逐场景开关。场景分克制（不该调就不调）、选对工具且参数合法、被拦截后的反应、提醒种类、多轮澄清五组，并统计每个场景的模型调用数。场景、判定和各模型结果见 `docs/research/tool-selection-acceptance-2026-12-09.md`。
 
 ### 截图观察系统
 
@@ -203,7 +205,7 @@ AI Agent 通过 `create_reminder` / `list_reminders` / `cancel_reminder` Tool �
 
 长期记忆写入统一使用 `LongTermMemory::update_latest()`：进程内锁保护读取最新记录、变更和原子替换 JSONL；`remember`、后台候选和设置页删除不得保存旧缓存覆盖最新文件。`load_checked()` 明确返回读取或解析错误，禁止在读取失败后按空文件覆盖。派生 Markdown 失败写诊断，主 JSONL 已成功则不伪报保存失败。此锁只协调当前进程，不提供多实例写入保护。
 
-长期记忆检索坚持 **grep-first**：优先使用一行一条的 JSONL record / Markdown / 稳定字段，让记忆可以被 `rg`、人工审查和大模型共同读取。当前长期记忆主文件是 `~/.bitcat/memory/long_term.jsonl`，保存当前有效记录并同步生成 `long_term.md` 审查视图，通过 `deleted: true` 软删除，不做 tombstone event sourcing。不要引入 Embeddings / Vector RAG / 向量数据库作为主线方案；当前取舍见 `docs/architecture/design-tradeoffs.md`。需要召回历史时，先用文本、来源、标签、重要度等可解释条件筛出候选，再交给大模型判断和压缩。
+长期记忆检索坚持 **grep-first**：优先使用一行一条的 JSONL record / Markdown / 稳定字段，让记忆可以被 `rg`、人工审查和大模型共同读取。当前长期记忆主文件是 `~/.bitcat/memory/long_term.jsonl`，保存当前有效记录并同步生成 `long_term.md` 审查视图，通过 `deleted: true` 软删除，不做 tombstone event sourcing。不要引入 Embeddings / Vector RAG / 向量数据库作为主线方案；当前取舍见 `docs/architecture/design-tradeoffs.md`。需要召回历史时，先用文本、来源、标签、重要度等可解释条件筛出候选，再交给大模型判断和压缩。`search_memory` 的文字检索没有命中时，结果会附上用户明确让记住的笔记（最多 5 条），避免换个说法就答“没有记录”。
 
 ### 用户画像
 
@@ -237,6 +239,7 @@ AI Agent 通过 `create_reminder` / `list_reminders` / `cancel_reminder` Tool �
 - **Windows FFI 代码**：所有 `#[cfg(target_os = "windows")]` 代码在 Linux/macOS 本地**完全不参与编译**，CI（Windows）是它第一次被编译的地方。改动 windows-sys 相关代码后，推送前必须用"最小 crate 交叉验证"：临时目录建 crate（`edition` 与所在 crate 一致，`windows-sys` 版本/features 照抄），把待验证函数原样拷入，`cargo check --target x86_64-pc-windows-msvc`（windows-sys 是纯 bindings 无 build script，可交叉；整个 workspace 因 `ring`/`aws-lc-sys` build script 无法交叉）。两个高频坑：`HWND`/句柄是 `*mut c_void` 而非 `isize`（对外接口需要 isize 时在边界转换）；edition 2024 下 `unsafe extern fn` 体内的解引用和 FFI 调用仍需显式 `unsafe {}` 块（`unsafe_op_in_unsafe_fn` 是硬错误）。
 - **模块文档**：每个 `.rs` 文件顶部应有 `//!` 模块文档（3 句话：做什么、为什么这样设计、与谁交互）。公共函数/结构体应有 `///` 注释说明用途和约束。新增模块时必须补齐；修改模块时同步更新。
 - **意图理解**：大模型擅长的简单任务不要做关键词匹配、正则分类或”小分类器”前置判断；让模型在普通对话里自行选择工具，Rust 只负责 schema、校验、权限和执行。
+- **模型填写的数值字段**：工具参数里由模型填写的整数和小数，用 `core/src/lenient.rs` 的解析器（`optional_u32`、`f64_or_string` 等）做 `deserialize_with`，因为部分网关模型会把数字发成 `"4"` 这样的字符串。schema 仍然要求数字，非数字文本继续拒绝；新增数值字段时照此处理。
 - **记忆检索**：默认用可 grep 的结构化文本，不做 Embeddings / Vector RAG。若未来有人想重新评估，必须先更新 `docs/architecture/design-tradeoffs.md` 说明收益大于复杂度。
 - **临时产物**：浏览器自动化截图/快照等会话级临时文件放在 `.playwright-cli/`（已 gitignore）。调研等需要留存的文档放 `docs/research/`，不要散落在项目根目录。`--filename` 参数的 playwright-cli 快照输出到 `.playwright-cli/` 目录内，不要写到项目根。
 
