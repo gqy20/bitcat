@@ -182,7 +182,7 @@ SDL2 手柄输入 → gamepad_loop() [80ms tick, lib.rs]
 
 ### Agent Watch 事件接收
 
-连接脚本与 DSH 统一通过 `agent_monitor::receive_event` 更新会话、持久化并判断是否提醒。DSH 只接受本机来源。启用看管后每 2 秒检查 `$DSH_HOME/sessions`（默认 `~/.dsh/sessions`）下的 `session.v4.jsonl.zstd`，只处理新增的完整帧，跳过子任务和启动前历史，不保存对话或工具参数。中止静默，完成和授权沿用现有提醒策略。可用 `cargo test -p bitcat-app --lib replay_local_dsh -- --ignored --nocapture` 只读回放本机历史，结果只输出汇总，不触发通知。
+连接脚本与 DSH 统一通过 `agent_monitor::receive_event` 更新会话、持久化并判断是否提醒。DSH 只接受本机来源。启用看管后每 2 秒检查 `$DSH_HOME/sessions`（默认 `~/.dsh/sessions`）下的 `session.v4.jsonl.zstd`，按完整帧增量处理。启动时只静默恢复 5 分钟内仍活跃且文件不超过 16 MiB 的会话。按 parentSession 归组子任务，保留会话标题、子任务标签和文件名，不保存命令正文及文件内容。中止和子任务完成静默，授权和错误沿用现有提醒策略。可用 `cargo test -p bitcat-app --lib replay_local_dsh -- --ignored --nocapture` 只读回放本机历史，结果只输出汇总，不触发通知。
 
 ### Voice 输入防残留机制
 

@@ -371,6 +371,7 @@ mod tests {
             output_file: None,
             pid: None,
             machine: None,
+            recent_action: None,
             first_seen_at_ms: entered_at,
             has_run_tools: false,
             tokens_in: None,

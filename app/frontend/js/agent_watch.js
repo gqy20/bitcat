@@ -121,12 +121,16 @@
     const display = session.display || {};
     const status = String(session.status || "").toLowerCase();
     const project = display.project || session.workspace_name || "未知项目";
-    const headline = display.headline || session.status_label || statusLabel(status);
+    const headline = display.headline || session.status_label || statusLabel(status) ||
+      ({ working: "正在处理任务", tool_running: "正在使用工具" }[status] || "等待更新");
     const tokens = Number(session.tokens_in ?? 0) + Number(session.tokens_out ?? 0);
     const usageTooltip = tokens
       ? `本轮用量 ${tokens.toLocaleString()} tokens`
       : "本轮用量";
-    const machine = session.machine || "";
+    const machine = session.local_machine ? "" : session.machine || "";
+    const age = display.age_label || ageLabel(session.age_sec);
+    const elapsed = ageLabel(session.elapsed_sec);
+    const timing = [elapsed && `已跟踪 ${elapsed}`, age && `最近活动 ${age} 前`].filter(Boolean).join(" · ");
     return {
       title: project,
       fullPath: session.workspace || session.session_id || project,
@@ -139,7 +143,9 @@
       sourceBadge: window.AgentSources.badge(session.source),
       machine,
       deviceBadge: compactMachine(machine),
-      age: display.age_label || ageLabel(session.age_sec),
+      age: age && `${age}前`,
+      timing,
+      summary: session.user_prompt_preview || "",
       tone: display.tone || session.status || "idle",
       connectionStale: Boolean(session.connection_stale),
       iconName: session.connection_stale
@@ -167,7 +173,8 @@
     // background 子会话聚合进主卡片，不独立占位；父会话不在列表时兜底独立展示。
     if (session.background && session.parent_session_id && allSessions) {
       const parentKnown = allSessions.some(
-        (candidate) => candidate.session_id === session.parent_session_id
+        (candidate) => candidate.session_id === session.parent_session_id &&
+          !candidate.display?.quiet && candidate.status !== "idle"
       );
       if (parentKnown) return true;
     }
@@ -182,9 +189,11 @@
   }
 
   function renderContext(view) {
-    // 来源/设备已由徽章行常显，展开态 context 只补充徽章没有的用量，避免同一信息两遍。
-    if (!view.usage) return "";
-    return `<span class="task-usage" data-tooltip="${escapeAttr(view.usageTooltip)}">${escapeHtml(view.usage)}</span>`;
+    // 展开后补全任务背景和计时，避免重复动作行的摘要。
+    const info = [view.summary === view.actionPreview ? "" : view.summary, view.timing].filter(Boolean)
+      .map(text => `<span class="task-meta-line">${escapeHtml(text)}</span>`).join("");
+    if (!view.usage) return info;
+    return info + `<span class="task-usage" data-tooltip="${escapeAttr(view.usageTooltip)}">${escapeHtml(view.usage)}</span>`;
   }
 
   function detailText(view, session) {
@@ -264,8 +273,8 @@
         : "done";
     const lines = kids.slice(0, 6).map((c) => {
       const d = c.display || {};
-      const label = d.action_label || d.headline || statusLabel(c.status);
-      return `${label} · ${statusLabel(c.status)}`;
+      const label = c.agent_type || d.action_label || d.headline || statusLabel(c.status);
+      return `${label} · ${d.headline || statusLabel(c.status)}`;
     });
     if (kids.length > 6) lines.push(`… 共 ${kids.length} 个子任务`);
     return { count: kids.length, state, tooltip: lines.join("\n") };
@@ -282,7 +291,9 @@
             : status === "done"
               ? " subtask-done"
               : "";
-        const label = display.action_label || display.headline || statusLabel(status);
+        const label = candidate.agent_type
+          ? [candidate.agent_type, display.headline || statusLabel(status)].filter(Boolean).join(" · ")
+          : display.action_label || display.headline || statusLabel(status);
         return `<li class="task-subtask${cls}" data-tooltip="${escapeAttr(display.detail || label)}">
           <span class="subtask-name">${escapeHtml(label)}</span>
           <span class="subtask-age">${escapeHtml(display.age_label || ageLabel(candidate.age_sec))}</span>
@@ -374,6 +385,8 @@
     const age = card.querySelector(".task-age");
     AgentIcons?.setText(age, view.age);
     age.hidden = !view.age;
+    age.title = view.timing;
+    age.dataset.tooltip = view.timing;
 
     const icon = card.querySelector(".task-icon");
     if (icon) {

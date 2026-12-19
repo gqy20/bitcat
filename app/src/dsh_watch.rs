@@ -1,9 +1,12 @@
 //! 只读跟踪 DSH v4 会话，按完整 Zstd 帧推进游标。
-//! 首次扫描跳过历史，子任务不独立通知，不保存对话和工具参数。
+//! 只恢复近期活跃状态，子任务并入父卡片；动作摘要只提取标题与文件名。
 //! 归一后的状态交给 agent_monitor，与脚本连接共用通知策略。
 use crate::agent_monitor::{now_ms, receive_event};
 use bitcat_core::{
-    agent_session::{AgentSessionEvent, AgentSource, AgentStatus, WaitingReason},
+    agent_session::{
+        preview_text, AgentSessionEvent, AgentSessionOrigin, AgentSource, AgentStatus,
+        WaitingReason,
+    },
     app_settings::AppSettings,
 };
 use serde_json::Value;
@@ -36,7 +39,12 @@ pub(crate) fn spawn(app: tauri::AppHandle) {
         loop {
             if AppSettings::load().agent_watch.enabled {
                 if let Some(path) = root() {
+                    let restoring = !watch.ready;
                     if let Err(e) = watch.poll(&path, |event| {
+                        if restoring {
+                            crate::agent_monitor::restore_active_dsh(&app, event);
+                            return;
+                        }
                         if let Err(e) = receive_event(&app, event) {
                             warn!(error=%e,"DSH event delivery failed");
                         }
@@ -84,10 +92,31 @@ impl Watch {
                 let cursor = self.files.entry(path.clone()).or_default();
                 let len = meta.len();
                 if !self.ready || len < cursor.pos {
-                    *cursor = Cursor {
-                        pos: len,
-                        ..Default::default()
-                    };
+                    *cursor = Cursor::default();
+                    // 仅回放近期、大小有界的文件。静默恢复最后一个仍活跃的状态。
+                    if !self.ready
+                        && len <= LIMIT as u64
+                        && meta
+                            .modified()
+                            .ok()
+                            .and_then(|t| t.elapsed().ok())
+                            .is_some_and(|age| age < Duration::from_secs(300))
+                    {
+                        let mut last = None;
+                        if let Err(e) = cursor.read(&path, len, &mut |event| last = Some(event)) {
+                            warn!(error=%e,"DSH baseline read failed");
+                        } else if let Some(mut event) = last.filter(|e| {
+                            e.status.is_active() && now_ms().saturating_sub(e.at_ms) < 300_000
+                        }) {
+                            if let Some(s) = &cursor.session {
+                                event.user_prompt_preview =
+                                    s.label.clone().or_else(|| s.title.clone());
+                                event.agent_type = s.label.clone();
+                            }
+                            send(event);
+                        }
+                    }
+                    cursor.pos = len;
                     continue;
                 }
                 if len > cursor.pos {
@@ -199,17 +228,33 @@ struct Session {
     id: String,
     cwd: String,
     pending: HashSet<String>,
+    parent: Option<String>,
+    label: Option<String>,
+    title: Option<String>,
 }
 impl Session {
     fn new(h: &Value) -> Option<Self> {
-        if h["type"] != "session" || h["version"] != 4 || h["delegationDepth"] != 0 {
+        if h["type"] != "session" || h["version"] != 4 || h["delegationDepth"].as_u64().is_none() {
             return None;
         }
         let id = h["id"].as_str()?.trim();
         if id.is_empty() {
             return None;
         }
+        let parent = if h["delegationDepth"] == 0 {
+            None
+        } else {
+            let p = h["parentSession"].as_str()?.trim();
+            if p.is_empty() || p == id {
+                return None;
+            }
+            Some(format!("dsh:{p}"))
+        };
         Some(Self {
+            parent,
+            label: None,
+            title: None,
+
             id: format!("dsh:{id}"),
             cwd: h["cwd"].as_str()?.to_owned(),
             pending: HashSet::new(),
@@ -220,7 +265,16 @@ impl Session {
         let d = &row["data"];
         let mut tool = None;
         let mut message = None;
+        let mut input = None;
         let status = match row["type"].as_str()? {
+            "session/title" => {
+                self.title = preview_text(d["title"].as_str()?, 64);
+                return None;
+            }
+            "subagent/descriptor" => {
+                self.label = preview_text(d["label"].as_str()?, 40);
+                return None;
+            }
             "turn/start" => {
                 self.pending.clear();
                 Working
@@ -237,8 +291,17 @@ impl Session {
                 }
                 Working
             }
-            "tool/call" if self.pending.is_empty() => {
-                tool = d["name"].as_str();
+            "tool/call" | "tool/ptc-dispatch-start" if self.pending.is_empty() => {
+                let name = d["name"].as_str()?;
+                tool = Some(name);
+                let file = matches!(name, "read" | "edit" | "write")
+                    .then(|| d["arguments"]["file_path"].as_str())
+                    .flatten()
+                    .and_then(|p| p.rsplit(['/', '\\']).next())
+                    .and_then(|s| preview_text(s, 64));
+                if let Some(file) = file.as_ref() {
+                    input = Some(serde_json::json!({"file_path":file}).to_string());
+                }
                 ToolRunning
             }
             "tool/result" if self.pending.is_empty() => Working,
@@ -263,22 +326,26 @@ impl Session {
         Some(AgentSessionEvent {
             session_id: self.id.clone(),
             source: AgentSource::Dsh,
-            origin: Default::default(),
+            origin: if self.parent.is_some() {
+                AgentSessionOrigin::Subagent
+            } else {
+                AgentSessionOrigin::Interactive
+            },
             workspace: self.cwd.clone(),
-            parent_session_id: None,
+            parent_session_id: self.parent.clone(),
             status,
             tool_name: tool.map(|s| s.chars().take(80).collect()),
-            tool_input_preview: None,
-            user_prompt_preview: None,
+            tool_input_preview: input,
+            user_prompt_preview: self.label.clone().or_else(|| self.title.clone()),
             last_response_preview: message.map(str::to_owned),
-            background: false,
-            agent_id: None,
-            agent_type: None,
+            background: self.parent.is_some(),
+            agent_id: self.parent.as_ref().map(|_| self.id.clone()),
+            agent_type: self.label.clone(),
             task_id: None,
             output_file: None,
             pid: None,
             machine: None,
-            at_ms: now_ms(),
+            at_ms: row["time"].as_u64().unwrap_or_else(now_ms),
             needs_user: status.needs_user(),
             usage: None,
             waiting_reason: (status == Waiting).then_some(WaitingReason::Permission),
@@ -349,7 +416,7 @@ mod tests {
     }
 
     #[test]
-    fn new_session_filters_children_and_preserves_pending_approvals() {
+    fn new_session_skips_unlinked_children_and_preserves_pending_approvals() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         let mut w = Watch::default();
@@ -393,6 +460,42 @@ mod tests {
     }
 
     #[test]
+    fn nested_actions_and_subagents_use_only_display_metadata() {
+        let mut child = header(1);
+        child["parentSession"] = json!("session-main");
+        let mut s = Session::new(&child).unwrap();
+        s.event(&json!({"type":"subagent/descriptor","data":{"label":"检查构建"}}));
+        let e=s.event(&json!({"type":"tool/ptc-dispatch-start","data":{"name":"edit","arguments":{"file_path":"C:/private/入口.rs","new_string":"secret"}}})).unwrap();
+        assert_eq!(e.parent_session_id.as_deref(), Some("dsh:session-main"));
+        assert!(e.background);
+        assert_eq!(e.agent_type.as_deref(), Some("检查构建"));
+        let view =
+            bitcat_core::agent_session::AgentSessionView::from_session(&e.into_session(), now_ms());
+        assert_eq!(view.display.headline, "修改 入口.rs");
+        assert!(!serde_json::to_string(&view).unwrap().contains("private"));
+    }
+
+    #[test]
+    fn baseline_restores_only_the_last_active_state() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("p/s");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(FILE);
+        fs::write(&path, frame(header(0))).unwrap();
+        append(&path, &frame(json!({"type":"turn/start"})));
+        append(
+            &path,
+            &frame(json!({"type":"session/title","data":{"title":"整理插件"}})),
+        );
+        let mut watch = Watch::default();
+        let mut events = vec![];
+        watch.poll(tmp.path(), |e| events.push(e)).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].user_prompt_preview.as_deref(), Some("整理插件"));
+        assert!(poll(&mut watch, tmp.path()).is_empty());
+    }
+
+    #[test]
     fn terminal_state_mapping() {
         let mut h = header(0);
         let mut s = Session::new(&h).unwrap();
@@ -433,6 +536,16 @@ mod tests {
             w.files.len(),
             sessions.len()
         );
+        let children = sessions.values().filter(|s| s.background).count();
+        let linked = sessions
+            .values()
+            .filter(|s| {
+                s.parent_session_id
+                    .as_ref()
+                    .is_some_and(|p| sessions.contains_key(p))
+            })
+            .count();
+        println!("children={children} linked={linked}");
         assert!(totals.contains_key(&Done));
     }
 }

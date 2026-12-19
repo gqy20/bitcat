@@ -396,8 +396,19 @@ body.dragging .watch-shell {
   text-transform: uppercase;
 }
 
+.task-meta-line {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 100%;
+}
+
 .task-status-text {
-  flex: 0 0 auto;
+  flex: 0 1 auto;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
   min-width: 0;
   color: var(--muted);
   font-size: var(--type-dense-caption);

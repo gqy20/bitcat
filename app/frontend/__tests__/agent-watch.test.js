@@ -116,6 +116,17 @@ describe('agent watch metadata', () => {
     expect(badge.title).toContain('2 个任务运行中');
   });
 
+  it('shows a useful fallback and separates elapsed time from activity on a local card', () => {
+    dom.window.__agentWatchTest.render({sessions: [{
+      session_id: 'dsh:local', source:'dsh', status:'working', machine:'QY', local_machine:true,
+      workspace_name:'dsh-plugins', age_sec:5, elapsed_sec:125, display:{tone:'active'}
+    }]});
+    const card=dom.window.document.querySelector('.task-card');
+    expect(card.querySelector('.task-status-text').textContent).toBe('正在处理任务');
+    expect(card.querySelector('.task-age').title).toContain('已跟踪 2m');
+    expect(card.textContent).not.toContain('QY');
+  });
+
   it('does not repeat a filename already present in the headline', () => {
     dom.window.__agentWatchTest.render({
       sessions: [{
@@ -215,7 +226,7 @@ describe('agent watch metadata', () => {
     expect(card.querySelector('.task-icon svg')).not.toBeNull();
     expect(card.querySelector('.task-status-text')?.textContent).toBe('Running tests');
     expect(card.querySelector('.task-action-preview')?.textContent).toBe('cargo test');
-    expect(card.querySelector('.task-age')?.textContent).toBe('2s');
+    expect(card.querySelector('.task-age')?.textContent).toBe('2s前');
     expect(card.querySelectorAll('[data-action="dismiss"]')).toHaveLength(1);
     expect(card.querySelector('.task-detail')).toBeNull();
   });
@@ -267,7 +278,7 @@ describe('agent watch metadata', () => {
       sessions: [{ ...base, status: 'tool_running', age_sec: 3, display: { ...base.display, age_label: '3s' } }],
     });
     expect(card.querySelector('.task-title')).toBe(titleNode);
-    expect(card.querySelector('.task-age')?.textContent).toBe('3s');
+    expect(card.querySelector('.task-age')?.textContent).toBe('3s前');
 
     dom.window.__agentWatchTest.render({
       sessions: [{ ...base, status: 'done', display: { ...base.display, headline: '完成', tone: 'done' } }],
@@ -654,6 +665,20 @@ describe('agent watch subtask grouping', () => {
     expect(rows).toHaveLength(2);
     expect(rows[0].textContent).toContain('Search');
     expect(rows[1].textContent).toContain('Read');
+  });
+
+  it('keeps DSH approval visible when its parent goes quiet', () => {
+    const parent = {session_id:'dsh:p', source:'dsh', status:'working', workspace_name:'demo',
+      display:{ headline:'正在处理任务', tone:'active' }};
+    const child = {...parent, session_id:'dsh:c', parent_session_id:parent.session_id,
+      agent_type:'检查配置', background:true, status:'waiting',
+      display:{headline:'等你批准', tone:'needs_user'}};
+    const { document, __agentWatchTest } = dom.window;
+    __agentWatchTest.render({sessions:[parent,child]});
+    document.querySelector('.task-card').click();
+    expect(document.querySelector('.task-subtask').textContent).toContain('检查配置 · 等你批准');
+    __agentWatchTest.render({sessions:[{...parent,display:{quiet:true}},child]});
+    expect(document.querySelector('.task-status-text').textContent).toBe('等你批准');
   });
 
   it('shows an orphan subtask independently when its parent is unknown', () => {

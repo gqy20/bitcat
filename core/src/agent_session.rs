@@ -227,6 +227,9 @@ pub struct AgentSession {
     pub machine: Option<String>,
     #[serde(default)]
     pub first_seen_at_ms: u64,
+    /// 上一步的可读动作，和助手实际回复分开存放。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recent_action: Option<String>,
     #[serde(default)]
     pub has_run_tools: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -270,6 +273,16 @@ impl AgentSession {
     /// 高频心跳），调用方应跳过 UI 推送和 nudge 评估，只做审计日志。
     pub fn apply_event(&mut self, event: AgentSessionEvent) -> bool {
         let before = self.visible_fingerprint();
+        if event.status != AgentStatus::Working || !self.status.is_active() {
+            self.recent_action = None;
+        } else if self.status == AgentStatus::ToolRunning {
+            self.recent_action = action_summary(self)
+                .headline
+                .map(|h| format!("上一步 · {h}"));
+        }
+        if !self.status.is_active() && event.status.is_active() {
+            self.first_seen_at_ms = event.at_ms;
+        }
         if self.status != event.status {
             self.status_changed_at_ms = event.at_ms;
         }
@@ -432,6 +445,7 @@ impl AgentSessionEvent {
             pid: self.pid,
             machine: self.machine,
             first_seen_at_ms: self.at_ms,
+            recent_action: None,
             has_run_tools: self.status == AgentStatus::ToolRunning,
             tokens_in: self.usage.map(|usage| usage.tokens_in),
             tokens_out: self.usage.map(|usage| usage.tokens_out),
@@ -483,6 +497,12 @@ pub struct AgentSessionView {
     pub subtasks_recent_done: u32,
     pub updated_at_ms: u64,
     pub age_sec: u64,
+    /// 本轮从首次观察到现在的时间，终态冻结。
+    #[serde(default)]
+    pub elapsed_sec: Option<u64>,
+    /// 只影响浮窗徽标，保留原设备名用于远程管理。
+    #[serde(default)]
+    pub local_machine: bool,
     /// 远程设备连接已失联；保留原 status 供恢复，但展示层不得再当作运行中。
     #[serde(default)]
     pub connection_stale: bool,
@@ -526,6 +546,15 @@ impl AgentSessionView {
             subtasks_recent_done: 0,
             updated_at_ms: session.updated_at_ms,
             age_sec,
+            elapsed_sec: (session.first_seen_at_ms > 0).then(|| {
+                let end = if session.is_active() {
+                    now_ms
+                } else {
+                    session.updated_at_ms
+                };
+                end.saturating_sub(session.first_seen_at_ms) / 1000
+            }),
+            local_machine: false,
             connection_stale: false,
             display: AgentSessionDisplay::from_session(session, age_sec),
         }
@@ -566,7 +595,8 @@ impl AgentSessionDisplay {
             },
             AgentStatus::Error => "执行失败".to_string(),
             AgentStatus::Compacting => "整理上下文".to_string(),
-            AgentStatus::ToolRunning | AgentStatus::Working => action.headline.unwrap_or_default(),
+            AgentStatus::ToolRunning => action.headline.unwrap_or_else(|| "正在使用工具".into()),
+            AgentStatus::Working => "正在处理任务".into(),
             AgentStatus::Done => "完成".to_string(),
             AgentStatus::Interrupted => "已停止".to_string(),
             AgentStatus::Idle => String::new(),
@@ -593,6 +623,12 @@ impl AgentSessionDisplay {
                 .and_then(|text| compact_preview(text, 72))
                 .or_else(|| action.detail.clone())
                 .unwrap_or_else(|| "任务已结束".to_string()),
+            AgentStatus::Working => session
+                .recent_action
+                .as_deref()
+                .or(session.user_prompt_preview.as_deref())
+                .and_then(|v| compact_preview(v, 72))
+                .unwrap_or_default(),
             _ => action
                 .detail
                 .or_else(|| {
@@ -695,7 +731,7 @@ fn tone_for(status: AgentStatus) -> &'static str {
 }
 
 fn action_summary(session: &AgentSession) -> ActionSummary {
-    if session.background {
+    if session.background && session.source != AgentSource::Dsh {
         if session.agent_id.is_some() {
             let detail = session
                 .user_prompt_preview
@@ -740,6 +776,20 @@ fn action_summary(session: &AgentSession) -> ActionSummary {
         .as_deref()
         .and_then(parse_preview_object);
 
+    let simple = match lower.as_str() {
+        "run_code" => Some("执行代码"),
+        "pwsh" => Some("执行命令"),
+        "timeline_tasks" => Some("更新任务进度"),
+        "webrun" | "web_search" => Some("检索网页"),
+        _ => None,
+    };
+    if let Some(title) = simple {
+        return ActionSummary {
+            label: title.into(),
+            headline: Some(title.into()),
+            detail: None,
+        };
+    }
     if lower.contains("applypatch") || lower.contains("apply_patch") || lower == "patch" {
         let patch = parsed
             .as_ref()
@@ -1328,12 +1378,12 @@ mod tests {
     }
 
     #[test]
-    fn display_unknown_tool_omits_generic_headline() {
+    fn display_unknown_tool_has_fallback_headline() {
         let mut session = event("abc", AgentStatus::ToolRunning, 1000).into_session();
         session.tool_name = Some("custom_tool".into());
         session.tool_input_preview = Some(r#"{"command":"large raw payload"}"#.into());
         let view = AgentSessionView::from_session(&session, 6100);
-        assert!(view.display.headline.is_empty());
+        assert_eq!(view.display.headline, "正在使用工具");
     }
 
     #[rstest]
@@ -1348,6 +1398,24 @@ mod tests {
         let view = AgentSessionView::from_session(&session, 1100);
         assert_eq!(view.display.project, "project-name");
         assert_eq!(view.display.detail, expected);
+    }
+
+    #[test]
+    fn working_preserves_action_but_not_across_turns() {
+        let mut s = event("a", AgentStatus::ToolRunning, 1000).into_session();
+        s.tool_name = Some("run_code".into());
+        s.apply_event(event("a", AgentStatus::Working, 3000));
+        let v = AgentSessionView::from_session(&s, 6000);
+        assert_eq!(v.elapsed_sec, Some(5));
+        assert_eq!(v.age_sec, 3);
+        assert_eq!(v.display.detail, "上一步 · 执行代码");
+        s.apply_event(event("a", AgentStatus::Done, 7000));
+        s.apply_event(event("a", AgentStatus::Working, 8000));
+        assert!(s.recent_action.is_none());
+        assert_eq!(
+            AgentSessionView::from_session(&s, 9000).elapsed_sec,
+            Some(1)
+        );
     }
 
     #[test]

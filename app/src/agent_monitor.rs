@@ -1379,6 +1379,21 @@ pub fn handle_hook_payload(app: &AppHandle, raw: &str) -> Result<(), String> {
     receive_event(app, event)
 }
 
+/// 启动时只补齐仍活跃的本机会话，跳过通知、审计与工具重放。
+pub(crate) fn restore_active_dsh(app: &AppHandle, event: AgentSessionEvent) {
+    let monitor: tauri::State<SharedAgentMonitor> = app.state();
+    let Ok(mut sessions) = monitor.sessions.lock() else {
+        return;
+    };
+    if sessions
+        .get(&event.session_id)
+        .is_some_and(|old| old.updated_at_ms > event.at_ms)
+    {
+        return;
+    }
+    apply_session_event(&mut sessions, event);
+}
+
 /// 所有来源在这里汇合。日志按文件位置去重，连接脚本可能重发同一条消息。
 pub(crate) fn receive_event(app: &AppHandle, event: AgentSessionEvent) -> Result<(), String> {
     let now_ms = now_ms();
@@ -1457,6 +1472,9 @@ pub(crate) fn receive_event(app: &AppHandle, event: AgentSessionEvent) -> Result
     monitor.persist_sessions(now_ms);
 
     if let Some(session) = updated_session {
+        if session.source == AgentSource::Dsh && session.background && !session.needs_user {
+            return Ok(());
+        }
         evaluate_nudge(app, &monitor, &session, now_ms)?;
     }
     Ok(())
@@ -1909,7 +1927,8 @@ fn mark_connection_stale(views: &mut [AgentSessionView], now_ms: u64, local_mach
         let Some(machine) = view.machine.as_deref() else {
             continue;
         };
-        if machine.trim().is_empty() || machine.eq_ignore_ascii_case(local_machine) {
+        view.local_machine = machine.trim().eq_ignore_ascii_case(local_machine.trim());
+        if machine.trim().is_empty() || view.local_machine {
             continue;
         }
         // 已完成/失败是终态，不因设备离线改写成连接中断；只降级仍可能“假运行”的状态。
@@ -2188,6 +2207,7 @@ mod tests {
             last_response_preview: None,
             pid: None,
             machine: Some(machine.into()),
+            recent_action: None,
             first_seen_at_ms: updated_at,
             has_run_tools: true,
             tokens_in: None,
@@ -2224,6 +2244,8 @@ mod tests {
 
         mark_connection_stale(&mut views, now, Some("QY"));
 
+        assert!(!views[0].local_machine);
+        assert!(views[2].local_machine);
         assert!(views[0].connection_stale);
         assert_eq!(views[0].display.headline, "连接中断");
         assert_eq!(views[0].display.detail, "状态待确认");
@@ -2255,6 +2277,7 @@ mod tests {
                 output_file: None,
                 pid: None,
                 machine: None,
+                recent_action: None,
                 first_seen_at_ms: 10,
                 has_run_tools: false,
                 tokens_in: None,
@@ -2283,6 +2306,7 @@ mod tests {
                 output_file: None,
                 pid: None,
                 machine: None,
+                recent_action: None,
                 first_seen_at_ms: 10,
                 has_run_tools: false,
                 tokens_in: None,
@@ -2730,6 +2754,7 @@ mod tests {
             output_file: None,
             pid: None,
             machine: None,
+            recent_action: None,
             first_seen_at_ms: updated,
             has_run_tools: true,
             tokens_in: None,
@@ -2843,6 +2868,7 @@ mod tests {
             output_file: None,
             pid: None,
             machine: None,
+            recent_action: None,
             first_seen_at_ms: now - age_ms,
             has_run_tools: true,
             tokens_in: None,
@@ -2914,6 +2940,7 @@ mod tests {
             output_file: None,
             pid: None,
             machine: Some("qy113".into()),
+            recent_action: None,
             first_seen_at_ms: 10,
             has_run_tools: false,
             tokens_in: None,
@@ -2963,6 +2990,7 @@ mod tests {
             output_file: None,
             pid: None,
             machine: Some("qy113".into()),
+            recent_action: None,
             first_seen_at_ms: 10,
             has_run_tools: false,
             tokens_in: None,
@@ -3027,6 +3055,7 @@ mod tests {
             output_file: None,
             pid: None,
             machine: None,
+            recent_action: None,
             first_seen_at_ms: 10,
             has_run_tools: false,
             tokens_in: None,
@@ -3072,6 +3101,7 @@ mod tests {
             output_file: None,
             pid: None,
             machine: None,
+            recent_action: None,
             first_seen_at_ms: 10,
             has_run_tools: false,
             tokens_in: None,
