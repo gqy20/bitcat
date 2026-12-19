@@ -720,9 +720,10 @@ pub fn screenshot_loop(app: &tauri::AppHandle) {
         let multi_monitor = analysis_results.len() > 1;
         let bubble_parts = bubble_parts_from_results(analysis_results, multi_monitor);
 
-        let show_bubble = bitcat_core::app_settings::AppSettings::load()
-            .appearance
-            .screenshot_show_bubble;
+        let show_bubble = !crate::tray::quiet_active()
+            && bitcat_core::app_settings::AppSettings::load()
+                .appearance
+                .screenshot_show_bubble;
 
         if bubble_parts.is_empty() {
             info!("[screenshot] 描述为空，显示兜底提示");

@@ -1612,7 +1612,9 @@ fn evaluate_nudge(
     }
     // 静默时段：抑制全部 agent 提醒（通知/TTS/气泡），浮窗照常显示。
     // 决策写入 nudge 日志，保证"刚才为什么没提醒"可复盘。
-    if settings.quiet_hours.contains_now() {
+    let temporary_quiet = crate::tray::quiet_active()
+        && session.waiting_reason != Some(bitcat_core::agent_session::WaitingReason::Permission);
+    if temporary_quiet || settings.quiet_hours.contains_now() {
         write_nudge_log(AgentNudgeLogRecord {
             seq: now_ms,
             at_ms: now_ms,
@@ -1620,7 +1622,14 @@ fn evaluate_nudge(
             kind: "none".to_string(),
             decision: "skipped".to_string(),
             status: session.status.as_str().to_string(),
-            reason: Some("quiet_hours".to_string()),
+            reason: Some(
+                if temporary_quiet {
+                    "temporary_quiet"
+                } else {
+                    "quiet_hours"
+                }
+                .to_string(),
+            ),
             message: None,
         });
         return Ok(());

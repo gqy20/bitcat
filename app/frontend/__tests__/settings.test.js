@@ -46,6 +46,22 @@ function loadSettingsPage(invoke = null) {
   return loadSettings(html, invoke);
 }
 
+describe('tray navigation', () => {
+  it('opens task watch directly from another settings page', async () => {
+    const { dom, helpers } = loadSettingsPage();
+    try {
+      helpers.openWatchSettings();
+      await new Promise(resolve => setTimeout(resolve, 0));
+      const doc = dom.window.document;
+      expect(doc.querySelector('[data-pane="expert"]').classList.contains('hidden')).toBe(false);
+      expect(doc.getElementById('expert-tab-agent-watch').getAttribute('aria-selected')).toBe('true');
+      expect(doc.getElementById('expert-panel-agent-watch').classList.contains('hidden')).toBe(false);
+    } finally {
+      dom.window.close();
+    }
+  });
+});
+
 describe('settings reminder formatting', () => {
   it('uses the in-app island confirmation instead of browser confirm', async () => {
     const { dom, helpers } = loadSettings(`

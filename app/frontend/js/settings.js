@@ -3413,6 +3413,11 @@ function bindRefreshButton(id, fn) {
   });
 }
 
+function openWatchSettings() {
+  currentExpertPage = "agent-watch";
+  switchTab("expert");
+}
+
 function bindGlobal() {
   bindWindowDrag();
   document.querySelectorAll(".nav-item").forEach(btn => {
@@ -3515,6 +3520,7 @@ function bindGlobal() {
   });
   const eventApi = window.__TAURI__?.event;
   if (eventApi?.listen) {
+    eventApi.listen("settings-open-watch", openWatchSettings);
     eventApi.listen("agent-session-update", (event) => {
       if (currentTab === "expert" && currentExpertPage === "agent-watch") renderAgentSessions(event.payload);
     });
@@ -4049,10 +4055,12 @@ document.addEventListener("DOMContentLoaded", () => {
   setupWizard();
   setupPaneScrollIndicator();
   loadSnapshot();
+  if (window.__bitcatOpenWatch) openWatchSettings();
 });
 
 if (typeof window !== "undefined") {
   window.__settingsTest = {
+    openWatchSettings,
     confirmDialog,
     collectConnectionDraft,
     renderAi,

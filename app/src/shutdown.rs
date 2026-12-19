@@ -18,6 +18,15 @@ pub fn is_requested() -> bool {
 
 /// 请求应用退出；多次调用只有第一次会执行实际退出动作。
 pub fn request_exit(app: &AppHandle, reason: &'static str) {
+    begin_shutdown(app, reason, false);
+}
+
+/// 与退出共享保存和清理动作，交由 Tauri 在事件循环结束后重新启动。
+pub fn request_restart(app: &AppHandle) {
+    begin_shutdown(app, "tray-restart", true);
+}
+
+fn begin_shutdown(app: &AppHandle, reason: &'static str, restart: bool) {
     if SHUTDOWN_REQUESTED.swap(true, Ordering::SeqCst) {
         debug!(reason, "shutdown already requested");
         return;
@@ -27,7 +36,11 @@ pub fn request_exit(app: &AppHandle, reason: &'static str) {
     crate::lifecycle::record_lifecycle_event("shutdown-requested", Some(reason));
     crate::snap::save_visible_pet_position(app);
     let _ = app.emit("app-shutdown", reason);
-    app.exit(0);
+    if restart {
+        app.request_restart();
+    } else {
+        app.exit(0);
+    }
 }
 
 /// 为 `make run` / 控制台调试场景安装 Ctrl+C 处理器。

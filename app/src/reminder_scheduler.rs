@@ -21,6 +21,11 @@ pub fn spawn_reminder_scheduler(app: AppHandle) {
                 debug!("reminder scheduler shutdown requested");
                 break;
             }
+            // 免打扰期间保留到期状态，恢复后仍可正常触发；不提前标记为已通知。
+            if crate::tray::quiet_active(){
+                std::thread::sleep(std::time::Duration::from_millis(TICK_MS));
+                continue;
+            }
             match bitcat_core::reminder::fire_due_reminders(chrono::Local::now()) {
                 Ok(reminders) => {
                     for reminder in reminders {

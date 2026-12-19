@@ -92,9 +92,32 @@ pub fn show_onboarding_if_needed(app: &AppHandle) {
     }
 }
 
+/// 菜单始终打开设置，无活动任务时直达看管页。
+pub(crate) fn show_from_menu(app: &AppHandle, watch: bool) {
+    if let Some(w) = app.get_webview_window(WINDOW_LABEL) {
+        if watch {
+            let _ = w.emit("settings-open-watch", ());
+        }
+        let _ = w.unminimize();
+        let _ = w.show();
+        let _ = w.set_focus();
+    } else if let Err(e) = build_settings_window(app, watch) {
+        warn!(error=%e,"打开设置失败");
+    }
+}
+
 /// 按需创建设置窗口
 fn create_settings_window(app: &AppHandle) -> Result<tauri::WebviewWindow, tauri::Error> {
-    WebviewWindowBuilder::new(app, WINDOW_LABEL, WebviewUrl::App("settings.html".into()))
+    build_settings_window(app, false)
+}
+
+fn build_settings_window(app: &AppHandle, watch: bool) -> tauri::Result<tauri::WebviewWindow> {
+    let mut builder =
+        WebviewWindowBuilder::new(app, WINDOW_LABEL, WebviewUrl::App("settings.html".into()));
+    if watch {
+        builder = builder.initialization_script("window.__bitcatOpenWatch = true;");
+    }
+    builder
         .title("BitCat 设置")
         .inner_size(WINDOW_W, WINDOW_H)
         .min_inner_size(860.0, 560.0)
