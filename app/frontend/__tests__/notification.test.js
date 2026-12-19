@@ -215,6 +215,35 @@ describe('notification island', () => {
     expect(root.classList.contains('expanded')).toBe(true);
   });
 
+  it('does not hide a fresh notification during the previous exit animation', () => {
+    const win = dom.window;
+    win.__notificationShow({ id: 'first', title: '旧任务' });
+    win.document.getElementById('notification').click();
+    win.__lastTimeout();
+    const oldExit = win.__lastTimeout;
+    win.__notificationShow({ id: 'next', title: '新任务' });
+    oldExit();
+    expect(win.document.getElementById('notificationTitle').textContent).toBe('新任务');
+    expect(invoke).not.toHaveBeenCalledWith('cmd_notification_hide');
+  });
+
+  it('reports rendered IDs once and only after a queued item becomes visible', () => {
+    const win = dom.window;
+    const frames = [];
+    win.requestAnimationFrame = fn => frames.push(fn);
+    const drain = () => { while (frames.length) frames.shift()(); };
+    for (const id of ['a', 'a', 'b']) win.__notificationShow({ id, title: id });
+    const reports = () => invoke.mock.calls.filter(([cmd]) => cmd === 'cmd_notification_rendered').map(([, args]) => args.id);
+    expect(reports()).toEqual([]);
+    drain();
+    expect(reports()).toEqual(['a']);
+    win.document.getElementById('notification').click();
+    win.__lastTimeout();
+    win.__lastTimeout();
+    drain();
+    expect(reports()).toEqual(['a', 'b']);
+  });
+
   it('queues notifications instead of replacing the visible one', () => {
     dom.window.__notificationShow({ title: 'First', tone: 'warning', ttl_ms: 12000 });
     dom.window.__notificationShow({ title: 'Second', tone: 'success', ttl_ms: 12000 });

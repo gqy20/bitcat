@@ -43,13 +43,15 @@ pub fn append_jsonl_path(path: &Path, value: &impl Serialize) -> Result<(), Stri
     }
 
     rotate_if_needed(path, DEFAULT_JSONL_MAX_BYTES)?;
-    let line = serde_json::to_string(value).map_err(|e| format!("serialize JSONL failed: {e}"))?;
+    let mut line = serde_json::to_vec(value).map_err(|e| format!("serialize JSONL failed: {e}"))?;
+    line.push(b'\n');
     let mut file = OpenOptions::new()
         .create(true)
         .append(true)
         .open(path)
         .map_err(|e| format!("open JSONL log failed: {e}"))?;
-    writeln!(file, "{line}").map_err(|e| format!("write JSONL log failed: {e}"))
+    file.write_all(&line)
+        .map_err(|e| format!("write JSONL log failed: {e}"))
 }
 
 /// Write JSON atomically by creating a temporary sibling file then renaming it.
@@ -133,9 +135,9 @@ fn rotate_if_needed(path: &Path, max_bytes: u64) -> Result<(), String> {
         let to = rotated_path(path, index + 1);
         if from.exists() {
             if index == MAX_ROTATED_FILES {
-                let _ = fs::remove_file(&from);
+                fs::remove_file(&from).map_err(|e| format!("expire rotated log failed: {e}"))?;
             } else {
-                let _ = fs::rename(&from, &to);
+                fs::rename(&from, &to).map_err(|e| format!("shift rotated log failed: {e}"))?;
             }
         }
     }
@@ -191,6 +193,23 @@ pub fn frontend_log_allowed(source: &str, min_interval: Duration) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rotation_keeps_newest_backups_in_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("events.jsonl");
+        for n in 1..=MAX_ROTATED_FILES + 2 {
+            fs::write(&path, n.to_string()).unwrap();
+            rotate_if_needed(&path, 1).unwrap();
+        }
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), MAX_ROTATED_FILES);
+        for index in 1..=MAX_ROTATED_FILES {
+            assert_eq!(
+                fs::read_to_string(rotated_path(&path, index)).unwrap(),
+                (MAX_ROTATED_FILES + 3 - index).to_string()
+            );
+        }
+    }
 
     #[test]
     fn preview_keeps_short_text() {

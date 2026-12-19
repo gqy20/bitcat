@@ -396,6 +396,10 @@ pub struct PermissionInput {
     #[serde(default)]
     pub allow_foreground_tool: bool,
     #[serde(default)]
+    pub allow_window_query_tool: bool,
+    #[serde(default)]
+    pub allow_agent_watch_tool: bool,
+    #[serde(default)]
     pub allow_launch_program_tool: bool,
     #[serde(default)]
     pub allow_hotkey_tool: bool,
@@ -1235,6 +1239,8 @@ pub async fn cmd_settings_save_permissions(payload: PermissionInput) -> Result<(
         allow_read_file_tool: payload.allow_read_file_tool,
         allow_clipboard_tool: payload.allow_clipboard_tool,
         allow_foreground_tool: payload.allow_foreground_tool,
+        allow_window_query_tool: payload.allow_window_query_tool,
+        allow_agent_watch_tool: payload.allow_agent_watch_tool,
         allow_launch_program_tool: payload.allow_launch_program_tool,
         allow_hotkey_tool: payload.allow_hotkey_tool,
         allow_agent_watch_remote: payload.allow_agent_watch_remote,

@@ -452,6 +452,49 @@ pub fn find_window_by_pid(_pid: u32) -> Option<isize> {
     None
 }
 
+/// Match visible windows locally, without exporting captions or changing focus.
+#[cfg(target_os = "windows")]
+pub fn matching_windows(query: &str) -> Option<Vec<isize>> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindowTextW, IsWindowVisible,
+    };
+    struct Search {
+        query: String,
+        handles: Vec<isize>,
+    }
+    unsafe extern "system" fn visit(hwnd: *mut core::ffi::c_void, param: isize) -> i32 {
+        // EnumWindows calls synchronously; the search lives until it returns.
+        let search = unsafe { &mut *(param as *mut Search) };
+        if unsafe { IsWindowVisible(hwnd) } != 0 {
+            let mut caption = [0u16; 512];
+            let len = unsafe { GetWindowTextW(hwnd, caption.as_mut_ptr(), caption.len() as i32) };
+            if len > 0
+                && String::from_utf16_lossy(&caption[..len as usize])
+                    .to_lowercase()
+                    .contains(&search.query)
+            {
+                search.handles.push(hwnd as isize);
+            }
+        }
+        1
+    }
+    if query.trim().is_empty() {
+        return None;
+    }
+    let mut search = Search {
+        query: query.trim().to_lowercase(),
+        handles: Vec::new(),
+    };
+    let ok = unsafe { EnumWindows(Some(visit), &mut search as *mut Search as isize) };
+    (ok != 0).then_some(search.handles)
+}
+
+/// Window lookup is unavailable outside Windows.
+#[cfg(not(target_os = "windows"))]
+pub fn matching_windows(_: &str) -> Option<Vec<isize>> {
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

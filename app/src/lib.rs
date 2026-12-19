@@ -186,6 +186,7 @@ pub fn run() {
             agent_watch_window::cmd_agent_watch_port,
             agent_watch_window::cmd_agent_watch_log,
             notification_window::cmd_notification_hide,
+            notification_window::cmd_notification_rendered,
             notification_window::cmd_notification_resize,
             notification_window::cmd_notification_action,
             agent_monitor::cmd_focus_agent_terminal,
@@ -250,6 +251,20 @@ pub fn run() {
             }
         })
         .setup(|app| {
+            let watch_app = app.handle().clone();
+            bitcat_core::tools::register_watch_reader(move || {
+                let monitor = watch_app.state::<agent_monitor::SharedAgentMonitor>();
+                let snapshot = monitor.snapshot(agent_monitor::now_ms())?;
+                let tasks: Vec<_> = snapshot.sessions.into_iter()
+                    .filter(|s| !s.display.quiet)
+                    .map(|s| serde_json::json!({
+                        "project": s.workspace_name,
+                        "source": s.source,
+                        "status": if s.connection_stale { "unknown" } else { &s.status },
+                        "age_sec": s.age_sec
+                    })).collect();
+                Ok(serde_json::Value::Array(tasks).to_string())
+            });
             let resource_dir = app
                 .path()
                 .resource_dir()

@@ -195,6 +195,10 @@ pub struct PermissionSettings {
     #[serde(default)]
     pub allow_foreground_tool: bool,
     #[serde(default)]
+    pub allow_window_query_tool: bool,
+    #[serde(default)]
+    pub allow_agent_watch_tool: bool,
+    #[serde(default)]
     pub allow_launch_program_tool: bool,
     #[serde(default)]
     pub allow_hotkey_tool: bool,
@@ -331,6 +335,8 @@ impl Default for PermissionSettings {
             allow_read_file_tool: false,
             allow_clipboard_tool: false,
             allow_foreground_tool: false,
+            allow_window_query_tool: false,
+            allow_agent_watch_tool: false,
             allow_launch_program_tool: false,
             allow_hotkey_tool: false,
             allow_agent_watch_remote: false,
@@ -376,7 +382,11 @@ pub fn settings_path() -> Option<PathBuf> {
     if let Some(path) = std::env::var_os("BITCAT_APP_SETTINGS").filter(|p| !p.is_empty()) {
         return Some(PathBuf::from(path));
     }
-    dirs::config_dir().map(|d| d.join("bitcat").join("app_settings.json"))
+    #[cfg(test)]
+    let root = Some(crate::storage::test_root());
+    #[cfg(not(test))]
+    let root = dirs::config_dir();
+    root.map(|d| d.join("bitcat").join("app_settings.json"))
 }
 
 /// 设置文件的 mtime 缓存：`load()` 命中时跳过读盘和反序列化。
@@ -388,6 +398,7 @@ pub fn settings_path() -> Option<PathBuf> {
 static SETTINGS_CACHE: OnceLock<Mutex<Option<SettingsCacheEntry>>> = OnceLock::new();
 
 struct SettingsCacheEntry {
+    path: PathBuf,
     mtime: SystemTime,
     size: u64,
     value: AppSettings,
@@ -413,7 +424,7 @@ impl AppSettings {
             let size = metadata.len();
             if let Some(entry) = cache
                 .as_ref()
-                .filter(|entry| entry.mtime == mtime && entry.size == size)
+                .filter(|entry| entry.path == path && entry.mtime == mtime && entry.size == size)
             {
                 return entry.value.clone();
             }
@@ -429,6 +440,7 @@ impl AppSettings {
                     (fs::metadata(&path), settings_cache().lock())
                 {
                     *cache = Some(SettingsCacheEntry {
+                        path: path.clone(),
                         mtime: metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH),
                         size: metadata.len(),
                         value: parsed.clone(),
@@ -468,6 +480,7 @@ impl AppSettings {
         // 写入后主动失效缓存，并把刚保存的值直接预热进缓存。
         if let (Ok(metadata), Ok(mut cache)) = (fs::metadata(&path), settings_cache().lock()) {
             *cache = Some(SettingsCacheEntry {
+                path: path.clone(),
                 mtime: metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH),
                 size: metadata.len(),
                 value: self.clone(),
@@ -642,6 +655,8 @@ mod tests {
                 allow_read_file_tool: true,
                 allow_clipboard_tool: true,
                 allow_foreground_tool: true,
+                allow_window_query_tool: false,
+                allow_agent_watch_tool: false,
                 allow_launch_program_tool: true,
                 allow_hotkey_tool: true,
                 allow_agent_watch_remote: true,

@@ -176,6 +176,8 @@ async function mockInvoke(command, args = {}) {
         allow_read_file_tool: false,
         allow_clipboard_tool: false,
         allow_foreground_tool: false,
+        allow_agent_watch_tool: false,
+        allow_window_query_tool: false,
         allow_launch_program_tool: false,
         allow_hotkey_tool: false,
         allow_agent_watch_remote: false,
@@ -1746,6 +1748,8 @@ function renderPermissions(p = {}) {
   $("perm-shell").checked = !!p.allow_shell_tool;
   $("perm-read-file").checked = !!p.allow_read_file_tool;
   $("perm-clipboard").checked = !!p.allow_clipboard_tool;
+  $("perm-window-query").checked = !!p.allow_window_query_tool;
+  $("perm-agent-watch").checked = !!p.allow_agent_watch_tool;
   $("perm-foreground").checked = !!p.allow_foreground_tool;
   $("perm-launch").checked = !!p.allow_launch_program_tool;
   $("perm-hotkey").checked = !!p.allow_hotkey_tool;
@@ -1765,6 +1769,8 @@ function renderPermissions(p = {}) {
     "perm-read-file",
     "perm-clipboard",
     "perm-foreground",
+    "perm-window-query",
+    "perm-agent-watch",
     "perm-launch",
     "perm-hotkey",
     "perm-agent-remote",
@@ -1795,12 +1801,12 @@ function updateHomePermissionCards() {
   if (hint) hint.textContent = screenshotOn ? `每 ${formatNumber(interval)} 秒一次` : "看不到你的屏幕";
   if (qs) qs.title = hint?.textContent || "";
 
-  const toolIds = ["perm-shell", "perm-read-file", "perm-clipboard", "perm-foreground", "perm-launch", "perm-hotkey"];
+  const toolIds = ["perm-shell", "perm-read-file", "perm-clipboard", "perm-foreground", "perm-window-query", "perm-agent-watch", "perm-launch", "perm-hotkey"];
   const enabledCount = toolIds.filter(id => $(id)?.checked).length;
   const summary = $("perm-tools-summary");
   if (summary) {
     if (!enabledCount) summary.textContent = "动手能力全部关闭";
-    else if (enabledCount === toolIds.length) summary.textContent = "6 类操作已全部允许，危险命令仍会拦截";
+    else if (enabledCount === toolIds.length) summary.textContent = `${toolIds.length} 类操作已全部允许，危险命令仍会拦截`;
     else summary.textContent = `已允许 ${enabledCount} 类操作，危险命令仍会拦截`;
   }
 
@@ -1890,6 +1896,8 @@ function collectPermissions() {
     allow_read_file_tool: $("perm-read-file").checked,
     allow_clipboard_tool: $("perm-clipboard").checked,
     allow_foreground_tool: $("perm-foreground").checked,
+    allow_agent_watch_tool: $("perm-agent-watch").checked,
+    allow_window_query_tool: $("perm-window-query").checked,
     allow_launch_program_tool: $("perm-launch").checked,
     allow_hotkey_tool: $("perm-hotkey").checked,
     allow_agent_watch_remote: $("perm-agent-remote").checked,
@@ -1991,6 +1999,8 @@ async function finishWizard() {
     allow_read_file_tool: toolsOn,
     allow_clipboard_tool: toolsOn,
     allow_foreground_tool: toolsOn,
+    allow_agent_watch_tool: !!SNAPSHOT?.permissions?.allow_agent_watch_tool,
+    allow_window_query_tool: !!SNAPSHOT?.permissions?.allow_window_query_tool,
     allow_launch_program_tool: toolsOn,
     allow_hotkey_tool: toolsOn,
   };

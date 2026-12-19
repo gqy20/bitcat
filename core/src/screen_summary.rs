@@ -512,7 +512,7 @@ mod tests {
     fn test_summary_file_path() {
         let p = summary_file_path().unwrap();
         let s = p.to_string_lossy();
-        assert!(s.contains(".bitcat"), "应在 .bitcat 下");
+        assert!(p.starts_with(crate::storage::data_dir().unwrap()));
         assert!(s.contains("memory"), "应有 memory 子目录");
         assert!(s.ends_with("screen_summary.json"));
     }

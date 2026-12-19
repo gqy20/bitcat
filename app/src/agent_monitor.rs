@@ -54,6 +54,7 @@ const INTERNAL_SILENCE_LIMIT_MS: u64 = 30 * 60 * 1000;
 /// Claude Code 看管共享状态。
 pub struct SharedAgentMonitor {
     sessions: Mutex<HashMap<String, AgentSession>>,
+    unconfirmed: Mutex<HashSet<String>>,
     nudge_policy: Mutex<AgentNudgePolicy>,
     event_count: Mutex<u64>,
     last_event_at_ms: Mutex<Option<u64>>,
@@ -70,6 +71,7 @@ impl Default for SharedAgentMonitor {
     fn default() -> Self {
         Self {
             sessions: Mutex::new(HashMap::new()),
+            unconfirmed: Mutex::new(HashSet::new()),
             nudge_policy: Mutex::new(AgentNudgePolicy::new()),
             event_count: Mutex::new(0),
             last_event_at_ms: Mutex::new(None),
@@ -220,14 +222,31 @@ impl SharedAgentMonitor {
         let Ok(ack) = self.ack_at_ms.lock() else {
             return;
         };
-        if ack.is_empty() {
-            return;
-        }
+        let pending = self.unconfirmed.lock().ok();
         for view in &mut snapshot.sessions {
+            if pending
+                .as_ref()
+                .is_some_and(|set| set.contains(&view.session_id))
+                && !view.connection_stale
+            {
+                view.connection_stale = true;
+                view.display.tone = "muted".into();
+                view.display.headline = "待确认".into();
+                view.display.detail = "等待任务更新".into();
+            }
             if ack.contains_key(&view.session_id) {
                 view.display.quiet = true;
             }
         }
+        snapshot.primary = snapshot
+            .sessions
+            .iter()
+            .find(|v| {
+                !v.display.quiet
+                    && !v.connection_stale
+                    && (!v.background || v.parent_session_id.is_none())
+            })
+            .cloned();
     }
 
     /// 启动时从状态文件恢复最近的会话，避免 bitcat 重启后运行中的任务"失联"。
@@ -265,8 +284,16 @@ impl SharedAgentMonitor {
             })
             .collect();
         let count = restored.len();
+        let ids: HashSet<_> = restored.iter().map(|s| s.session_id.as_str()).collect();
+        state.ack_at_ms.retain(|id, _| ids.contains(id.as_str()));
         if let Ok(mut sessions) = self.sessions.lock() {
+            let mut pending = self.unconfirmed.lock().ok();
             for session in restored {
+                if session.is_active() {
+                    if let Some(set) = pending.as_mut() {
+                        set.insert(session.session_id.clone());
+                    }
+                }
                 sessions.insert(session.session_id.clone(), session);
             }
         }
@@ -276,8 +303,8 @@ impl SharedAgentMonitor {
         if count > 0 || expired > 0 || migrated {
             info!(count, expired, migrated, "agent watch sessions restored");
         }
-        if migrated {
-            self.persist_sessions(now_ms);
+        if migrated || expired > 0 {
+            self.persist_sessions(now_ms, true);
         }
     }
 
@@ -299,6 +326,11 @@ impl SharedAgentMonitor {
             });
         }
         if !evicted.is_empty() {
+            if let Ok(mut set) = self.unconfirmed.lock() {
+                for id in &evicted {
+                    set.remove(id);
+                }
+            }
             // nudge 策略状态同步清理，避免策略表同样只进不出。
             if let Ok(mut policy) = self.nudge_policy.lock() {
                 for id in &evicted {
@@ -315,18 +347,14 @@ impl SharedAgentMonitor {
         evicted.len()
     }
 
-    /// 把当前会话表原子写入状态文件（2 秒节流；漏掉最后一次写入可接受，
-    /// 活跃 agent 的下一个事件会重建会话）。
-    fn persist_sessions(&self, now_ms: u64) {
+    /// Serialize writes so a slower, older snapshot cannot replace a terminal state.
+    fn persist_sessions(&self, now_ms: u64, force: bool) {
         const PERSIST_INTERVAL: Duration = Duration::from_secs(2);
-        {
-            let Ok(mut last) = self.last_persist_at.lock() else {
-                return;
-            };
-            if last.is_some_and(|at| at.elapsed() < PERSIST_INTERVAL) {
-                return;
-            }
-            *last = Some(std::time::Instant::now());
+        let Ok(mut last) = self.last_persist_at.lock() else {
+            return;
+        };
+        if !force && last.is_some_and(|at| at.elapsed() < PERSIST_INTERVAL) {
+            return;
         }
         // 与持久化同节流：先淘汰过期会话，再落盘（写盘量也随之收敛）。
         self.evict_stale_sessions(now_ms);
@@ -357,11 +385,9 @@ impl SharedAgentMonitor {
         let Ok(body) = serde_json::to_string(&state) else {
             return;
         };
-        let tmp = path.with_extension("json.tmp");
-        if std::fs::write(&tmp, &body).is_ok() {
-            if let Err(e) = std::fs::rename(&tmp, &path) {
-                warn!(error = %e, "persist agent watch state failed");
-            }
+        match bitcat_core::storage::write_file_atomically(&path, body.as_bytes()) {
+            Ok(()) => *last = Some(std::time::Instant::now()),
+            Err(e) => warn!(error = %e, "persist agent watch state failed"),
         }
     }
 
@@ -557,7 +583,19 @@ pub fn spawn_session_sweeper(app: AppHandle) {
             let now = now_ms();
             let evicted = monitor.evict_stale_sessions(now);
             if evicted > 0 {
-                monitor.persist_sessions(now);
+                monitor.persist_sessions(now, true);
+            }
+            let local = std::env::var("COMPUTERNAME").ok();
+            let crossed = monitor.sessions.lock().is_ok_and(|sessions| {
+                sessions.values().any(|s| {
+                    let age = now.saturating_sub(s.updated_at_ms);
+                    s.is_active()
+                        && is_remote(s, local.as_deref())
+                        && age > REMOTE_CONNECTION_STALE_MS
+                        && age <= REMOTE_CONNECTION_STALE_MS + SWEEP_INTERVAL.as_millis() as u64
+                })
+            });
+            if evicted > 0 || crossed {
                 if let Ok(snapshot) = monitor.snapshot(now) {
                     crate::emit_to_windows(
                         &app,
@@ -1391,6 +1429,9 @@ pub(crate) fn restore_active_dsh(app: &AppHandle, event: AgentSessionEvent) {
     {
         return;
     }
+    if let Ok(mut set) = monitor.unconfirmed.lock() {
+        set.remove(&event.session_id);
+    }
     apply_session_event(&mut sessions, event);
 }
 
@@ -1417,13 +1458,28 @@ pub(crate) fn receive_event(app: &AppHandle, event: AgentSessionEvent) -> Result
         warn!(error = %e, "write agent watch event log failed");
     }
 
-    let (snapshot, updated_session, changed) = {
+    let (snapshot, updated_session) = {
         let updated_session_id = event.session_id.clone();
         let mut sessions = monitor
             .sessions
             .lock()
             .map_err(|e| format!("agent sessions lock poisoned: {e}"))?;
-        let changed = apply_session_event(&mut sessions, event);
+        let previous = sessions.get(&updated_session_id);
+        if previous.is_some_and(|old| old.updated_at_ms > event.at_ms) {
+            return Ok(());
+        }
+        let reconnected = monitor
+            .unconfirmed
+            .lock()
+            .is_ok_and(|mut set| set.remove(&updated_session_id))
+            || previous.is_some_and(|old| {
+                now_ms.saturating_sub(old.updated_at_ms) > REMOTE_CONNECTION_STALE_MS
+            });
+        let changed = apply_session_event(&mut sessions, event) || reconnected;
+        // Heartbeats update timestamps but need no sort, UI snapshot or nudge.
+        if !changed {
+            return Ok(());
+        }
         let updated = sessions.get(&updated_session_id).cloned();
         // 已查看抑制：更新的待处理/失败 episode 解除标记，卡片重新浮现并提醒。
         if let Some(s) = updated.as_ref() {
@@ -1434,15 +1490,8 @@ pub(crate) fn receive_event(app: &AppHandle, event: AgentSessionEvent) -> Result
         let sorted = sort_sessions(sessions.values().cloned().collect());
         let mut snapshot = snapshot_from_sessions(sorted, now_ms, seq, Some(now_ms));
         monitor.apply_ack_quiet(&mut snapshot);
-        (snapshot, updated, changed)
+        (snapshot, updated)
     };
-
-    // 高频心跳事件（如 opencode session.updated）不触发 UI 与 nudge，
-    // 只保留事件审计日志，避免浮窗重渲和快照文件膨胀。
-    if !changed {
-        debug!(session_id = %updated_session.as_ref().map(|s| s.session_id.clone()).unwrap_or_default(), "agent event was a no-op, skipping ui push");
-        return Ok(());
-    }
 
     crate::emit_to_windows(
         app,
@@ -1469,7 +1518,10 @@ pub(crate) fn receive_event(app: &AppHandle, event: AgentSessionEvent) -> Result
         }
     }
     crate::agent_monitor::sync_pet_agent_mode(app, &monitor);
-    monitor.persist_sessions(now_ms);
+    let urgent = updated_session
+        .as_ref()
+        .is_some_and(|s| !s.is_active() || s.status == AgentStatus::Waiting);
+    monitor.persist_sessions(now_ms, urgent);
 
     if let Some(session) = updated_session {
         if session.source == AgentSource::Dsh && session.background && !session.needs_user {
@@ -1497,8 +1549,16 @@ fn any_session_busy(monitor: &SharedAgentMonitor) -> bool {
         .sessions
         .lock()
         .map(|sessions| {
+            let pending = monitor.unconfirmed.lock().ok();
+            let machine = std::env::var("COMPUTERNAME").ok();
+            let now = now_ms();
             sessions.values().any(|session| {
                 session.is_user_visible()
+                    && !pending
+                        .as_ref()
+                        .is_some_and(|set| set.contains(&session.session_id))
+                    && !(is_remote(session, machine.as_deref())
+                        && now.saturating_sub(session.updated_at_ms) > REMOTE_CONNECTION_STALE_MS)
                     && matches!(
                         session.status,
                         bitcat_core::agent_session::AgentStatus::Working
@@ -1928,6 +1988,13 @@ impl AgentWatchEventLogRecord {
     }
 }
 
+fn is_remote(session: &AgentSession, local: Option<&str>) -> bool {
+    session.machine.as_deref().is_some_and(|name| {
+        !name.trim().is_empty()
+            && !local.is_some_and(|here| here.trim().eq_ignore_ascii_case(name.trim()))
+    })
+}
+
 fn mark_connection_stale(views: &mut [AgentSessionView], now_ms: u64, local_machine: Option<&str>) {
     let Some(local_machine) = local_machine else {
         return;
@@ -2088,7 +2155,7 @@ pub async fn cmd_dismiss_agent_session(
     // 「已查看」而非删除：保留会话以抑制重复提醒，卡片置 quiet 隐藏，
     // 直到新的待处理/失败 episode 才重新浮现。
     monitor.acknowledge(&session_id, now_ms());
-    monitor.persist_sessions(now_ms());
+    monitor.persist_sessions(now_ms(), true);
     let snapshot = monitor.snapshot(now_ms())?;
     crate::emit_to_windows(
         &app,
@@ -2138,6 +2205,16 @@ pub async fn cmd_focus_agent_terminal(
         let Some(session) = sessions.get(&session_id) else {
             return Err("会话不存在".into());
         };
+        if is_remote(session, std::env::var("COMPUTERNAME").ok().as_deref()) {
+            return Err("任务在其他设备上，请到对应设备查看".into());
+        }
+        if monitor
+            .unconfirmed
+            .lock()
+            .is_ok_and(|set| set.contains(&session_id))
+        {
+            return Err("任务状态待确认，请等下一次更新后再试".into());
+        }
         session.pid
     };
     let Some(pid) = pid else {
@@ -2154,6 +2231,27 @@ mod tests {
     use super::*;
     use bitcat_core::agent_session::{apply_session_event, AgentSource, AgentStatus};
     use rstest::rstest;
+
+    #[test]
+    fn restored_task_is_not_busy_until_confirmed() {
+        let monitor = SharedAgentMonitor::default();
+        let mut task: AgentSession = serde_json::from_str(
+            r#"{"session_id":"s1","source":"claude_code","status":"working","workspace":"/p","updated_at_ms":1000,"status_changed_at_ms":1000,"needs_user":false}"#
+        ).unwrap();
+        task.machine = Some("OTHER".into());
+        assert!(is_remote(&task, Some("here")));
+        assert!(!is_remote(&task, Some("other")));
+        task.machine = None;
+        monitor.sessions.lock().unwrap().insert("s1".into(), task);
+        monitor.unconfirmed.lock().unwrap().insert("s1".into());
+        assert!(!any_session_busy(&monitor));
+        let snapshot = monitor.snapshot(2000).unwrap();
+        assert!(snapshot.primary.is_none());
+        assert_eq!(snapshot.sessions[0].display.headline, "待确认");
+        monitor.unconfirmed.lock().unwrap().clear();
+        assert!(any_session_busy(&monitor));
+        assert!(monitor.snapshot(2000).unwrap().primary.is_some());
+    }
 
     #[test]
     fn acknowledge_quiets_card_until_new_attention_episode() {

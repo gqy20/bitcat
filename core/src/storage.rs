@@ -9,6 +9,16 @@ use std::path::PathBuf;
 
 use crate::app_settings::AppSettings;
 
+// A direct cargo test run has no xtask parent. Keep the default paths
+// private to the test thread, including tests that reset settings to defaults.
+#[cfg(test)]
+pub(crate) fn test_root() -> PathBuf {
+    thread_local! {
+        static ROOT: tempfile::TempDir = tempfile::tempdir().expect("create test storage");
+    }
+    ROOT.with(|dir| dir.path().to_owned())
+}
+
 /// Storage roots exposed to the settings UI.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct StoragePaths {
@@ -53,6 +63,9 @@ pub fn storage_paths() -> Result<StoragePaths, String> {
 
 /// Return the default high-volume runtime data root, currently `~/.bitcat`.
 pub fn default_data_dir() -> Result<PathBuf, String> {
+    #[cfg(test)]
+    let home = test_root();
+    #[cfg(not(test))]
     let home = std::env::var_os("USERPROFILE")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
@@ -68,8 +81,11 @@ pub fn default_data_dir() -> Result<PathBuf, String> {
 
 /// Return the default app data root, currently the platform data dir + `bitcat`.
 pub fn default_app_data_dir() -> Result<PathBuf, String> {
-    dirs::data_dir()
-        .ok_or_else(|| "unable to determine user data directory".to_string())
+    #[cfg(test)]
+    let root = Some(test_root());
+    #[cfg(not(test))]
+    let root = dirs::data_dir();
+    root.ok_or_else(|| "unable to determine user data directory".to_string())
         .map(|dir| dir.join("bitcat"))
 }
 

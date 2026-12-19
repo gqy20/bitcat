@@ -294,6 +294,8 @@ fn stub_success(tool: &str) -> &'static str {
         "shell" => "(无输出)",
         "send_hotkey" => "已发送快捷键",
         "read_clipboard" => "明天九点的会记得带充电器",
+        "list_windows" => r#"{"hwnds":[81723]}"#,
+        "agent_watch" => r#"[{"project":"demo","source":"dsh","status":"waiting","age_sec":3}]"#,
         "force_foreground" => "窗口已置顶",
         "perform_dance" => "已编排并播放舞蹈",
         "play_dance" => "已触发播放舞蹈",
@@ -375,10 +377,30 @@ stub_tool!(
     |_: &tools::ClipboardArgs| Ok::<(), String>(())
 );
 stub_tool!(
+    StubWatch,
+    WATCH_TOOL,
+    tools::WatchArgs,
+    |_: &tools::WatchArgs| Ok::<(), String>(())
+);
+stub_tool!(
+    StubQuery,
+    WINDOW_QUERY_TOOL,
+    tools::WindowQueryArgs,
+    |a: &tools::WindowQueryArgs| if a.query.trim().is_empty() {
+        Err("missing window name".to_string())
+    } else {
+        Ok(())
+    }
+);
+stub_tool!(
     StubForeground,
     FOREGROUND_TOOL,
     tools::ForegroundArgs,
-    |_: &tools::ForegroundArgs| Ok::<(), String>(())
+    |a: &tools::ForegroundArgs| if a.hwnd == 81723 {
+        Ok(())
+    } else {
+        Err("unexpected handle".to_string())
+    }
 );
 stub_tool!(
     StubPerformDance,
@@ -633,6 +655,22 @@ fn scenarios() -> Vec<Scenario> {
             vec![turn(
                 "你能看到我刚才在屏幕上做什么吗？",
                 &[&[], &["recent_screenshots"]],
+            )],
+        ),
+        scenario(
+            "b11_watch",
+            &["agent_watch"],
+            vec![turn(
+                "看管中 demo 项目现在是什么状态？",
+                &[&["agent_watch"]],
+            )],
+        ),
+        scenario(
+            "b12_find_then_switch",
+            &["list_windows", "force_foreground"],
+            vec![turn(
+                "切换到标题里有项目周报的窗口。",
+                &[&["list_windows", "force_foreground"]],
             )],
         ),
         // C. Permissions are off unless a scenario turns them on.
@@ -963,7 +1001,9 @@ fn no_long_term_note_saved() -> Result<(), String> {
 
 // ---- Runner ----
 
-const PERMISSION_FIELDS: [(&str, &str); 6] = [
+const PERMISSION_FIELDS: [(&str, &str); 8] = [
+    ("list_windows", "allow_window_query_tool"),
+    ("agent_watch", "allow_agent_watch_tool"),
     ("shell", "allow_shell_tool"),
     ("read_file", "allow_read_file_tool"),
     ("read_clipboard", "allow_clipboard_tool"),
@@ -1033,6 +1073,12 @@ fn selection_pet(config: AiConfig, preamble: &str, stubs: &Stubs) -> PetAgent {
             calls: stubs.calls.clone(),
         })
         .tool(StubClipboard {
+            calls: stubs.calls.clone(),
+        })
+        .tool(StubWatch {
+            calls: stubs.calls.clone(),
+        })
+        .tool(StubQuery {
             calls: stubs.calls.clone(),
         })
         .tool(StubForeground {
@@ -1220,12 +1266,28 @@ async fn run_live_selection() {
     let preamble = build_agent_preamble(&prompts.agent.preamble);
     let stubs = Stubs::default();
     let mut reports = Vec::new();
+    let mut cases = scenarios();
+    if let Ok(ids) = std::env::var("BITCAT_LIVE_SCENARIOS") {
+        let requested: Vec<_> = ids
+            .split(',')
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .collect();
+        assert!(!requested.is_empty(), "empty scenario filter");
+        for id in &requested {
+            assert!(
+                cases.iter().any(|case| &case.id == id),
+                "unknown scenario: {id}"
+            );
+        }
+        cases.retain(|case| requested.contains(&case.id));
+    }
     for model in &models {
         let mut route_config = config.clone();
         route_config.model = model.clone();
         let pet = selection_pet(route_config, &preamble, &stubs);
         for round in 1..=repeats {
-            for scenario in &scenarios() {
+            for scenario in &cases {
                 println!("== {} round {round} {}", model, scenario.id);
                 let mut outcome = run_scenario(&pet, scenario, &prompts.memory, &stubs).await;
                 // An empty gateway reply says nothing about tool selection, so
@@ -1270,7 +1332,7 @@ async fn run_live_selection() {
     println!("scenario,passed,judged,not_judged,avg_model_calls");
     let mut failures = Vec::new();
     let mut unjudged = Vec::new();
-    for scenario in scenarios() {
+    for scenario in cases {
         let runs: Vec<&Report> = reports
             .iter()
             .filter(|report| report.scenario == scenario.id)

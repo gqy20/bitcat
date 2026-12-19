@@ -408,7 +408,7 @@ describe('onboarding wizard', () => {
     <input id="perm-shell" type="checkbox" />
     <input id="perm-read-file" type="checkbox" />
     <input id="perm-clipboard" type="checkbox" />
-    <input id="perm-foreground" type="checkbox" />
+    <input type="checkbox" id="perm-window-query" /><input type="checkbox" id="perm-agent-watch" /><input id="perm-foreground" type="checkbox" />
     <input id="perm-launch" type="checkbox" />
     <input id="perm-hotkey" type="checkbox" />
     <input id="perm-agent-remote" type="checkbox" />
@@ -1312,7 +1312,7 @@ describe('permission gate strip', () => {
     <input type="checkbox" id="perm-shell" checked />
     <input type="checkbox" id="perm-read-file" />
     <input type="checkbox" id="perm-clipboard" />
-    <input type="checkbox" id="perm-foreground" />
+    <input type="checkbox" id="perm-window-query" /><input type="checkbox" id="perm-agent-watch" /><input type="checkbox" id="perm-foreground" />
     <input type="checkbox" id="perm-launch" />
     <input type="checkbox" id="perm-hotkey" />
     <input type="checkbox" id="perm-agent-remote" />

@@ -635,6 +635,19 @@ describe('agent watch subtask grouping', () => {
     dom?.window?.close();
   });
 
+  it('distinguishes concurrent sessions and shows completed child progress', () => {
+    const base = { source: 'dsh', workspace_name: 'demo', status: 'working' };
+    dom.window.__agentWatchTest.render({ sessions: [
+      { ...base, session_id: 'a', user_prompt_preview: '修复窗口' },
+      { ...base, session_id: 'b', user_prompt_preview: '检查日志' },
+      { ...base, session_id: 'c', parent_session_id: 'a', background: true, status: 'done' },
+      { ...base, session_id: 'd', parent_session_id: 'a', background: true },
+    ] });
+    const doc = dom.window.document;
+    expect(Array.from(doc.querySelectorAll('.task-title'), el => el.textContent)).toEqual(['修复窗口', '检查日志']);
+    expect(doc.querySelector('.task-subtask-count').textContent).toBe('1/2');
+  });
+
   it('groups background subtasks into the parent card with a count chip', () => {
     const parent = {
       session_id: 'parent',

@@ -1937,10 +1937,13 @@ mod tests {
     #[test]
     fn test_memory_file_path() {
         let p = memory_file_path().unwrap();
-        let s = p.to_string_lossy();
-        assert!(s.contains(".bitcat"), "应在 .bitcat 下");
-        assert!(s.contains("memory"), "应有 memory 子目录");
-        assert!(s.ends_with("chat_summary.json"));
+        assert_eq!(
+            p,
+            crate::storage::data_dir()
+                .unwrap()
+                .join("memory")
+                .join("chat_summary.json")
+        );
     }
 
     #[test]

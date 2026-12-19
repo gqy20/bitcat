@@ -358,7 +358,7 @@ min_width: 480
     #[test]
     fn test_screenshot_base_dir_under_home() {
         let dir = screenshot_base_dir().unwrap();
-        assert!(dir.to_string_lossy().contains(".bitcat"));
+        assert!(dir.starts_with(crate::storage::data_dir().unwrap()));
         assert!(dir.to_string_lossy().contains("screenshots"));
     }
 

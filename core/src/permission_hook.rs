@@ -110,6 +110,8 @@ fn disabled_by_permissions(
         "shell" => permissions.allow_shell_tool,
         "read_file" => permissions.allow_read_file_tool,
         "read_clipboard" => permissions.allow_clipboard_tool,
+        "list_windows" => permissions.allow_window_query_tool,
+        "agent_watch" => permissions.allow_agent_watch_tool,
         "force_foreground" => permissions.allow_foreground_tool,
         "launch_program" => permissions.allow_launch_program_tool,
         "send_hotkey" => permissions.allow_hotkey_tool,
@@ -129,6 +131,9 @@ mod tests {
     #[test]
     fn default_settings_block_high_risk_tools() {
         let permissions = crate::app_settings::PermissionSettings::default();
+        for name in ["list_windows", "agent_watch"] {
+            assert!(disabled_by_permissions(name, &permissions).is_some());
+        }
         assert_eq!(
             disabled_by_permissions("shell", &permissions).as_deref(),
             Some(PERMISSION_DISABLED_REASON)

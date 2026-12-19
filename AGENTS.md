@@ -46,6 +46,8 @@ cargo run -p xtask -- test-app
 cargo run -p xtask -- test
 ```
 
+普通 `make test*` 由 xtask 注入临时配置，日志、记忆和提醒随测试目录清理。测试不得启动桌面程序。真实模型验收使用单独的隔离入口。
+
 **nextest 配置**：见 [.config/nextest.toml](.config/nextest.toml)。`default` profile 用于本地（安静输出 + slow-timeout 保护），`ci` profile 用于 GitHub Actions（JUnit 输出 + fail-fast）。`PROPTEST_CASES` 环境变量可覆盖 proptest 用例数（默认 256，CI 用 64）。
 
 **Git hooks（cargo-husky）**：首次 `cargo test` 或 `make install-hooks` 会自动把 [.cargo-husky/hooks/](.cargo-husky/hooks/) 里的脚本写入 `.git/hooks/`：
@@ -211,15 +213,17 @@ app 层通过 `SharedPetEventBus` 统一发送 `pet-event`，集中处理去重�
 
 ### AI Agent
 
-AI 连接字段优先级：`~/.bitcat/app_settings.json` 覆盖层 > exe 同目录 `.env` > `~/.claude/settings.json` > 进程环境变量 > 默认值，各字段独立回退。通过设置切换服务后，手动密钥仅在其原地址使用；选择本机 Magpie 或 Claude Code 中转时，由所选服务提供凭据。设置按地址保留手动连接，按来源保留 Magpie 和 Claude Code 连接。模型与路由组支持搜索和手填，Claude Code 可显式跟随当前地址与模型。能力检测按需发送文字、流式、工具格式或合成图片请求。GLM 型号继承的尾部 `[1m]` 只在请求时移除，不改写来源文件或其他模型名。当前通过 rig `AgentBuilder` 注册 16 个内置 Tool：`launch_program` / `shell` / `read_file` / `get_time` / `recent_screenshots` / `search_memory` / `remember` / `create_reminder` / `list_reminders` / `cancel_reminder` / `send_hotkey` / `read_clipboard` / `force_foreground` / `perform_dance` / `play_dance` / `start_game`。官方服务未配置型号时使用 `claude-sonnet-5-5`，聊天单次输出默认 8192，已有显式模型和兼容服务按原配置解析。已知官方型号的出参按 Rig 模型上限限制。新对话读取最新连接配置。
+AI 连接字段优先级：`~/.bitcat/app_settings.json` 覆盖层 > exe 同目录 `.env` > `~/.claude/settings.json` > 进程环境变量 > 默认值，各字段独立回退。通过设置切换服务后，手动密钥仅在其原地址使用；选择本机 Magpie 或 Claude Code 中转时，由所选服务提供凭据。设置按地址保留手动连接，按来源保留 Magpie 和 Claude Code 连接。模型与路由组支持搜索和手填，Claude Code 可显式跟随当前地址与模型。能力检测按需发送文字、流式、工具格式或合成图片请求。GLM 型号继承的尾部 `[1m]` 只在请求时移除，不改写来源文件或其他模型名。当前通过 rig `AgentBuilder` 注册 18 个内置 Tool：`launch_program` / `shell` / `read_file` / `get_time` / `recent_screenshots` / `search_memory` / `remember` / `create_reminder` / `list_reminders` / `cancel_reminder` / `send_hotkey` / `read_clipboard` / `agent_watch` / `list_windows` / `force_foreground` / `perform_dance` / `play_dance` / `start_game`。官方服务未配置型号时使用 `claude-sonnet-5-5`，聊天单次输出默认 8192，已有显式模型和兼容服务按原配置解析。已知官方型号的出参按 Rig 模型上限限制。新对话读取最新连接配置。
 
-主对话使用 `prompt(...).max_turns(MAX_AGENT_TURNS).stream()`。`PetAgent::chat_stream()` 将 rig 的 `MultiTurnStreamItem` 拆成三类 app 可消费事件：`Text` 流式写入 bubble；`Tool` 携带 `ToolRuntimeEvent` 表达 planned / blocked / finished / failed；`Status` 从文本 delta 和 tool-call item 派生 `AiWriting` / `ToolPreparing`。`PermissionHook` 同时检查六类操作工具的用户授权与危险 shell 命令，在 rig `AgentHook::on_dispatch` 中通过 `DispatchAction::skip` 把拦截原因返回给模型。`CancelBatchHook` 在每次 run 开始时重置取消守卫，在每个模型回合结束时记录该回合的 `cancel_reminder` 数量；`CancelReminderTool` 对未确认的多条取消、以及同一次请求里的第二次取消返回拦截原因，并归为 `ToolPhase::Blocked`，让模型先向用户确认。`launch_program` 默认直接启动，`terminal=true` 只用于需要在终端窗口里运行的命令行程序。
+主对话使用 `prompt(...).max_turns(MAX_AGENT_TURNS).stream()`。`PetAgent::chat_stream()` 将 rig 的 `MultiTurnStreamItem` 拆成三类 app 可消费事件：`Text` 流式写入 bubble；`Tool` 携带 `ToolRuntimeEvent` 表达 planned / blocked / finished / failed；`Status` 从文本 delta 和 tool-call item 派生 `AiWriting` / `ToolPreparing`。`PermissionHook` 同时检查八类工具的用户授权与危险 shell 命令，在 rig `AgentHook::on_dispatch` 中通过 `DispatchAction::skip` 把拦截原因返回给模型。`CancelBatchHook` 在每次 run 开始时重置取消守卫，在每个模型回合结束时记录该回合的 `cancel_reminder` 数量；`CancelReminderTool` 对未确认的多条取消、以及同一次请求里的第二次取消返回拦截原因，并归为 `ToolPhase::Blocked`，让模型先向用户确认。`launch_program` 默认直接启动，`terminal=true` 只用于需要在终端窗口里运行的命令行程序。
 
 `chat_stream_with_answer` 把最后一次工具调用之后的正文作为 `answer`；气泡保留全部流式文字，短期记忆、朗读和情绪收尾只用 `answer`，工具调用前的过渡文字（如“我先查一下”）不进入这些后续环节。正文完成先同步保存短期上下文，再交给 `chat_reaction` 的单一有界后台 worker 用 rig `Extractor<AgentReaction>` 提取最终 `PetMood`、可选 speech 和 `memory_candidates`，不等待提取就可执行下一句。提取超时 8 秒，失败 fallback 到 `Idle`；新请求已接收、请求被停止或距正文完成超过 10 秒时不再发布旧反应。自动画像聚合也由该 worker 空闲时运行，`aggregation_interval_min` 单位为分钟，0 关闭；失败按同一间隔冷却重试。
 
 流式正文先经过 `core/src/reasoning_text.rs`：网关留在文本里的推理标签（`<think>…</think>`、`</think_xxxx>`）不进入气泡、朗读和记忆，被分块切断的标签等下一块再判断；没闭合的推理按正文保留，避免整条回复丢失。
 
 对话以错误结束时的用户提示由 `chat_failure_reply` 生成。本次已有成功的副作用工具（提醒创建或取消、记住、启动程序或游戏）时，提示会说明该动作已完成、不用重新发送这句话，避免用户重试造成重复提醒；其余错误按类别给出连接、认证、限流、长度上限等原因；既无文字也无工具调用的空回复按 `empty_response` 中断处理。工具失败结果交给模型时说明发生了什么并要求不要谎报成功：存储和系统错误只给一句可转述的原因，参数校验错误保留具体原因；OS 错误码和保存路径不进入模型上下文。
+
+任务状态和窗口查找默认分别关闭。`agent_watch` 只查当前可见任务的项目名、来源、状态、最近活动时间，未确认任务返回 unknown。`list_windows` 只在本机按非空标题片段匹配并返回编号，窗口切换仍需单独授权。验收可用 `BITCAT_LIVE_SCENARIOS=b11_watch,b12_find_then_switch` 限定场景。b11、b12 使用替身，禁止在测试中真实切换窗口。
 
 ### 程序化提醒
 

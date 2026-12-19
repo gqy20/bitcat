@@ -301,13 +301,15 @@
       : statuses.some((s) => s === "working" || s === "tool_running" || s === "compacting")
         ? "active"
         : "done";
+    const completed = statuses.filter(s => s === "done").length;
     const lines = kids.slice(0, 6).map((c) => {
       const d = c.display || {};
       const label = c.agent_type || d.action_label || d.headline || statusLabel(c.status);
       return `${label} · ${d.headline || statusLabel(c.status)}`;
     });
     if (kids.length > 6) lines.push(`… 共 ${kids.length} 个子任务`);
-    return { count: kids.length, state, tooltip: lines.join("\n") };
+    const progress = completed + "/" + kids.length;
+    return { count: kids.length, completed, progress, state, tooltip: ["已完成 " + progress, ...lines].join("\n") };
   }
 
   function subtaskRows(session, allSessions) {
@@ -399,7 +401,7 @@
 
     const subtaskCount = card.querySelector(".task-subtask-count");
     const sub = subtaskSummary(session, allSessions);
-    AgentIcons?.setText(subtaskCount, sub.count ? String(sub.count) : "");
+    AgentIcons?.setText(subtaskCount, sub.count ? (sub.completed ? sub.progress : String(sub.count)) : "");
     subtaskCount.hidden = !sub.count;
     subtaskCount.dataset.state = sub.state;
     subtaskCount.dataset.tooltip = sub.tooltip;
@@ -408,7 +410,7 @@
     subtaskCount.setAttribute(
       "aria-label",
       sub.count
-        ? `${sub.count} 个子任务${sub.state === "needs" ? "，有待处理" : sub.state === "done" ? "，已完成" : "，运行中"}`
+        ? `${sub.count} 个子任务，完成 ${sub.completed} 个${sub.state === "needs" ? "，有待处理" : sub.state === "done" ? "，已完成" : "，运行中"}`
         : ""
     );
 
@@ -497,7 +499,15 @@
         card = document.createElement("article");
         stack.append(card);
       }
-      updateCard(card, session, viewOf(session), expanded.has(session.session_id), sessions);
+      const view = viewOf(session);
+      const shared = renderableSessions.some(other => other !== session &&
+        (other.display?.project || other.workspace_name) === view.project);
+      if (shared && view.summary.trim()) {
+        const topic = view.summary.trim().replace(/\s+/g, " ");
+        view.title = Array.from(topic).slice(0, 28).join("");
+        view.fullPath = [view.project, view.fullPath, topic].join("\n");
+      }
+      updateCard(card, session, view, expanded.has(session.session_id), sessions);
       existing.delete(session.session_id);
       ordered.push(card);
     }

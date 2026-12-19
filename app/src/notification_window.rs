@@ -137,21 +137,24 @@ pub fn show_notification(app: &AppHandle, payload: NotificationPayload) -> Resul
         (WINDOW_H * scale).round() as u32,
     ));
     let _ = window.set_background_color(Some(tauri::webview::Color(0, 0, 0, 0)));
-    let _ = window.show();
+    window.show().map_err(|e| e.to_string())?;
     let _ = window.set_always_on_top(true);
 
     let json = serde_json::to_string(&payload).map_err(|e| e.to_string())?;
-    let _ = window.emit("notification-show", &payload);
-    let _ = window.eval(format!(
+    let event = window.emit("notification-show", &payload);
+    let direct = window.eval(format!(
         "if(window.__notificationShow)window.__notificationShow({json});"
     ));
+    if let (Err(a), Err(b)) = (event, direct) {
+        return Err(format!("notification delivery failed: {a}; {b}"));
+    }
     play_notification_sound(&payload);
     info!(
         id = %payload.id,
         source = %payload.source,
         reminder_id = ?payload.reminder_id,
         action_count = payload.actions.len(),
-        "notification shown"
+        "notification dispatched"
     );
     Ok(())
 }
@@ -252,6 +255,14 @@ fn position_top_center(app: &AppHandle, window: &WebviewWindow) {
     let _ = window.set_position(PhysicalPosition::new(x, y));
 }
 
+/// Record the first rendered frame, separately from native dispatch.
+#[tauri::command]
+pub fn cmd_notification_rendered(window: tauri::WebviewWindow, id: String) {
+    if window.label() == WINDOW_LABEL && !id.is_empty() && id.len() <= 256 {
+        info!(?id, "notification rendered");
+    }
+}
+
 /// Hide the notification window.
 #[tauri::command]
 pub async fn cmd_notification_hide(app: AppHandle) -> Result<(), String> {
@@ -290,7 +301,8 @@ pub async fn cmd_notification_action(
     if reminder_changed {
         let _ = app.emit_to("settings", "reminders-updated", ());
     }
-    cmd_notification_hide(app).await
+    // The frontend owns the queue and hides only when the last item leaves.
+    Ok(())
 }
 
 #[cfg(test)]

@@ -238,10 +238,24 @@ fn collect_dir_stats(dir: &Path, file_count: &mut usize, total_bytes: &mut u64) 
 fn run_nextest<const N: usize>(args: [&str; N], env_var: Option<(&str, &str)>) -> Result<()> {
     copy_config_cmd(PathBuf::from("core"))?;
 
+    // Keep the guard alive until all test binaries have exited. Child fixtures
+    // can still override BITCAT_APP_SETTINGS for their own isolated scenarios.
+    let sandbox = tempfile::Builder::new().prefix("bitcat-tests-").tempdir()?;
+    let settings = sandbox.path().join("settings.json");
+    std::fs::write(
+        &settings,
+        serde_json::to_vec(&serde_json::json!({
+            "storage": {
+                "data_dir": sandbox.path().join("data"),
+                "app_data_dir": sandbox.path().join("app")
+            }
+        }))?,
+    )?;
     let use_nextest = nextest_available();
     let has_filter = args.iter().any(|arg| arg.starts_with("-E"));
 
     let mut cmd = Command::new("cargo");
+    cmd.env("BITCAT_APP_SETTINGS", settings);
     if use_nextest {
         cmd.args(["nextest", "run"]);
         cmd.args(args);

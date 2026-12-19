@@ -67,6 +67,15 @@
     setHidden(false);
     resizeWindow();
     scheduleHide(current.ttl_ms);
+    const shown = current;
+    const id = notificationId(shown);
+    if (id && invoke && window.requestAnimationFrame) {
+      window.requestAnimationFrame(() => window.requestAnimationFrame(() => {
+        if (shown === current && !root.classList.contains("hidden")) {
+          invoke("cmd_notification_rendered", { id }).catch(() => {});
+        }
+      }));
+    }
   }
 
   function notificationId(payload) {
@@ -83,7 +92,7 @@
 
   function show(payload) {
     if (isDuplicateNotification(payload)) return;
-    if (current && !root.classList.contains("hidden")) {
+    if (queue.length || (current && !root.classList.contains("hidden"))) {
       queue.push(payload || {});
       return;
     }
@@ -99,7 +108,7 @@
     return button;
   }
 
-  async function hide(reason) {
+  async function hide() {
     clearTimeout(hideTimer);
     clearTimeout(clickTimer);
     setHidden(true);
@@ -107,6 +116,7 @@
     invoke?.("cmd_notification_resize", { height: 75 }).catch(() => {});
     current = null;
     setTimeout(() => {
+      if (current) return;
       if (root.classList.contains("hidden")) {
         const activeElement = document.activeElement;
         if (activeElement?.blur && root.contains(activeElement)) {
@@ -116,7 +126,7 @@
       }
       if (queue.length) {
         showNow(queue.shift());
-      } else if (reason !== "local-only" && invoke) {
+      } else if (invoke) {
         invoke("cmd_notification_hide").catch(() => {});
       }
     }, 180);
@@ -164,7 +174,7 @@
         action,
         reminderId: notification.reminder_id || null,
       });
-      if (current === notification) hide("local-only");
+      if (current === notification) hide("action");
     } catch {
       if (current !== notification) return;
       clearTimeout(hideTimer);

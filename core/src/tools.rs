@@ -181,6 +181,45 @@ pub struct RememberArgs {
     pub tags: Vec<String>,
 }
 
+/// No user data is needed to query current task status.
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+pub struct WatchArgs {}
+
+/// Match window captions locally. Titles never leave the desktop.
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+pub struct WindowQueryArgs {
+    /// Non-empty fragment of the application or window name supplied by the user.
+    pub query: String,
+}
+
+type WatchReader = Box<dyn Fn() -> Result<String, String> + Send + Sync>;
+static WATCH_READER: std::sync::OnceLock<WatchReader> = std::sync::OnceLock::new();
+
+/// Register the app's read-only, redacted view. Never read stale persisted logs here.
+pub fn register_watch_reader(reader: impl Fn() -> Result<String, String> + Send + Sync + 'static) {
+    let _ = WATCH_READER.set(Box::new(reader));
+}
+
+/// Read the live monitor, without any hook or window actions.
+pub fn execute_watch(_: &WatchArgs) -> ToolResult {
+    match WATCH_READER.get().map(|reader| reader()) {
+        Some(Ok(data)) => ToolResult::ok(data),
+        _ => ToolResult::err("任务状态暂时不可用，不能推断任务已完成。"),
+    }
+}
+
+/// Return only handles for a named window; never activate it.
+pub fn execute_window_query(args: &WindowQueryArgs) -> ToolResult {
+    let query = args.query.trim();
+    if query.is_empty() {
+        return ToolResult::err("请先询问窗口名称。");
+    }
+    match crate::hotkey::matching_windows(query) {
+        Some(matches) => ToolResult::ok(serde_json::json!({"hwnds": matches}).to_string()),
+        None => ToolResult::err("暂时无法查找窗口。"),
+    }
+}
+
 // ---- Tool 执行结果 ----
 
 /// 工具执行结果：`output` 为可读文本，`success` 标记成功或失败。
@@ -241,9 +280,17 @@ fn shell_invocation() -> (String, String) {
 
 /// 启动程序
 pub fn execute_launch(args: &LaunchArgs) -> ToolResult {
+    execute_launch_with(args, launch_program)
+}
+
+/// Test the argument mapping and result without starting a desktop process.
+pub(crate) fn execute_launch_with(
+    args: &LaunchArgs,
+    launch: impl FnOnce(&str, &str, &str, bool, &str) -> Result<(), String>,
+) -> ToolResult {
     let terminal_name = std::env::var("TERMINAL").unwrap_or_else(|_| "powershell".into());
     debug!(program = %args.program, args = %args.args, terminal = args.terminal, "AI 启动程序");
-    match launch_program(
+    match launch(
         &args.program,
         &args.args,
         &args.workdir,
@@ -285,13 +332,12 @@ pub async fn execute_shell(args: &ShellArgs) -> Result<ToolResult, ToolError> {
         shell = %program,
         "AI executes shell command"
     );
-    let result = tokio::time::timeout(
-        shell_timeout(),
-        tokio::process::Command::new(&program)
-            .args([&flag, &args.command])
-            .output(),
-    )
-    .await;
+    let mut child = tokio::process::Command::new(&program);
+    // The shell tool captures output. Interactive terminals use launch_program.
+    #[cfg(windows)]
+    child.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    child.kill_on_drop(true).args([&flag, &args.command]);
+    let result = tokio::time::timeout(shell_timeout(), child.output()).await;
 
     match result {
         Ok(Ok(o)) => {
