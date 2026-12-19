@@ -65,7 +65,7 @@ describe('shared UI state', () => {
       'done',
     ]);
     expect(sessions[0].id).toBe('done');
-    expect(UiState.agentStatusLabel('working')).toBe('');
-    expect(UiState.agentStatusLabel('waiting')).toBe('等你处理');
+    expect(UiState.agentStatusLabel('working')).toBe('处理中');
+    expect(UiState.agentStatusLabel('waiting')).toBe('待处理');
   });
 });

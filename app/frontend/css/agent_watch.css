@@ -149,6 +149,8 @@ body.dragging .watch-shell {
 }
 
 .task-card {
+  /* 列表负责滚动，展开内容不能被相邻卡片挤掉。 */
+  flex: none;
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   align-items: center;
@@ -398,14 +400,14 @@ body.dragging .watch-shell {
 
 .task-meta-line {
   display: block;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  white-space: normal;
+  overflow-wrap: anywhere;
   max-width: 100%;
 }
 
 .task-status-text {
-  flex: 0 1 auto;
+  flex: 0 0 auto;
+  max-width: 100%;
   overflow: hidden;
   white-space: nowrap;
   text-overflow: ellipsis;
@@ -426,6 +428,30 @@ body.dragging .watch-shell {
   font-size: var(--type-dense-caption);
   font-weight: var(--weight-regular);
   line-height: var(--line-dense-meta);
+}
+
+.task-action-preview:has(.preview-stem) {
+  display: flex;
+}
+
+.preview-stem {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.preview-extension { flex: none; }
+
+.task-card.expanded .task-activity {
+  display: grid;
+  grid-template-columns: 16px minmax(0, 1fr);
+  row-gap: 4px;
+}
+
+.task-card.expanded .task-action-preview {
+  grid-column: 2;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 .task-card.working .task-status-text,

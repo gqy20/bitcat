@@ -121,8 +121,11 @@
     const display = session.display || {};
     const status = String(session.status || "").toLowerCase();
     const project = display.project || session.workspace_name || "未知项目";
-    const headline = display.headline || session.status_label || statusLabel(status) ||
-      ({ working: "正在处理任务", tool_running: "正在使用工具" }[status] || "等待更新");
+    const headline = display.headline || statusLabel(status) || session.status_label || "等待中";
+    const actionPreview = display.detail ?? session.last_response_preview ?? "";
+    const previous = status === "working" && actionPreview.startsWith("上一步 · ");
+    const filename = previous ? /^上一步 · (读取|修改) /.test(actionPreview)
+      : status === "tool_running" && ["读取", "修改"].includes(headline);
     const tokens = Number(session.tokens_in ?? 0) + Number(session.tokens_out ?? 0);
     const usageTooltip = tokens
       ? `本轮用量 ${tokens.toLocaleString()} tokens`
@@ -130,14 +133,18 @@
     const machine = session.local_machine ? "" : session.machine || "";
     const age = display.age_label || ageLabel(session.age_sec);
     const elapsed = ageLabel(session.elapsed_sec);
-    const timing = [elapsed && `已跟踪 ${elapsed}`, age && `最近活动 ${age} 前`].filter(Boolean).join(" · ");
+    const lastActivity = age.replace(/s$/, " 秒").replace(/m$/, " 分钟").replace(/h$/, " 小时");
+    const timing = [elapsed && `持续 ${elapsed}`, lastActivity && `最近活动 ${lastActivity}前`]
+      .filter(Boolean).join(" · ");
     return {
       title: project,
       fullPath: session.workspace || session.session_id || project,
       headline,
       kind: display.action_label || "Task",
       detail: display.detail || "",
-      actionPreview: display.detail || session.tool_input_preview || session.last_response_preview || "",
+      actionPreview,
+      previous,
+      filename,
       project,
       source: display.source_label || window.AgentSources.label(session.source),
       sourceBadge: window.AgentSources.badge(session.source),
@@ -221,6 +228,29 @@
     if (!text) return "";
     if (head && (text === head || head.includes(text))) return "";
     return preview;
+  }
+
+  // 只在紧凑行缩写历史动作，提示和无障碍说明保留完整语义。
+  function renderPreview(element, view, expanded) {
+    const full = distinctPreview(view.statusText, view.actionPreview);
+    const text = view.previous && !expanded ? full.replace(/^上一步 · /, "↶ ") : full;
+    const extension = view.filename && !expanded ? text.match(/\.[a-zA-Z0-9_-]{1,12}$/)?.[0] : "";
+    if (element.textContent !== text || Boolean(element.childElementCount) !== Boolean(extension)) {
+      if (extension) {
+        const stem = document.createElement("span");
+        stem.className = "preview-stem";
+        stem.textContent = text.slice(0, -extension.length);
+        const suffix = document.createElement("span");
+        suffix.className = "preview-extension";
+        suffix.textContent = extension;
+        element.replaceChildren(stem, suffix);
+      } else {
+        element.textContent = text;
+      }
+    }
+    element.hidden = !text;
+    element.dataset.tooltip = full;
+    element.title = full;
   }
 
   function summaryState(sessions) {
@@ -401,13 +431,7 @@
     if (oldStatus !== status) AgentIcons?.pulse(statusText);
 
     const actionPreview = card.querySelector(".task-action-preview");
-    // 折叠态把 headline 与 actionPreview 并排显示；detail 常已被 headline 包含
-    // （如「修改 a.md」+「a.md」），此时隐藏预览避免文件名重复两遍。
-    const previewText = distinctPreview(view.statusText, view.actionPreview);
-    AgentIcons?.setText(actionPreview, previewText);
-    actionPreview.hidden = !previewText;
-    actionPreview.dataset.tooltip = view.actionPreview;
-    actionPreview.title = view.actionPreview;
+    renderPreview(actionPreview, view, isExpanded);
 
     if (isExpanded) {
       const context = card.querySelector(".task-context");
@@ -483,7 +507,7 @@
     });
 
     const resizeSignature = ordered
-      .map((card) => `${card.dataset.id}:${card.dataset.expanded}:${card.querySelectorAll(".task-subtask").length}:${card.dataset.status}`)
+      .map((card) => `${card.dataset.id}:${card.dataset.expanded}:${card.querySelectorAll(".task-subtask").length}:${card.dataset.status}:${card.dataset.expanded === "true" ? card.scrollHeight : 0}`)
       .join("|");
     if (resizeSignature !== lastResizeSignature) {
       lastResizeSignature = resizeSignature;

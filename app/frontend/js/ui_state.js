@@ -14,12 +14,12 @@
   });
 
   const AGENT_STATUS_LABELS = Object.freeze({
-    waiting: "等你处理",
-    error: "执行失败",
+    waiting: "待处理",
+    error: "失败",
     compacting: "整理上下文",
     done: "完成",
-    working: "",
-    tool_running: "",
+    working: "处理中",
+    tool_running: "调用工具",
     idle: "",
   });
 

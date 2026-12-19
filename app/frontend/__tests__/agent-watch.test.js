@@ -122,8 +122,8 @@ describe('agent watch metadata', () => {
       workspace_name:'dsh-plugins', age_sec:5, elapsed_sec:125, display:{tone:'active'}
     }]});
     const card=dom.window.document.querySelector('.task-card');
-    expect(card.querySelector('.task-status-text').textContent).toBe('正在处理任务');
-    expect(card.querySelector('.task-age').title).toContain('已跟踪 2m');
+    expect(card.querySelector('.task-status-text').textContent).toBe('处理中');
+    expect(card.querySelector('.task-age').title).toContain('持续 2m');
     expect(card.textContent).not.toContain('QY');
   });
 
@@ -132,15 +132,36 @@ describe('agent watch metadata', () => {
       sessions: [{
         session_id: 'e1', source: 'zcode', status: 'tool_running', workspace_name: 'zotero_cli',
         tool_input_preview: '{"file_path":"/x/local-writes.md"}',
-        display: { action_label: 'Edit', headline: '修改 local-writes.md', detail: 'local-writes.md', project: 'zotero_cli', tone: 'active' },
+        display: { action_label: 'Edit', headline: '修改', detail: 'local-writes.md', project: 'zotero_cli', tone: 'active' },
         age_sec: 1,
       }],
     });
     const card = dom.window.document.querySelector('.task-card');
-    expect(card.querySelector('.task-status-text').textContent).toBe('修改 local-writes.md');
+    expect(card.querySelector('.task-status-text').textContent).toBe('修改');
     const preview = card.querySelector('.task-action-preview');
-    expect(preview.hidden).toBe(true);
-    expect(preview.textContent).toBe('');
+    expect(preview.hidden).toBe(false);
+    expect(preview.textContent).toBe('local-writes.md');
+    expect(preview.querySelector('.preview-extension').textContent).toBe('.md');
+  });
+
+  it('keeps the extension and exposes the full history and summary when expanded', () => {
+    const doc = dom.window.document;
+    const previous = '上一步 · 读取 agent_watch_window_extended.rs';
+    const session = {
+      session_id: 'prev', source: 'dsh', status: 'working', workspace_name: 'dsh-plugins',
+      user_prompt_preview: '调整浮窗状态和任务摘要',
+      display: { headline: '处理中', detail: previous, tone: 'active' },
+    };
+    dom.window.__agentWatchTest.render({ sessions: [session] });
+    const card = doc.querySelector('.task-card');
+    const preview = card.querySelector('.task-action-preview');
+    expect(preview.textContent).toBe('↶ 读取 agent_watch_window_extended.rs');
+    expect(preview.querySelector('.preview-extension').textContent).toBe('.rs');
+    expect(preview.dataset.tooltip).toBe(previous);
+    expect(card.getAttribute('aria-label')).toContain(previous);
+    card.click();
+    expect(card.querySelector('.task-action-preview').textContent).toBe(previous);
+    expect(card.querySelector('.task-context').textContent).toContain(session.user_prompt_preview);
   });
 
   it('keeps complementary headline and detail lines for shell commands', () => {
@@ -669,16 +690,16 @@ describe('agent watch subtask grouping', () => {
 
   it('keeps DSH approval visible when its parent goes quiet', () => {
     const parent = {session_id:'dsh:p', source:'dsh', status:'working', workspace_name:'demo',
-      display:{ headline:'正在处理任务', tone:'active' }};
+      display:{ headline:'处理中', tone:'active' }};
     const child = {...parent, session_id:'dsh:c', parent_session_id:parent.session_id,
       agent_type:'检查配置', background:true, status:'waiting',
-      display:{headline:'等你批准', tone:'needs_user'}};
+      display:{headline:'待批准', tone:'needs_user'}};
     const { document, __agentWatchTest } = dom.window;
     __agentWatchTest.render({sessions:[parent,child]});
     document.querySelector('.task-card').click();
-    expect(document.querySelector('.task-subtask').textContent).toContain('检查配置 · 等你批准');
+    expect(document.querySelector('.task-subtask').textContent).toContain('检查配置 · 待批准');
     __agentWatchTest.render({sessions:[{...parent,display:{quiet:true}},child]});
-    expect(document.querySelector('.task-status-text').textContent).toBe('等你批准');
+    expect(document.querySelector('.task-status-text').textContent).toBe('待批准');
   });
 
   it('shows an orphan subtask independently when its parent is unknown', () => {

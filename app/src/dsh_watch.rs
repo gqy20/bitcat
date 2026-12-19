@@ -471,7 +471,8 @@ mod tests {
         assert_eq!(e.agent_type.as_deref(), Some("检查构建"));
         let view =
             bitcat_core::agent_session::AgentSessionView::from_session(&e.into_session(), now_ms());
-        assert_eq!(view.display.headline, "修改 入口.rs");
+        assert_eq!(view.display.headline, "修改");
+        assert_eq!(view.display.detail, "入口.rs");
         assert!(!serde_json::to_string(&view).unwrap().contains("private"));
     }
 

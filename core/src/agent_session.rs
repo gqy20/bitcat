@@ -167,11 +167,11 @@ impl AgentStatus {
     pub fn label(self) -> &'static str {
         match self {
             Self::Idle | Self::Working | Self::ToolRunning => "",
-            Self::Waiting => "等你处理",
+            Self::Waiting => "待处理",
             Self::Compacting => "整理上下文",
             Self::Done => "完成",
             Self::Interrupted => "已停止",
-            Self::Error => "执行失败",
+            Self::Error => "失败",
         }
     }
 
@@ -276,9 +276,15 @@ impl AgentSession {
         if event.status != AgentStatus::Working || !self.status.is_active() {
             self.recent_action = None;
         } else if self.status == AgentStatus::ToolRunning {
-            self.recent_action = action_summary(self)
-                .headline
-                .map(|h| format!("上一步 · {h}"));
+            let action = action_summary(self);
+            self.recent_action = action.headline.map(|verb| {
+                let summary = match (verb.as_str(), action.detail) {
+                    ("读取" | "修改" | "搜索", Some(target)) => format!("{verb} {target}"),
+                    ("执行", _) => "执行命令".to_string(),
+                    _ => verb,
+                };
+                format!("上一步 · {summary}")
+            });
         }
         if !self.status.is_active() && event.status.is_active() {
             self.first_seen_at_ms = event.at_ms;
@@ -590,13 +596,15 @@ impl AgentSessionDisplay {
         let quiet = is_quiet(session, age_sec);
         let headline = match session.status {
             AgentStatus::Waiting => match session.waiting_reason {
-                Some(WaitingReason::Permission) => "等你批准".to_string(),
-                _ => "需要你处理".to_string(),
+                Some(WaitingReason::Permission) => "待批准".to_string(),
+                _ => "待处理".to_string(),
             },
-            AgentStatus::Error => "执行失败".to_string(),
+            AgentStatus::Error => "失败".to_string(),
             AgentStatus::Compacting => "整理上下文".to_string(),
-            AgentStatus::ToolRunning => action.headline.unwrap_or_else(|| "正在使用工具".into()),
-            AgentStatus::Working => "正在处理任务".into(),
+            AgentStatus::ToolRunning => {
+                action.headline.clone().unwrap_or_else(|| "调用工具".into())
+            }
+            AgentStatus::Working => "处理中".into(),
             AgentStatus::Done => "完成".to_string(),
             AgentStatus::Interrupted => "已停止".to_string(),
             AgentStatus::Idle => String::new(),
@@ -604,25 +612,26 @@ impl AgentSessionDisplay {
         let detail = match session.status {
             AgentStatus::Waiting => action
                 .detail
+                .or(action.headline)
                 .or_else(|| {
                     session
                         .user_prompt_preview
                         .as_deref()
                         .and_then(|value| compact_preview(value, 72))
                 })
-                .unwrap_or_else(|| "等待确认".to_string()),
+                .unwrap_or_default(),
             AgentStatus::Error => session
                 .last_response_preview
                 .as_deref()
                 .and_then(|value| compact_preview(value, 72))
                 .or(action.detail)
-                .unwrap_or_else(|| "返回了错误".to_string()),
+                .unwrap_or_default(),
             AgentStatus::Done => session
                 .last_response_preview
                 .as_deref()
                 .and_then(|text| compact_preview(text, 72))
                 .or_else(|| action.detail.clone())
-                .unwrap_or_else(|| "任务已结束".to_string()),
+                .unwrap_or_default(),
             AgentStatus::Working => session
                 .recent_action
                 .as_deref()
@@ -779,8 +788,8 @@ fn action_summary(session: &AgentSession) -> ActionSummary {
     let simple = match lower.as_str() {
         "run_code" => Some("执行代码"),
         "pwsh" => Some("执行命令"),
-        "timeline_tasks" => Some("更新任务进度"),
-        "webrun" | "web_search" => Some("检索网页"),
+        "timeline_tasks" => Some("更新进度"),
+        "webrun" | "web_search" => Some("搜网页"),
         _ => None,
     };
     if let Some(title) = simple {
@@ -802,7 +811,7 @@ fn action_summary(session: &AgentSession) -> ActionSummary {
             label: "Patch".to_string(),
             headline: target
                 .as_deref()
-                .map(|value| format!("修改 {value}"))
+                .map(|_| "修改".to_string())
                 .or_else(|| Some("应用补丁".to_string())),
             detail: target.or_else(|| patch_summary(patch)),
         };
@@ -818,10 +827,20 @@ fn action_summary(session: &AgentSession) -> ActionSummary {
             .as_ref()
             .and_then(|input| input.get("description"))
             .and_then(|value| compact_preview(value, 56));
+        let detail = description
+            .or(command)
+            .filter(|s| !s.is_empty() && s != "命令");
         return ActionSummary {
             label: "Shell".to_string(),
-            headline: Some("执行".to_string()),
-            detail: description.or(command),
+            headline: Some(
+                if detail.is_some() {
+                    "执行"
+                } else {
+                    "执行命令"
+                }
+                .into(),
+            ),
+            detail,
         };
     }
 
@@ -834,7 +853,7 @@ fn action_summary(session: &AgentSession) -> ActionSummary {
             label: "Read".to_string(),
             headline: target
                 .as_deref()
-                .map(|value| format!("读取 {value}"))
+                .map(|_| "读取".to_string())
                 .or_else(|| Some("读取文件".to_string())),
             detail: target,
         };
@@ -854,7 +873,7 @@ fn action_summary(session: &AgentSession) -> ActionSummary {
             .to_string(),
             headline: target
                 .as_deref()
-                .map(|value| format!("修改 {value}"))
+                .map(|_| "修改".to_string())
                 .or_else(|| Some("修改文件".to_string())),
             detail: target,
         };
@@ -869,7 +888,7 @@ fn action_summary(session: &AgentSession) -> ActionSummary {
             label: "Search".to_string(),
             headline: pattern
                 .as_deref()
-                .map(|value| format!("搜索 {value}"))
+                .map(|_| "搜索".to_string())
                 .or_else(|| Some("搜索代码".to_string())),
             detail: pattern,
         };
@@ -882,7 +901,7 @@ fn action_summary(session: &AgentSession) -> ActionSummary {
             .and_then(|value| compact_preview(value, 64));
         return ActionSummary {
             label: "Agent".to_string(),
-            headline: Some("分派子任务".to_string()),
+            headline: Some("分派任务".to_string()),
             detail: description,
         };
     }
@@ -1372,9 +1391,34 @@ mod tests {
         );
         let view = AgentSessionView::from_session(&session, 6100);
         assert_eq!(view.display.action_label, "Patch");
-        assert_eq!(view.display.headline, "修改 agent_watch.js");
+        assert_eq!(view.display.headline, "修改");
+        assert_eq!(view.display.detail, "agent_watch.js");
         assert!(!view.display.headline.contains("{"));
         assert!(!view.display.detail.contains("Begin Patch"));
+    }
+
+    #[test]
+    fn file_action_keeps_target_in_history_and_out_of_status() {
+        let mut s = event("demo", AgentStatus::ToolRunning, 1000).into_session();
+        s.tool_name = Some("read".into());
+        s.tool_input_preview = Some(r#"{"file_path":"src/任务汇总.rs"}"#.into());
+        let display = AgentSessionDisplay::from_session(&s, 1);
+        assert_eq!(display.headline, "读取");
+        assert_eq!(display.detail, "任务汇总.rs");
+        s.apply_event(event("demo", AgentStatus::Working, 2000));
+        let display = AgentSessionDisplay::from_session(&s, 2);
+        assert_eq!(display.headline, "处理中");
+        assert_eq!(display.detail, "上一步 · 读取 任务汇总.rs");
+    }
+
+    #[test]
+    fn shell_without_a_command_does_not_show_a_placeholder_object() {
+        let mut s = event("demo", AgentStatus::ToolRunning, 1000).into_session();
+        s.tool_name = Some("Bash".into());
+        s.tool_input_preview = Some("{}".into());
+        let display = AgentSessionDisplay::from_session(&s, 1);
+        assert_eq!(display.headline, "执行命令");
+        assert!(display.detail.is_empty());
     }
 
     #[test]
@@ -1383,13 +1427,13 @@ mod tests {
         session.tool_name = Some("custom_tool".into());
         session.tool_input_preview = Some(r#"{"command":"large raw payload"}"#.into());
         let view = AgentSessionView::from_session(&session, 6100);
-        assert_eq!(view.display.headline, "正在使用工具");
+        assert_eq!(view.display.headline, "调用工具");
     }
 
     #[rstest]
-    #[case(AgentStatus::Waiting, "等待确认")]
-    #[case(AgentStatus::Error, "返回了错误")]
-    #[case(AgentStatus::Done, "任务已结束")]
+    #[case(AgentStatus::Waiting, "")]
+    #[case(AgentStatus::Error, "")]
+    #[case(AgentStatus::Done, "")]
     fn display_fallback_detail_omits_project_name(
         #[case] status: AgentStatus,
         #[case] expected: &str,
@@ -1667,7 +1711,7 @@ mod tests {
         waiting.waiting_reason = Some(WaitingReason::Permission);
         apply_session_event(&mut sessions, waiting);
         let view = AgentSessionView::from_session(sessions.get("s").unwrap(), 1100);
-        assert_eq!(view.display.headline, "等你批准");
+        assert_eq!(view.display.headline, "待批准");
 
         // 恢复工作后 waiting_reason 清空。
         apply_session_event(&mut sessions, event("s", AgentStatus::Working, 2000));
