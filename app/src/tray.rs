@@ -130,6 +130,9 @@ fn toggle_visibility(app: &AppHandle) -> tauri::Result<()> {
     if let Some(win) = visible_pet_window(app) {
         crate::snap::save_visible_pet_position(app);
         win.hide()?;
+        if let Err(error) = crate::bubble::hide_bubble_window(app) {
+            tracing::warn!(%error, "failed to hide bubble with pet");
+        }
     } else {
         let ws = app.state::<SharedWindowState>();
         let snapped = ws.is_snapped.lock().map(|s| *s).unwrap_or(false);

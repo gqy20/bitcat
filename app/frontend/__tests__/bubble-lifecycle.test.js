@@ -561,7 +561,7 @@ describe('bubble production lifecycle', () => {
     pressEnter();
     await flushPromises();
     const thinking = document.getElementById('thinking');
-    expect(thinking.textContent).toContain('正在准备回复');
+    expect(thinking.textContent).toContain('准备回复');
     expect(thinking.getAttribute('aria-label')).toContain('准备回复');
     expect(dom.send.getAttribute('aria-label')).toBe('停止回复');
     expect(dom.send.disabled).toBe(false);
@@ -582,9 +582,9 @@ describe('bubble production lifecycle', () => {
     expect(isVisible(thinking)).toBe(false);
     pressEnter();
     await flushPromises();
-    expect(thinking.textContent).toContain('正在准备回复');
+    expect(thinking.textContent).toContain('准备回复');
     await emit('bubble-start', { request_id: 2, user_text: '等的时候先写下一句', source: 'text' });
-    expect(thinking.textContent).toContain('正在想');
+    expect(thinking.textContent).toContain('思考中');
     expect(thinking.getAttribute('aria-label')).toBe('猫正在想');
     expect(document.getElementById('userMessage').textContent).toBe('等的时候先写下一句');
   });
@@ -594,7 +594,7 @@ describe('bubble production lifecycle', () => {
     await emit('bubble-queued', { request_id: 2, user_text: '接下来才开始的语音问题', source: 'voice' });
     await emit('bubble-end', { request_id: 1, text: '这一句已经完整回答。' });
     const thinking = document.getElementById('thinking');
-    expect(thinking.textContent).toContain('正在准备回复');
+    expect(thinking.textContent).toContain('准备回复');
     expect(isVisible(thinking)).toBe(true);
     expect(dom.send.getAttribute('aria-label')).toBe('停止回复');
     expect(dom.send.disabled).toBe(false);
@@ -602,7 +602,7 @@ describe('bubble production lifecycle', () => {
     expect(dom.body.textContent).toContain('这一句已经完整回答');
     expect(document.getElementById('chatFeedback').hidden).toBe(true);
     await emit('bubble-start', { request_id: 2, user_text: '接下来才开始的语音问题', source: 'voice' });
-    expect(thinking.textContent).toContain('正在想');
+    expect(thinking.textContent).toContain('思考中');
     expect(document.getElementById('userMessage').textContent).toBe('接下来才开始的语音问题');
   });
 
@@ -1151,7 +1151,32 @@ describe('bubble production lifecycle', () => {
     expect(localStorage.length).toBe(0);
   });
 
-  it('keeps the active chat size stable across short and long replies', async () => {
+  it('ignores a tall saved reading size when opening an empty composer', async () => {
+    localStorage.setItem('bubble_pref', JSON.stringify({ w: 412, h: 660 }));
+    await mountBubble(null);
+    await openChat();
+    await vi.advanceTimersByTimeAsync(300);
+    expect(document.body.style.minHeight).toBe('134px');
+    expect(document.body.style.width).toBe('360px');
+    expect(dom.body.querySelector('.compose-empty-title')).toBeNull();
+    localStorage.removeItem('bubble_pref');
+  });
+
+  it('keeps drafts on native dismiss without a delayed second hide', async () => {
+    await openChat();
+    typeDraft('下次继续');
+    expect(document.body.classList.contains('drafting')).toBe(true);
+    window.__bubble_dismiss();
+    expect(document.body.classList.contains('hidden')).toBe(true);
+    expect(dom.input.closest('.input-row').style.display).toBe('none');
+    await openChat();
+    await vi.advanceTimersByTimeAsync(500);
+    expect(dom.input.value).toBe('下次继续');
+    expect(document.body.classList.contains('show')).toBe(true);
+    expect(invoke.mock.calls.some(([name]) => name === 'cmd_hide_bubble')).toBe(false);
+  });
+
+  it('keeps the compact width and grows only up to the reading limit', async () => {
     await openChat();
     await vi.advanceTimersByTimeAsync(200);
     const initialSize = {
@@ -1159,13 +1184,14 @@ describe('bubble production lifecycle', () => {
       height: document.body.style.minHeight,
     };
     expect(initialSize.width).not.toBe('');
-    expect(initialSize.height).not.toBe('');
+    expect(initialSize.height).toBe('134px');
     currentWindow.setSize.mockClear();
 
     for (const [prompt, reply, height] of [
       ['说一句就好', '我在。', 100],
       ['展开说说', '这是一段需要滚动阅读的回复。'.repeat(100), 3000],
     ]) {
+      Object.defineProperty(dom.body, 'offsetHeight', { configurable: true, value: height });
       setScrollSize(dom.content, height, 190);
       api.consume.mockResolvedValue(reply);
       typeDraft(prompt);
@@ -1176,9 +1202,9 @@ describe('bubble production lifecycle', () => {
       await vi.advanceTimersByTimeAsync(200);
       expect(dom.body.textContent).toContain(reply);
       expect(document.body.style.width).toBe(initialSize.width);
-      expect(document.body.style.minHeight).toBe(initialSize.height);
+      expect(document.body.style.minHeight).toBe(height === 100 ? '238px' : '420px');
     }
-    expect(currentWindow.setSize).not.toHaveBeenCalled();
+    expect(currentWindow.setSize).toHaveBeenCalled();
   });
 
   it('does not re-expand after native placement clamps a notice', async () => {

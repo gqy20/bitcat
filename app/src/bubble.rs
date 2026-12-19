@@ -646,8 +646,8 @@ pub fn position_above_pet(app: &AppHandle, bubble: &tauri::WebviewWindow) {
     let Some(monitor) = pet.current_monitor().ok().flatten() else {
         return;
     };
-    let monitor_size = monitor.size();
-    let monitor_pos = monitor.position();
+    let monitor_size = monitor.work_area().size;
+    let monitor_pos = monitor.work_area().position;
 
     let scale = bubble.scale_factor().unwrap_or(1.0);
     let bubble_size = bubble.inner_size().unwrap_or(tauri::PhysicalSize::new(
@@ -783,7 +783,7 @@ pub async fn cmd_get_bubble_snapshot(
 /// 前端收起或普通通知自动隐藏时调用，结束交互并隐藏窗口。
 #[tauri::command]
 pub async fn cmd_hide_bubble(app: AppHandle) -> Result<(), String> {
-    hide_bubble_window(&app)
+    hide_native_bubble(&app)
 }
 
 /// 前端调整自身尺寸后调用，重新计算气泡窗口位置和高度。
@@ -797,6 +797,16 @@ pub async fn cmd_reposition_bubble(app: AppHandle) -> Result<(), String> {
 
 /// 隐藏气泡窗口并结束用户交互，生成中的回复继续避让后台观察。
 pub fn hide_bubble_window(app: &AppHandle) -> Result<(), String> {
+    hide_native_bubble(app)?;
+    // Native dismissals must also invalidate pending UI work without scheduling another hide.
+    if let Some(w) = app.get_webview_window("bubble") {
+        w.eval("window.__bubble_dismiss?.()")
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+fn hide_native_bubble(app: &AppHandle) -> Result<(), String> {
     if let Some(w) = app.get_webview_window("bubble") {
         w.hide().map_err(|e| e.to_string())?;
     }

@@ -22,9 +22,9 @@
   const READER_MAX_H = 560;
   const STREAM_READING_W = 360;
   const STREAM_EXPANDED_W = 400;
-  const COMPOSE_W = 400;
-  const CHAT_H = 340;
-  const CHAT_MIN_H = 240;
+  const COMPOSE_W = 360;
+  const EMPTY_H = 134;
+  const CHAT_MIN_H = 190;
   const NOTICE_W = 300;
   const MIN_W = 260;
   const MAX_W = 480;
@@ -93,6 +93,7 @@
   let pendingDraft = null;
   let autoSizeStage = 'compact'; // 'compact' | 'reading' | 'expanded'
   let autoResizeTimer = null;
+  let resizeRevision = 0;
   let lastAutoResizeAt = 0;
   let bubbleMode = 'notice';     // 'notice' | 'stream' | 'compose'
   let readingMode = false;
@@ -235,8 +236,7 @@
     document.body.classList.add('show');
     if (opts.applyUserPref && resizeMode === 'auto' && userPrefSize) {
       resizeMode = 'manual';
-      var size = clampManualSize(userPrefSize.w, userPrefSize.h);
-      resizeBubbleWindow(size.w, Math.max(CHAT_MIN_H, size.h), true);
+      // autoResize applies the saved reading size only when there is content.
     }
   }
 
@@ -326,7 +326,7 @@
       var description = waiting ? '猫正在准备回复' : '猫正在想';
       if (thinkingEl.getAttribute('aria-label') !== description) thinkingEl.setAttribute('aria-label', description);
       var label = thinkingEl.querySelector('.progress-label');
-      var text = waiting ? '正在准备回复…' : '正在想…';
+      var text = waiting ? '准备回复…' : '思考中';
       if (label && label.textContent !== text) label.textContent = text;
     }
     if (toolProgressEl) toolProgressEl.style.display = headerStatus === 'tool' ? 'flex' : 'none';
@@ -480,9 +480,11 @@
          ' shouldReposition=' + !!shouldReposition +
          ' mode=' + resizeMode +
          ' programmatic=' + programmaticResize);
+    var revision = ++resizeRevision;
     programmaticResize = true;
     return win.setSize(new window.__TAURI__.window.LogicalSize(targetW, targetH))
       .then(function() {
+        if (revision !== resizeRevision) return;
         currentWinW = targetW;
         currentWinH = targetH;
         syncCssSize(targetW, targetH);
@@ -497,7 +499,7 @@
         return false;
       })
       .finally(function() {
-        setTimeout(function() { programmaticResize = false; }, 250);
+        setTimeout(function() { if (revision === resizeRevision) programmaticResize = false; }, 250);
       });
   }
 
@@ -584,7 +586,11 @@
   /// 根据实际渲染高度动态调整窗口高度
   /// MANUAL 模式下：不收缩到用户设定以下，但内容多时仍可扩展
   function autoResize() {
-    if (!contentEl) return;
+    if (!contentEl || hiddenByUser) return;
+    var empty = chatSessionActive && !streaming && !hasReplyText() && !!bodyEl?.querySelector('.compose-empty');
+    var typing = empty && !!inputEl?.value.trim();
+    document.body.classList.toggle('compact-compose', empty);
+    document.body.classList.toggle('drafting', typing);
     var targetW;
     var neededH;
     var headerH = bubbleMode === 'notice' ? 0 : Math.max(HEADER_MIN_H, bubbleHeaderEl ? bubbleHeaderEl.offsetHeight : 0) + HEADER_GAP_H;
@@ -594,9 +600,22 @@
       var composerH = inputRowEl && inputRowEl.style.display !== 'none' ? Math.max(INPUT_ROW_H, inputRowEl.offsetHeight + 10) : 0;
       var feedbackH = chatFeedbackEl && !chatFeedbackEl.hidden ? chatFeedbackEl.offsetHeight + 8 : 0;
       // 手动缩小时仍留出可读正文；草稿和错误提示按真实高度保留空间。
-      var minimumChatH = Math.max(CHAT_MIN_H, paddingH + 72 + composerH + feedbackH);
-      targetW = readingMode ? READER_W : (size ? size.w : COMPOSE_W);
-      neededH = readingMode ? READER_MAX_H : Math.max(minimumChatH, size ? size.h : CHAT_H);
+      if (empty) {
+        targetW = COMPOSE_W;
+        var draftH = parseFloat(inputEl.style.height) || 32;
+        neededH = (typing ? 124 : EMPTY_H) + Math.max(0, draftH - 32) + feedbackH;
+      } else {
+        var minimumChatH = Math.max(CHAT_MIN_H, paddingH + 44 + composerH + feedbackH);
+        // Measure the children, since the flex viewport itself retains the previous height.
+        var textH = Array.from(contentEl.children).reduce(function(total, child) {
+          if (!child.offsetHeight) return total;
+          var style = getComputedStyle(child);
+          return total + child.offsetHeight + (parseFloat(style.marginTop) || 0) + (parseFloat(style.marginBottom) || 0);
+        }, 0);
+        var naturalH = paddingH + textH + composerH + feedbackH;
+        targetW = readingMode ? READER_W : (size ? size.w : COMPOSE_W);
+        neededH = readingMode ? READER_MAX_H : Math.max(minimumChatH, size ? size.h : Math.min(420, naturalH));
+      }
       autoSizeStage = readingMode ? 'expanded' : 'reading';
       setManualSizeClass(!!size);
     } else {
@@ -610,7 +629,11 @@
     }
     var newH = Math.round(neededH);
     if (newH !== currentWinH || targetW !== currentWinW) scheduleResize(targetW, newH, true);
-    else alignReadingAnchor();
+    else {
+      clearTimeout(autoResizeTimer);
+      autoResizeTimer = null;
+      alignReadingAnchor();
+    }
   }
 
   function alignReadingAnchor() {
@@ -658,10 +681,9 @@
     if (!bodyEl) return;
     bodyEl.innerHTML = `
       <div class="compose-empty">
-        <div class="compose-empty-title">想做点什么？</div>
         <div class="compose-empty-actions">
           <button class="compose-empty-chip" type="button" data-prompt="5分钟后提醒我">设个提醒</button>
-          <button class="compose-empty-chip" type="button" data-prompt="看看我最近在做什么">看看最近</button>
+          <button class="compose-empty-chip" type="button" data-prompt="看看我最近在做什么">回顾最近活动</button>
           ${conversationHistory.length ? '<button class="compose-empty-chip" type="button" data-prompt="继续刚才的话题">继续聊</button>' : ''}
         </div>
       </div>`;
@@ -774,7 +796,9 @@
     else contentEl.scrollTop = oldScrollTop;
   }
 
-  function hide() {
+  function hide(nativeDismissed) {
+    resizeRevision += 1;
+    programmaticResize = false;
     if (bubbleMode !== 'notice') {
       conversationScrollTop = contentEl ? contentEl.scrollTop : 0;
       conversationReadingMode = readingMode;
@@ -788,11 +812,13 @@
     hideThinking();
     clearToolStatus();
     hideChatControls();
-    hideInput('hide-bubble');
+    hideInput(nativeDismissed === true ? 'native' : 'hide-bubble');
     if (autoResizeTimer) { clearTimeout(autoResizeTimer); autoResizeTimer = null; }
     document.body.classList.remove('show');
+    document.body.classList.remove('compact-compose', 'drafting');
     document.body.classList.add('hidden');
     if (hideWindowTimer) clearTimeout(hideWindowTimer);
+    if (nativeDismissed === true) return;
     if (window.__TAURI__ && window.__TAURI__.core) {
       hideWindowTimer = setTimeout(function() {
         hideWindowTimer = null;
@@ -864,7 +890,7 @@
     inputRowEl.classList.remove('visible', 'hiding');
     chatSessionActive = false;
     document.body.classList.remove('chat-session');
-    if (window.__TAURI__ && window.__TAURI__.core) window.__TAURI__.core.invoke('cmd_exit_chat').catch(function() {});
+    if (source !== 'native' && window.__TAURI__ && window.__TAURI__.core) window.__TAURI__.core.invoke('cmd_exit_chat').catch(function() {});
     diag('input hidden, draft retained; source=' + (source || 'unknown'));
   }
 
@@ -1641,6 +1667,7 @@
   document.addEventListener('DOMContentLoaded', init);
 
   // 暴露给 Rust eval 调用
+  window.__bubble_dismiss = () => hide(true);
   window.__bubble_showInput = showInput;
   window.__bubble_hideInput = hideInput;
   window.__bubble_getToolStatusText = getToolStatusText;
