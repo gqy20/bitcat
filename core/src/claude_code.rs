@@ -443,6 +443,7 @@ fn background_session_id(
         AgentSource::ZCode => "zcode",
         AgentSource::Pi => "pi",
         AgentSource::OpenCode => "opencode",
+        AgentSource::Dsh => "dsh",
     };
     if let Some(agent_id) = fields.agent_id.as_deref() {
         return format!("{prefix}:{parent_session_id}:agent:{agent_id}");

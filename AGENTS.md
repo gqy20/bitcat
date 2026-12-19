@@ -104,7 +104,7 @@ cargo run -p xtask -- logs analyze <zip>   # 分析其他设备导出的诊断�
 |------|----------|
 | 设置页 / 覆盖层配置 | `app/frontend/settings.html`、`app/frontend/js/settings.js`、`app/frontend/css/settings.css`、`app/src/settings.rs`、`core/src/app_settings.rs` |
 | 摄像头 / 截图观察 | `app/src/camera.rs`、`app/src/screenshot.rs`、`core/src/camera_observation.rs`、`core/src/screenshot.rs`、`core/src/vision.rs` |
-| Agent Watch / 通知 | `app/src/agent_monitor.rs`、`app/src/agent_watch_window.rs`、`app/src/notification_window.rs`、`core/src/agent_session.rs`、`core/src/agent_nudge.rs` |
+| Agent Watch / 通知 | `app/src/agent_monitor.rs`、`app/src/dsh_watch.rs`、`app/src/agent_watch_window.rs`、`app/src/notification_window.rs`、`core/src/agent_session.rs`、`core/src/agent_nudge.rs` |
 | 小游戏 / AI 启动游戏 | `app/frontend/game.html`、`app/frontend/js/game_engine.js`、`app/frontend/js/games/`、`app/src/game.rs`、`core/src/minigame.rs`、`core/src/game_request.rs` |
 | Steam / 发布 / 打包 | `docs/roadmap.md`、`app/src/steam.rs`、`app/tauri.conf.json`、`Makefile`、`xtask/src` |
 | 记忆 / 提醒 / 工具权限 | `core/src/memory.rs`、`core/src/reminder.rs`、`core/src/tools.rs`、`core/src/permission_hook.rs`、`app/src/reminder_scheduler.rs` |
@@ -175,10 +175,14 @@ SDL2 手柄输入 → gamepad_loop() [80ms tick, lib.rs]
 - **voice** — 280×40 录音条，textarea 接收 IME 注入（预创建在屏幕外）
 - **settings** — 1040×720 设置窗口，覆盖层配置、记忆/提醒审查、用量统计和 Agent Watch 管理
 - **game** — 透明置顶小游戏窗口，支持 Snake / Memory / Catch / Battle / Gomoku / Arena / Beads / Invasion
-- **agent-watch** — 只读任务看管浮窗，展示 Claude Code / Codex 会话
+- **agent-watch** — 只读任务看管浮窗，展示 Claude Code / Codex / ZCode / pi / opencode / DeepSeek Harness 会话
 - **notification** — Agent Watch 与提醒共用的顶部通知窗口
 - **camera** — 屏幕外隐藏摄像头采样窗口，使用浏览器 `getUserMedia`
 - **pet-inbox / glow** — 宠物 Inbox 与贴边吸附竖条辅助窗口
+
+### Agent Watch 事件接收
+
+连接脚本与 DSH 统一通过 `agent_monitor::receive_event` 更新会话、持久化并判断是否提醒。DSH 只接受本机来源。启用看管后每 2 秒检查 `$DSH_HOME/sessions`（默认 `~/.dsh/sessions`）下的 `session.v4.jsonl.zstd`，只处理新增的完整帧，跳过子任务和启动前历史，不保存对话或工具参数。中止静默，完成和授权沿用现有提醒策略。可用 `cargo test -p bitcat-app --lib replay_local_dsh -- --ignored --nocapture` 只读回放本机历史，结果只输出汇总，不触发通知。
 
 ### Voice 输入防残留机制
 

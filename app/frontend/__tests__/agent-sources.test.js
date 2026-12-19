@@ -17,10 +17,10 @@ function load() {
 }
 
 describe('AgentSources shared mapping', () => {
-  it('exposes the five supported connectors in display order', () => {
+  it('exposes the six supported connectors in display order', () => {
     const sources = load();
     expect(sources.list.map(item => item.id)).toEqual([
-      'claude_code', 'codex', 'zcode', 'pi', 'opencode',
+      'claude_code', 'codex', 'zcode', 'pi', 'opencode', 'dsh',
     ]);
   });
 
@@ -30,6 +30,8 @@ describe('AgentSources shared mapping', () => {
     expect(sources.label('codex')).toBe('Codex');
     expect(sources.label('zcode')).toBe('ZCode');
     expect(sources.label('pi')).toBe('pi');
+    expect(sources.label('dsh')).toBe('DeepSeek Harness');
+    expect(sources.compact('DeepSeek Harness')).toBe('DSH');
     expect(sources.label('opencode')).toBe('opencode');
     expect(sources.label('gemini_cli')).toBe('gemini_cli');
     expect(sources.label('')).toBe('Agent');

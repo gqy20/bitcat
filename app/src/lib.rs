@@ -27,6 +27,7 @@ pub mod claude_hooks;
 pub mod codex_hooks;
 pub mod commands;
 pub mod diagnostics;
+mod dsh_watch;
 pub mod earnings_scheduler;
 pub mod game;
 pub mod game_input;
@@ -549,6 +550,7 @@ pub fn run() {
             // ── 后台线程 ──
             chat_reaction::spawn_worker(app.handle().clone());
             agent_monitor::spawn_agent_monitor(app.handle().clone());
+            dsh_watch::spawn(app.handle().clone());
             agent_monitor::spawn_agent_view_server(app.handle().clone());
             agent_monitor::spawn_session_sweeper(app.handle().clone());
 

@@ -1,5 +1,6 @@
 //! 编程助手连接器：统一的状态探测与修复入口。
 //!
+//! DSH 自动发现本地记录，不需要安装脚本。
 //! Claude Code / Codex / pi / opencode 各有独立安装器（claude_hooks、codex_hooks、
 //! pi_hooks、opencode_hooks），本模块把"是否已接入"与"修复"归一成两个 Tauri 命令，
 //! 设置页「编程助手看管」的连接列表据此渲染；新增受看管的 CLI 时在 `CONNECTORS`
@@ -75,7 +76,15 @@ fn connector_statuses_with(installed: &[bool], current: &[bool]) -> Vec<Connecto
 pub fn connector_statuses() -> Vec<ConnectorStatus> {
     let probes: Vec<_> = CONNECTORS.iter().map(|(_, probe, _, _)| probe()).collect();
     let freshness: Vec<_> = CONNECTORS.iter().map(|(_, _, fresh, _)| fresh()).collect();
-    connector_statuses_with(&probes, &freshness)
+    let mut rows = connector_statuses_with(&probes, &freshness);
+    if crate::dsh_watch::root().is_some() {
+        rows.push(ConnectorStatus {
+            source: AgentSource::Dsh.as_str().into(),
+            installed: true,
+            script_current: true,
+        });
+    }
+    rows
 }
 
 /// 幂等修复单个来源：重新写入其连接脚本，成功时返回人话消息。
@@ -85,7 +94,7 @@ fn repair(source: AgentSource) -> Result<String, String> {
             return install();
         }
     }
-    unreachable!("CONNECTORS 必须覆盖全部 AgentSource 变体")
+    Err("DSH 自动读取本机任务状态，无需修复连接。".into())
 }
 
 /// 设置页连接列表的状态探测。
@@ -132,7 +141,7 @@ mod tests {
 
     #[test]
     fn connector_table_round_trips_core_enum() {
-        // 表必须恰好覆盖全部 AgentSource 变体（repair 靠它兜底），且每个来源
+        // 表必须恰好覆盖全部脚本连接器，且每个来源
         // 都能用 as_str 被 from_envelope 认回，保证前端传回的 source id 与
         // 会话流里的 id 同一套词表。
         let all = [

@@ -10,6 +10,7 @@
     { id: "zcode", label: "ZCode", compact: "ZCode", badge: "Z" },
     { id: "pi", label: "pi", compact: "pi", badge: "PI" },
     { id: "opencode", label: "opencode", compact: "opencode", badge: "OC" },
+    { id: "dsh", label: "DeepSeek Harness", compact: "DSH", badge: "DS" },
   ];
   const BY_ID = new Map(SOURCES.map(item => [item.id, item]));
   const BY_LABEL = new Map(SOURCES.map(item => [item.label, item]));

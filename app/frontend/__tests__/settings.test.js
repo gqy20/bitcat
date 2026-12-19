@@ -1129,6 +1129,7 @@ describe('agent connectors panel', () => {
     expect(stateOf('zcode')).toBe('missing');
     expect(stateOf('pi')).toBe('missing');
     expect(stateOf('opencode')).toBe('idle');
+    expect(helpers.connectorState({ source: 'dsh', installed: true }, 0, now).hint).toContain('只读本机任务状态');
     expect(helpers.connectorState({ source: 'pi', installed: false }, 0, now)).toEqual({
       state: 'missing', icon: 'error', hint: '未接入',
     });

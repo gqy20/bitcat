@@ -2724,6 +2724,7 @@ function connectorAgoLabel(deltaMs) {
 }
 
 function connectorState(status, lastEventAtMs, nowMs) {
+  if (status.source === "dsh" && !lastEventAtMs) return { state: "idle", icon: "connector", hint: "已发现 · 启用看管后只读本机任务状态" };
   if (!status.installed) return { state: "missing", icon: "error", hint: "未接入" };
   if (status.script_current === false) return { state: "stale", icon: "error", hint: "连接待更新 · 点修复" };
   if (!lastEventAtMs) return { state: "idle", icon: "connector", hint: "已接入 · 暂无活动" };

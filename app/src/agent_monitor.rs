@@ -1,5 +1,6 @@
 //! 外部编码 Agent 的会话看管线程。
 //!
+//! DSH 本地日志和各连接脚本共享会话更新、持久化与通知入口。
 //! 本模块在本地 TCP 端口接收 Claude Code、Codex、ZCode、pi 和 opencode 事件，
 //! 按 core 的来源与可见性策略生成 `AgentSession` 快照，并向宠物事件总线发低频提醒。
 //! 提供方内部请求默认不进入快照、通知或忙碌状态；模块不处理 hook 安装，也不回写权限决策。
@@ -1375,9 +1376,15 @@ pub fn handle_hook_payload(app: &AppHandle, raw: &str) -> Result<(), String> {
     let Some(event) = parse_agent_hook_payload(raw, now_ms)? else {
         return Ok(());
     };
+    receive_event(app, event)
+}
+
+/// 所有来源在这里汇合。日志按文件位置去重，连接脚本可能重发同一条消息。
+pub(crate) fn receive_event(app: &AppHandle, event: AgentSessionEvent) -> Result<(), String> {
+    let now_ms = now_ms();
     let monitor: tauri::State<SharedAgentMonitor> = app.state();
-    let fingerprint = agent_event_fingerprint(&event);
-    {
+    if event.source != AgentSource::Dsh {
+        let fingerprint = agent_event_fingerprint(&event);
         let mut recent = monitor
             .recent_events
             .lock()
@@ -1532,6 +1539,7 @@ fn parse_agent_hook_payload(raw: &str, now_ms: u64) -> Result<Option<AgentSessio
         let payload = serde_json::to_string(&envelope.payload)
             .map_err(|e| format!("agent hook envelope payload serialize failed: {e}"))?;
         return match source {
+            AgentSource::Dsh => Err("DSH only accepts local session logs".into()),
             AgentSource::Pi => {
                 bitcat_core::pi_agent::parse_pi_payload(source, &payload, now_ms, envelope.machine)
             }
@@ -2459,6 +2467,11 @@ mod tests {
             }
         }"#;
         assert!(parse_agent_hook_payload(raw, 42).unwrap().is_none());
+    }
+
+    #[test]
+    fn dsh_is_local_only() {
+        assert!(parse_agent_hook_payload(r#"{"source":"dsh","payload":{}}"#, 42).is_err());
     }
 
     #[test]

@@ -29,6 +29,7 @@ pub enum AgentSource {
     ZCode,
     Pi,
     OpenCode,
+    Dsh,
 }
 
 /// 会话在用户任务模型中的来源。
@@ -106,6 +107,7 @@ impl AgentSource {
             Self::ZCode => "zcode",
             Self::Pi => "pi",
             Self::OpenCode => "opencode",
+            Self::Dsh => "dsh",
         }
     }
 
@@ -116,6 +118,7 @@ impl AgentSource {
             Self::ZCode => "ZCode",
             Self::Pi => "pi",
             Self::OpenCode => "opencode",
+            Self::Dsh => "DeepSeek Harness",
         }
     }
 
@@ -127,6 +130,7 @@ impl AgentSource {
             "zcode" | "z-code" | "z_code" => Some(Self::ZCode),
             "pi" => Some(Self::Pi),
             "opencode" | "open-code" | "open_code" => Some(Self::OpenCode),
+            "dsh" => Some(Self::Dsh),
             _ => None,
         }
     }
@@ -294,7 +298,8 @@ impl AgentSession {
         if event.user_prompt_preview.is_some() {
             self.user_prompt_preview = event.user_prompt_preview;
         }
-        if event.last_response_preview.is_some() {
+        // DSH 只提供当前状态说明，不应沿用上一轮的错误。
+        if event.last_response_preview.is_some() || event.source == AgentSource::Dsh {
             self.last_response_preview = event.last_response_preview;
         }
         if event.background {

@@ -136,6 +136,11 @@ impl AgentNudgePolicy {
         match session.status {
             AgentStatus::Waiting => self.waiting_nudge(session, settings, now_ms),
             AgentStatus::Done => self.done_nudge(session, settings),
+            AgentStatus::Interrupted
+                if session.source == crate::agent_session::AgentSource::Dsh =>
+            {
+                skip(AgentNudgeSkipReason::NoNudgeForStatus, session.status)
+            }
             AgentStatus::Error | AgentStatus::Interrupted => {
                 self.error_nudge(session, settings, now_ms)
             }
@@ -376,6 +381,39 @@ mod tests {
             status_changed_at_ms: entered_at,
             needs_user: status.needs_user(),
         }
+    }
+
+    #[test]
+    fn dsh_abort_is_quiet_and_next_completion_notifies_once() {
+        let mut policy = AgentNudgePolicy::new();
+        let settings = AgentWatchSettings {
+            enabled: true,
+            done_alert: true,
+            ..Default::default()
+        };
+        let mut s = session(AgentStatus::Interrupted, 1);
+        s.source = AgentSource::Dsh;
+        assert!(matches!(
+            policy.evaluate(&s, &settings, 1),
+            AgentNudgeDecision::Skip {
+                reason: AgentNudgeSkipReason::NoNudgeForStatus,
+                ..
+            }
+        ));
+        s.status = AgentStatus::Working;
+        policy.evaluate(&s, &settings, 2);
+        s.status = AgentStatus::Done;
+        assert!(matches!(
+            policy.evaluate(&s, &settings, 3),
+            AgentNudgeDecision::Send(_)
+        ));
+        assert!(matches!(
+            policy.evaluate(&s, &settings, 4),
+            AgentNudgeDecision::Skip {
+                reason: AgentNudgeSkipReason::AlreadyNotified,
+                ..
+            }
+        ));
     }
 
     #[test]
