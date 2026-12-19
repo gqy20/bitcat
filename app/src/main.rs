@@ -6,31 +6,25 @@
 //!
 //! ## unsafe 安全不变性
 //!
-//! `AllocConsole` / `FreeConsole` 仅在 Windows 平台条件编译下调用，
+//! `AllocConsole` 仅在 Windows 平台条件编译下调用，
 //! 属于 Win32 线程安全 API，不需要额外同步保护。
+
+#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 mod native_crash;
 
-/// 二进制入口。按顺序完成：控制台分配/释放 → 日志初始化 → 崩溃诊断 → Tauri 启动。
+/// 二进制入口。按顺序完成：按需分配控制台 → 日志初始化 → 崩溃诊断 → Tauri 启动。
 fn main() {
     use tracing_subscriber::fmt;
     use tracing_subscriber::prelude::*;
 
-    // ── 控制台分配 ──
-    // --debug 时调用 AllocConsole 显示控制台窗口；
-    // 非 debug release 模式下调用 FreeConsole 脱离父控制台。
+    // Windows 默认以图形程序启动，仅显式传入 --debug 时创建控制台。
     let debug = std::env::args().any(|a| a == "--debug");
     if debug {
         // 安全：AllocConsole 是线程安全的 Win32 API，仅影响调用线程。
         #[cfg(target_os = "windows")]
         unsafe {
             windows_sys::Win32::System::Console::AllocConsole();
-        }
-    } else {
-        // 安全：FreeConsole 同上，仅在 release 构建时执行。
-        #[cfg(all(target_os = "windows", not(debug_assertions)))]
-        unsafe {
-            windows_sys::Win32::System::Console::FreeConsole();
         }
     }
 
