@@ -26,6 +26,7 @@ mod chat_reaction;
 pub mod claude_hooks;
 pub mod codex_hooks;
 pub mod commands;
+pub mod debug_cli;
 pub mod diagnostics;
 mod dsh_watch;
 pub mod earnings_scheduler;

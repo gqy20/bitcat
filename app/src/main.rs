@@ -11,6 +11,7 @@
 
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
+mod debug_cli;
 mod native_crash;
 
 /// 二进制入口。按顺序完成：按需分配控制台 → 日志初始化 → 崩溃诊断 → Tauri 启动。
@@ -18,9 +19,12 @@ fn main() {
     use tracing_subscriber::fmt;
     use tracing_subscriber::prelude::*;
 
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let debug = args.iter().any(|a| a == "--debug");
+    // 调试子命令由外部程序调用并接管标准输入输出，不能再分配控制台，否则 stdin 会被换掉。
+    let headless = args.iter().any(|a| !a.starts_with("--"));
     // Windows 默认以图形程序启动，仅显式传入 --debug 时创建控制台。
-    let debug = std::env::args().any(|a| a == "--debug");
-    if debug {
+    if debug && !headless {
         // 安全：AllocConsole 是线程安全的 Win32 API，仅影响调用线程。
         #[cfg(target_os = "windows")]
         unsafe {
@@ -68,6 +72,9 @@ fn main() {
         Err(e) => tracing::warn!(error = %e, "native crash handler install failed"),
     }
     log_startup_diagnostics(debug);
+    if let Some(code) = debug_cli::run(debug, &args) {
+        std::process::exit(code);
+    }
     bitcat_app_lib::lifecycle::record_lifecycle_event("startup", None);
 
     // ── 启动 Tauri ──

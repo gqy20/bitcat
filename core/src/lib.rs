@@ -44,6 +44,7 @@ pub mod ai_config;
 pub mod ai_connection;
 pub mod ai_gateways;
 pub mod app_settings;
+pub mod bitcat_data;
 pub mod bridge;
 pub mod camera_observation;
 pub mod claude_code;

@@ -102,6 +102,14 @@ fn disabled_by_settings(tool_name: &str) -> Option<String> {
     disabled_by_permissions(tool_name, &permissions)
 }
 
+/// 调试直调入口用的完整拦截判断：权限关闭或 shell 命令命中危险规则时给出原因。
+pub(crate) fn direct_block_reason(tool_name: &str, args_json: &str) -> Option<String> {
+    disabled_by_settings(tool_name).or_else(|| {
+        (tool_name == "shell" && is_dangerous_command(args_json))
+            .then(|| POLICY_BLOCK_REASON.to_string())
+    })
+}
+
 fn disabled_by_permissions(
     tool_name: &str,
     permissions: &crate::app_settings::PermissionSettings,

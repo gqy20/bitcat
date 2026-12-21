@@ -169,7 +169,7 @@ app 层通过 `SharedPetEventBus` 统一发送 `pet-event`，集中处理去重�
 
 ### AI Agent
 
-AI 连接字段优先级：`~/.bitcat/app_settings.json` 覆盖层 > exe 同目录 `.env` > `~/.claude/settings.json` > 进程环境变量 > 默认值，各字段独立回退。通过设置切换服务后，手动密钥仅在其原地址使用；选择本机 Magpie 或 Claude Code 中转时，由所选服务提供凭据。设置按地址保留手动连接，按来源保留 Magpie 和 Claude Code 连接。模型与路由组支持搜索和手填，Claude Code 可显式跟随当前地址与模型。能力检测按需发送文字、流式、工具格式或合成图片请求。GLM 型号继承的尾部 `[1m]` 只在请求时移除，不改写来源文件或其他模型名。当前通过 rig `AgentBuilder` 注册 18 个内置 Tool：`launch_program` / `shell` / `read_file` / `get_time` / `recent_screenshots` / `search_memory` / `remember` / `create_reminder` / `list_reminders` / `cancel_reminder` / `send_hotkey` / `read_clipboard` / `agent_watch` / `list_windows` / `force_foreground` / `perform_dance` / `play_dance` / `start_game`。官方服务未配置型号时使用 `claude-sonnet-5-5`，聊天单次输出默认 8192，已有显式模型和兼容服务按原配置解析。已知官方型号的出参按 Rig 模型上限限制。新对话读取最新连接配置。
+AI 连接字段优先级：`~/.bitcat/app_settings.json` 覆盖层 > exe 同目录 `.env` > `~/.claude/settings.json` > 进程环境变量 > 默认值，各字段独立回退。通过设置切换服务后，手动密钥仅在其原地址使用；选择本机 Magpie 或 Claude Code 中转时，由所选服务提供凭据。设置按地址保留手动连接，按来源保留 Magpie 和 Claude Code 连接。模型与路由组支持搜索和手填，Claude Code 可显式跟随当前地址与模型。能力检测按需发送文字、流式、工具格式或合成图片请求。GLM 型号继承的尾部 `[1m]` 只在请求时移除，不改写来源文件或其他模型名。当前通过 rig `AgentBuilder` 注册 19 个内置 Tool：`launch_program` / `shell` / `read_file` / `get_time` / `bitcat_data`（只读查询 BitCat 自身的用量、工具事件和权限记录，不受权限开关限制） / `recent_screenshots` / `search_memory` / `remember` / `create_reminder` / `list_reminders` / `cancel_reminder` / `send_hotkey` / `read_clipboard` / `agent_watch` / `list_windows` / `force_foreground` / `perform_dance` / `play_dance` / `start_game`。官方服务未配置型号时使用 `claude-sonnet-5-5`，聊天单次输出默认 8192，已有显式模型和兼容服务按原配置解析。已知官方型号的出参按 Rig 模型上限限制。新对话读取最新连接配置。
 
 主对话使用 `prompt(...).max_turns(MAX_AGENT_TURNS).stream()`。`PetAgent::chat_stream()` 将 rig 的 `MultiTurnStreamItem` 拆成三类 app 可消费事件：`Text` 流式写入 bubble；`Tool` 携带 `ToolRuntimeEvent` 表达 planned / blocked / finished / failed；`Status` 从文本 delta 和 tool-call item 派生 `AiWriting` / `ToolPreparing`。`PermissionHook` 同时检查八类工具的用户授权与危险 shell 命令，在 rig `AgentHook::on_dispatch` 中通过 `DispatchAction::skip` 把拦截原因返回给模型。`CancelBatchHook` 在每次 run 开始时重置取消守卫，在每个模型回合结束时记录该回合的 `cancel_reminder` 数量；`CancelReminderTool` 对未确认的多条取消、以及同一次请求里的第二次取消返回拦截原因，并归为 `ToolPhase::Blocked`，让模型先向用户确认。`launch_program` 默认直接启动，`terminal=true` 只用于需要在终端窗口里运行的命令行程序。
 
@@ -226,6 +226,16 @@ AI Agent 通过 `create_reminder` / `list_reminders` / `cancel_reminder` Tool �
 ### 日志与 .env
 
 日志双写：stderr（带颜色）+ 文件 `~/.bitcat/logs/`（按日滚动，默认 `bitcat_app=info,bitcat_core=debug`）。`.env` 多级加载：exe 同目录 → CWD → 项目根目录（兜底 target/debug 向上两级）。
+
+### 外部调试入口
+
+`bitcat.exe --debug <子命令>` 不启动界面，供命令行或其他智能体（如 DeepSeek Harness）直接调试，结果以 JSON 行输出到 stdout，运行日志走 stderr：
+
+- `--debug tools`：列出全部内置工具的名称、说明和参数 schema。
+- `--debug tool <名称> [参数JSON|-]`：不经过模型直接执行一个工具；`-` 表示从 stdin 读参数。权限关闭和危险命令的拦截规则与模型调用一致。
+- `--debug chat <消息|->`：用真实模型跑一轮对话，流事件逐行写到 stderr，最终回答写到 stdout。不注入用户画像、记忆和屏幕摘要，桌面类工具会真实执行。
+
+不带 `--debug` 时子命令不生效，正常启动界面。`call_builtin_tool` 的工具名单由测试 `debug_dispatch_matches_registered_tools` 保证与 `TOOL_SPECS` 一致，新增工具时两处都要加。
 
 ## 产品与用户界面规范
 

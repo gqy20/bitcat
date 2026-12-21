@@ -461,6 +461,7 @@ fn tool_label(tool_name: &str) -> String {
         "shell" => "执行命令",
         "read_file" => "读取文件",
         "get_time" => "查看时间",
+        "bitcat_data" => "查询本地数据",
         "recent_screenshots" => "查看屏幕记录",
         "search_memory" => "检索记忆",
         "remember" => "保存记忆",
@@ -713,6 +714,7 @@ impl PetAgent {
             .add_hook(PermissionHook)
             .add_hook(CancelBatchHook(cancel_guard.clone()))
             .tool(GetTimeTool)
+            .tool(BitcatDataTool)
             .tool(ListRemindersTool)
             .tool(CreateReminderTool)
             .tool(CancelReminderTool(cancel_guard));
@@ -1133,6 +1135,16 @@ const GET_TIME_TOOL: ToolSpec = ToolSpec {
     description: "获取当前日期和时间",
     guidance: &[],
 };
+const BITCAT_DATA_TOOL: ToolSpec = ToolSpec {
+    name: "bitcat_data",
+    description: "查询 BitCat 自己的本地记录并分组统计。dataset 与字段：token_usage(timestamp, category, model, input_tokens, output_tokens, cache_read_tokens, total_tokens, elapsed_ms)；tool_events(timestamp, tool_name, phase, blocked, success, elapsed_ms)；points_events(timestamp, event_kind, points_awarded)；resource_usage(timestamp, process_memory_mb, process_cpu_percent)；settings(当前权限)。按 days 限天数，filter 筛选，group_by 分组计数，sum 求和",
+    guidance: &[
+        "用户问 BitCat 的用量、花费、工具调用次数或权限设置时先调 bitcat_data，用真实数据回答，不要估算",
+        "统计用量用 dataset=token_usage 加 group_by（如 model、category、date）和 sum=total_tokens，不要读原始记录",
+        "只要部分记录时用 filter，写成 字段=值、字段!=值，多个用逗号连接，例如 category=Vision,model!=test-model 或 blocked=true；字段名以工具返回的字段提示为准，不要猜",
+        "回答“多少次被拦截/失败”这类计数问题必须加对应的 filter 再数，不能把没筛选的总数当作答案",
+    ],
+};
 const RECENT_SCREENSHOTS_TOOL: ToolSpec = ToolSpec {
     name: "recent_screenshots",
     description: "查询最近的截图视觉分析记录，了解用户最近在屏幕上做什么",
@@ -1246,6 +1258,7 @@ const TOOL_SPECS: &[ToolSpec] = &[
     SHELL_TOOL,
     READ_FILE_TOOL,
     GET_TIME_TOOL,
+    BITCAT_DATA_TOOL,
     RECENT_SCREENSHOTS_TOOL,
     SEARCH_MEMORY_TOOL,
     REMEMBER_TOOL,
@@ -1284,6 +1297,7 @@ fn build_agent_preamble(base: &str) -> String {
 /// 定义一个同步执行的 Tool（execute 函数返回 `ToolResult`）。
 macro_rules! define_tool_sync {
     ($name:ident, $spec:expr, $args_ty:ty, $exec_fn:expr) => {
+        #[derive(Default)]
         struct $name;
         impl Tool for $name {
             const NAME: &'static str = $spec.name;
@@ -1313,6 +1327,7 @@ macro_rules! define_tool_sync {
 /// 定义一个异步执行的 Tool（execute 函数返回 `Result<ToolResult, ToolError>`）
 macro_rules! define_tool_async {
     ($name:ident, $spec:expr, $args_ty:ty, $exec_fn:expr) => {
+        #[derive(Default)]
         struct $name;
         impl Tool for $name {
             const NAME: &'static str = $spec.name;
@@ -1369,6 +1384,13 @@ define_tool_sync!(
     GET_TIME_TOOL,
     GetTimeArgs,
     tools::execute_get_time
+);
+
+define_tool_sync!(
+    BitcatDataTool,
+    BITCAT_DATA_TOOL,
+    crate::bitcat_data::BitcatDataArgs,
+    crate::bitcat_data::execute
 );
 
 define_tool_sync!(
@@ -1533,6 +1555,91 @@ define_tool_sync!(
     tools::execute_start_game
 );
 
+// ---- 调试直调入口（外部 harness 用，不经过模型） ----
+
+/// 内置工具清单：名称、工具类型、参数类型。只服务于下面的调试直调，
+/// 并由测试保证与 `TOOL_SPECS` 一致。
+macro_rules! for_each_builtin_tool {
+    ($m:ident) => {
+        $m! {
+            "launch_program", LaunchTool, LaunchArgs;
+            "shell", ShellTool, ShellArgs;
+            "read_file", ReadFileTool, ReadFileArgs;
+            "get_time", GetTimeTool, GetTimeArgs;
+            "bitcat_data", BitcatDataTool, crate::bitcat_data::BitcatDataArgs;
+            "recent_screenshots", RecentScreenshotsTool, RecentScreenshotsArgs;
+            "search_memory", SearchMemoryTool, SearchMemoryArgs;
+            "remember", RememberTool, RememberArgs;
+            "create_reminder", CreateReminderTool, CreateReminderArgs;
+            "list_reminders", ListRemindersTool, ListRemindersArgs;
+            "cancel_reminder", CancelReminderTool, CancelReminderArgs;
+            "send_hotkey", HotkeyTool, HotkeyArgs;
+            "read_clipboard", ClipboardTool, ClipboardArgs;
+            "agent_watch", WatchTool, tools::WatchArgs;
+            "list_windows", WindowQueryTool, tools::WindowQueryArgs;
+            "force_foreground", ForegroundTool, ForegroundArgs;
+            "perform_dance", PerformDanceTool, PerformDanceArgs;
+            "play_dance", PlayDanceTool, PlayDanceArgs;
+            "start_game", StartGameTool, StartGameArgs;
+        }
+    };
+}
+
+macro_rules! define_debug_dispatch {
+    ($($name:literal, $tool:ty, $args:ty;)*) => {
+        /// 内置工具的名称、说明和参数 schema，供外部调试入口列出。
+        pub fn builtin_tool_definitions() -> Vec<Value> {
+            vec![$(
+                serde_json::json!({
+                    "name": $name,
+                    "description": <$tool>::default().description(),
+                    "parameters": <$tool>::default().parameters(),
+                })
+            ),*]
+        }
+
+        /// 按名称直接执行一个内置工具，不经过模型；权限和危险命令检查与模型调用一致。
+        /// 未知名称返回 None；参数不合法或被拦截时返回 `success=false`。
+        pub async fn call_builtin_tool(name: &str, args: Value) -> Option<Value> {
+            let args = if args.is_null() {
+                Value::Object(Default::default())
+            } else {
+                args
+            };
+            match name {
+                $($name => Some(call_tool_direct::<$tool, $args>(args).await),)*
+                _ => None,
+            }
+        }
+    };
+}
+
+for_each_builtin_tool!(define_debug_dispatch);
+
+async fn call_tool_direct<T, A>(args: Value) -> Value
+where
+    T: Tool<Args = A, Output = tools::ToolResult, Error = ToolError> + Default,
+    A: serde::de::DeserializeOwned,
+{
+    let result = match permission_hook::direct_block_reason(T::NAME, &args.to_string()) {
+        Some(reason) => tools::ToolResult::err(reason),
+        None => match serde_json::from_value::<A>(args) {
+            Ok(parsed) => T::default()
+                .call(&mut ToolContext::default(), parsed)
+                .await
+                .unwrap_or_else(|e| tools::ToolResult::err(format!("工具执行失败：{e}"))),
+            Err(e) => tools::ToolResult::err(format!("参数不合法：{e}")),
+        },
+    };
+    serde_json::json!({"tool": T::NAME, "success": result.success, "output": result.output})
+}
+
+impl Default for CancelReminderTool {
+    fn default() -> Self {
+        Self(Arc::new(CancelGuard::default()))
+    }
+}
+
 // ---- 测试 ----
 
 #[cfg(test)]
@@ -1546,6 +1653,26 @@ mod tests {
         name: &'static str,
         description: String,
         parameters: serde_json::Value,
+    }
+
+    #[tokio::test]
+    async fn debug_dispatch_matches_registered_tools() {
+        let defs = builtin_tool_definitions();
+        let names: Vec<&str> = defs
+            .iter()
+            .map(|def| def["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, TOOL_SPECS.iter().map(|s| s.name).collect::<Vec<_>>());
+
+        let ok = call_builtin_tool("get_time", serde_json::json!({"format": "date"}))
+            .await
+            .unwrap();
+        assert_eq!(ok["success"], true);
+        let bad = call_builtin_tool("get_time", serde_json::json!({"format": "x"}))
+            .await
+            .unwrap();
+        assert_eq!(bad["success"], false);
+        assert!(call_builtin_tool("nope", Value::Null).await.is_none());
     }
 
     fn tool_def<T: Tool>(tool: &T) -> ToolDefView {
